@@ -325,10 +325,30 @@ const FUNNEL_ROWS = [
 //     happened either. The server keeps `attempts` as the tries actually made
 //     for these rows (the send in flight at the Stop included), so it is read
 //     exactly, like a retrying row: zero means never sent.
+// Fenced so test.js can run it: the wording below is where "tried once" went
+// missing, and it is plain JS.
+// <funnel-tries>
 const triesFor = r =>
   (r.skipped_reason === 'disabled' || r.bucket === 'pending') ? (r.attempts || 0)
   : (r.bucket === 'retrying' || r.bucket === 'stopped') ? (r.attempts || 0)
   : (r.attempts || 0) + 1;
+
+// The tries phrase on one contact's row, or null when another part of the row
+// already says it. ONE function, so the once case cannot drop its count on one
+// branch: a waiting row on a finished run printed "tried 2×" for two tries and
+// nothing at all for one, which read as never tried. A live waiting row shows
+// "Try N of M" instead; a stopped row has its own sentence.
+const triesLabel = (r, live) => {
+  const n = triesFor(r);
+  const said = n === 1 ? 'tried once' : `tried ${n}×`;
+  if (r.bucket === 'failed' || r.bucket === 'unreachable') {
+    return n === 0 ? 'never attempted' : n === 1 ? 'tried once · not retried' : said;
+  }
+  if (r.bucket === 'stopped' || (r.bucket === 'retrying' && live && r.retry)) return null;
+  if (r.bucket === 'retrying') return n === 0 ? null : said;
+  return n > 1 ? said : null;
+};
+// </funnel-tries>
 
 // The same words in the downloaded report as on the card. Derived from the rows
 // rather than typed twice, so a relabelled bucket cannot mean one thing on
@@ -362,12 +382,7 @@ const FunnelContact = ({ r, live, stop }) => (
         someone nothing was sent to is the report inventing an attempt. That is
         the other population inside `unreachable` — disabled by an earlier run's
         hard failure — sitting beside contacts this run really did try. */}
-    {(r.bucket === 'failed' || r.bucket === 'unreachable')
-      ? <span className="text-muted-foreground">
-          {triesFor(r) === 0 ? 'never attempted'
-            : triesFor(r) > 1 ? `tried ${triesFor(r)}×` : 'tried once · not retried'}
-        </span>
-      : triesFor(r) > 1 ? <span className="text-muted-foreground">tried {triesFor(r)}×</span> : null}
+    {triesLabel(r, live) && <span className="text-muted-foreground">{triesLabel(r, live)}</span>}
     {/* The scheduled time is shown only while something is still walking the
         queue. On a stopped run the column still holds a deadline nothing will
         act on, and printing "next 01:21" beside a campaign that ended an hour

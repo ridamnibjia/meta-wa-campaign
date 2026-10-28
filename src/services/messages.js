@@ -2,7 +2,7 @@
 const { db } = require('../lib/db');
 const { S, flags, campaignActive, log } = require('../state');
 const { explainError, skipDisposition, SENDER_LEVEL, disableReasonFor,
-        retryPosition, retryReason, lastTryIfRefused } = require('../lib/errors');
+        retryPosition, retryReason, retryExplanation, lastTryIfRefused } = require('../lib/errors');
 const { deferIfQuiet } = require('../lib/schedule');
 
 // An unknown ID is usually a message this server never sent — traffic from
@@ -848,10 +848,11 @@ const recipientsQ = db.prepare(
 // whose people are still on the ladder, or the reverse. Idempotent: a second
 // Stop finds nothing to close and a stamp already there.
 //
-// `stamp` exists for a Stop landing in the moment between the loop's last send
-// and its own 'done': nothing is left to close, but the operator DID end a live
-// campaign, and an unstamped run is one a late failure webhook would reopen.
-// A Stop on a run that had already finished passes false and stamps nothing.
+// `stamp` is how /stop says "end it" when nothing is left to close — the run
+// had finished, or the Stop landed between the last send and 'done'. Unstamped,
+// such a run is one a late failure webhook would requeue after a restart has
+// forgotten the in-memory stopFlag: a "retrying" contact with no loop behind
+// it. History words a stamp with nobody stopped as exactly that.
 function closeOutRun(runId, { note = null, stamp = false, at = Date.now() } = {}) {
   if (runId == null) return { closed: 0, stamped: false };
   db.exec('BEGIN');
@@ -880,9 +881,15 @@ const clearRun = db.prepare('DELETE FROM run_recipients WHERE run_id = ?');
 // A run the loop has touched has a row with a wamid or an attempted_at stamp —
 // buildRun's own 'disabled' rows carry neither. Staged-and-never-started is the
 // one state a run can be discarded from without erasing history.
+//
+// A 'stopped' row counts too, and so does the run's own stopped_at. A run that
+// was Started and then Stopped before its first send — Start at 23:30 parks on
+// quiet hours, the operator stops it — has neither a wamid nor an attempted_at
+// anywhere, and the next upload (stageRun) or a Reset deleted its queue, which
+// erased it from History: a campaign the operator started and ended, gone.
 const runWalkedQ   = db.prepare(`
   SELECT 1 AS hit FROM run_recipients
-   WHERE run_id = ? AND (wamid IS NOT NULL OR attempted_at IS NOT NULL) LIMIT 1`);
+   WHERE run_id = ? AND (wamid IS NOT NULL OR attempted_at IS NOT NULL OR skipped_reason = 'stopped') LIMIT 1`);
 
 // Called by stageRun before it opens the next run. Staging twice before Start —
 // click "Reuse the server list", then decide to upload a corrected CSV instead
@@ -898,7 +905,7 @@ const runWalkedQ   = db.prepare(`
 // prevent. A run with no recipients is already invisible in History (listRuns
 // filters `queued > 0` as "staged and never started is noise, not history"),
 // and any test sends filed under it keep a run row to name.
-const runWalked = runId => runId != null && !!runWalkedQ.get(runId);
+const runWalked = runId => runId != null && (!!runWalkedQ.get(runId) || !!runStopped(runId));
 
 function discardUnstartedRun(runId) {
   if (runId == null || runWalked(runId)) return false;
@@ -1066,7 +1073,10 @@ function recipientsForRun(runId) {
     // Why this contact is in this bucket, in one sentence. Meta's own code is
     // shown beside it rather than instead of it — an operator who has to look a
     // bare number up in Meta's reference has not been told anything.
-    explanation: explainError(r.code),
+    // A waiting row's sentence counts the tries actually left (retryExplanation);
+    // the static META_ERRORS text names a fixed "how many more" that is only
+    // true at the first refusal.
+    explanation: r.skipped_reason === 'retry' ? retryExplanation(r) : explainError(r.code),
     // Where a waiting contact stands — "Try 2 of 4", and why. Computed here, from
     // the ladder the loop will actually walk (lib/errors.js), rather than in the
     // browser, which does not know the ladders and must not grow a copy of them.

@@ -315,6 +315,29 @@ const RETRY_REASON = {
 const retryReason = code =>
   (code == null ? null : RETRY_REASON[code] || META_ERRORS[code]?.[0] || `Meta code ${code}`);
 
+// The explanation beside a waiting contact, with the tries LEFT derived from the
+// ladder rather than read from META_ERRORS. That table's 131049 action says "up
+// to three more times", which is true at the first refusal and false from try 3
+// on — printed under "Try 3 of 4" it contradicted the line above it. So a
+// waiting row gets the title (what happened) and a count computed with
+// ladderPosition's own stop rule (what is left). explainError is unchanged for
+// the failure log, where it is read at the first refusal and is true.
+function triesLeftAfterNext(row) {
+  const ladder = backoffFor(row.ladder_code ?? row.error_code);
+  let made = row.ladder_code != null ? (row.ladder_attempts || 0) : (row.attempts || 0);
+  let total = row.attempts || 0, left = 0;
+  while (made < ladder.length && total < MAX_RETRIES_TOTAL) { made++; total++; left++; }
+  return left;
+}
+function retryExplanation(row) {
+  const code = row.ladder_code ?? row.error_code;
+  const what = META_ERRORS[code]?.[0] || retryReason(code) || 'Meta refused the last try';
+  const left = triesLeftAfterNext(row);
+  return left === 0
+    ? `${what} — this is the last try; if Meta refuses it too, the app stops trying.`
+    : `${what} — if Meta refuses the next try too, the app makes ${left} more ${left === 1 ? 'try' : 'tries'}, then stops.`;
+}
+
 // When the LAST try for a waiting contact comes due if Meta refuses every one
 // of them: its deadline, then each rung still left on its own ladder, each
 // pushed past the night by `defer` exactly as the deadline writers push it —
@@ -341,4 +364,4 @@ function lastTryIfRefused(row, defer = t => t) {
 module.exports = { META_ERRORS, explainError, skipDisposition, SKIP_DISPOSITIONS, haltsCampaign,
                    SENDER_LEVEL, isSenderLevel, disableReasonFor,
                    RETRY_BACKOFF_MS, RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition,
-                   retryPosition, retryReason, lastTryIfRefused };
+                   retryPosition, retryReason, retryExplanation, lastTryIfRefused };

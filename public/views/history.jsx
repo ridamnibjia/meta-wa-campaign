@@ -83,9 +83,13 @@ function RunDetail({ id, onBack }) {
           stopped run (the queue is closed). This line is what says it was the
           operator who ended it, when, and what that left un-sent — with the
           repair's or the Reset's own note when there is one. */}
+      {/* A Stop that closed nobody — pressed on a run that had finished, or
+          between its last send and Finished — is still recorded (Stop means
+          "end it"), and says so rather than reading as people cut off. */}
       {d.stoppedAt && (
         <Alert variant="default" title={`Stopped by ${d.stopNote === 'Reset' ? 'Reset' : 'you'} on ${stampIST(d.stoppedAt)}`
-          + (f.stopped ? ` — ${num(f.stopped)} ${f.stopped === 1 ? 'person' : 'people'} not sent` : '')}>
+          + (f.stopped ? ` — ${num(f.stopped)} ${f.stopped === 1 ? 'person' : 'people'} not sent`
+                       : ', after everyone had been tried — nobody was waiting')}>
           {d.stopNote && d.stopNote !== 'Reset' ? d.stopNote : null}
         </Alert>
       )}

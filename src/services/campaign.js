@@ -1031,7 +1031,7 @@ function resumeIfInterrupted({ graceMs = RESUME_GRACE_MS } = {}) {
   const autoResumable = saved.phase === 'paused'
     && !!saved.pauseReason && saved.pauseReason !== USER_PAUSE;
   if (!(['running', 'waiting'].includes(saved.phase) || autoResumable) || p.pending <= 0) {
-    log('info', `Campaign restored — ${p.sent + p.skipped}/${p.total} done, phase ${S.phase}`);
+    log('info', `Campaign restored — ${p.attempted}/${p.total} tried, phase ${S.phase}`);
     return;
   }
   // The exact sentence, kept: it is how the timer below knows nobody has acted
@@ -1039,7 +1039,10 @@ function resumeIfInterrupted({ graceMs = RESUME_GRACE_MS } = {}) {
   const graceReason = `Server restarted — resuming ${p.pending} remaining contacts in ${graceMs / 1000}s`;
   S.phase       = 'paused';
   S.pauseReason = graceReason;
-  log('warn', `Campaign was interrupted at ${p.sent + p.skipped}/${p.total} — auto-resuming in ${graceMs / 1000}s`);
+  // Attempted, not sent + skipped: the webhook ladder un-stamps a requeued
+  // contact out of `sent`, so that sum read "5/9" on a run where all nine had
+  // been tried — the loop seeming to start over.
+  log('warn', `Campaign was interrupted at ${p.attempted}/${p.total} tried — auto-resuming in ${graceMs / 1000}s`);
   setTimeout(() => {
     // Stop, Pause and Reset each change the phase or the reason, and an operator
     // who answers the "resuming in 10s" banner with one of them meant it.

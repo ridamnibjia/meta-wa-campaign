@@ -11,7 +11,8 @@ const { recordOutbound, progressForRun, skippedForRun, listRuns, runDetail,
 const { normalizePhone } = require('../lib/phone');
 const { validateTemplate, adoptTemplate, renderBody } = require('../services/templates');
 const { fetchAccountInfo } = require('../services/graph');
-const { skipDisposition, explainError, retryPosition, retryReason } = require('../lib/errors');
+const { getAsset } = require('../services/media');
+const { skipDisposition, explainError, retryPosition, retryReason, retryExplanation } = require('../lib/errors');
 const { istDateTime } = require('../lib/schedule');
 const {
   sendTemplate, missingParams, startLoop, saveCampaignNow, clearCampaignFile,
@@ -183,6 +184,17 @@ router.post('/start', async (req, res) => {
   if (S.currentRunId !== runId) {
     return res.json({ ok: false, error: 'The staged list changed while starting — check it and press Start again.' });
   }
+  // The header was checked before those awaits, and nothing holds the file
+  // while no campaign is live (media.js:busyNow) — a delete in that window
+  // would be silently nulled by restampRun's pickedHeader(), and a
+  // media-header template would go out headerless and be refused for every
+  // contact. Asked again, here, with the fix named.
+  if (['IMAGE', 'VIDEO', 'DOCUMENT'].includes(S.config.headerFormat)) {
+    const a = S.config.headerAssetId != null ? getAsset(S.config.headerAssetId) : null;
+    if (!a || a.deleted_at) {
+      return res.json({ ok: false, error: 'The file chosen for this template\'s header was deleted while starting — choose a file in step 2, then start again.' });
+    }
+  }
   // The same window lets a second Start through: another tab's Start passed the
   // same blocker and launched the loop — which may already have parked, or been
   // paused by the operator — and carrying on here wiped the log, cleared
@@ -240,6 +252,11 @@ router.post('/resume', (req, res) => {
   if (S.phase === 'paused' && S.pauseReason && S.pauseReason !== USER_PAUSE && !flags.pauseFlag) {
     return res.json({ ok: false, error: S.pauseReason });
   }
+  // Stop is final, and Resume is no more a way round it than Start is.
+  const stopped = runStopped(S.currentRunId);
+  if (stopped) {
+    return res.json({ ok: false, error: `This campaign was stopped on ${istDateTime(stopped.at)} — a stopped campaign does not continue. Upload a list to start a new one.` });
+  }
   flags.pauseFlag = false; S.phase = 'running'; S.pauseReason = null; saveCampaignNow(); broadcast(); log('info', 'Resumed'); if (!flags.running) startLoop(); res.json({ ok: true });
 });
 // stopFlag is a request, not a fact: the loop reads it within a second and then
@@ -261,7 +278,10 @@ router.post('/resume', (req, res) => {
 router.post('/stop',   (req, res) => {
   const runId = S.currentRunId;
   const live  = campaignActive();
-  const { closed } = (live || runWalked(runId)) ? closeOutRun(runId, { stamp: live }) : { closed: 0 };
+  // Stamped even when nobody is left to close: Stop means "end it", and a
+  // finished run left unstamped is one a late 131049 can requeue after a
+  // restart, onto a queue nothing walks.
+  const { closed } = (live || runWalked(runId)) ? closeOutRun(runId, { stamp: true }) : { closed: 0 };
   flags.stopFlag = true; flags.pauseFlag = false; S.phase = 'idle'; S.pauseReason = null;
   saveCampaignNow(); broadcast();
   log('info', closed ? `Stopped — ${closed} ${closed === 1 ? 'person' : 'people'} not sent, and none will be` : 'Stopped');
@@ -362,7 +382,9 @@ function detailFor(r, active, stop = null) {
     : `Tried ${r.attempts || 1}×, then the campaign was stopped before the next attempt`;
   // A full stop, not a third dash: `meaning` already carries a "what — what to
   // do" dash of its own, and three in one line stops being a sentence.
-  return `${tried}. ${meaning}`;
+  // Beside "Try N of M" the tries left are derived, never META_ERRORS' fixed
+  // "up to three more times", which is false from try 3 on.
+  return `${tried}. ${pos && active ? retryExplanation(r) : meaning}`;
 }
 
 router.get('/campaign/skips', (req, res) => {

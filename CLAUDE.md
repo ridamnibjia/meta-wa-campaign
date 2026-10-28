@@ -764,11 +764,16 @@ failure the loop would have tried again (`wouldTryAgain`: ladder, halt, rate
 limit, network) is `'stopped'` with its code and `attempts + 1`, and a failure
 final on its own merits (131026, an unclassified code, a spent ladder) is
 recorded as itself. `markRetry` carries `AND skipped_reason IS NOT 'stopped'` so a
-write racing the close-out is a no-op whatever the JS checked. Stamped only when
-something was closed or the campaign was live (a Stop between the last send and
-`'done'` closes nobody but must still stop a late webhook reopening it); a Stop
-on a run that had already finished, or a second Stop, stamps nothing. Stop on a
-list uploaded and never started does nothing to it — there is no campaign yet.
+write racing the close-out is a no-op whatever the JS checked. Every Stop on a
+live or walked run stamps `stopped_at`, even when it closes nobody (the run had
+finished, or the Stop landed between the last send and `'done'`): Stop means
+"end it", and an unstamped run is one a late 131049 requeues after a restart has
+forgotten the in-memory `stopFlag` — a "retrying" contact with no loop. History
+words a stamp that closed nobody as "after everyone had been tried — nobody was
+waiting" rather than printing "0 not sent". A second Stop moves no stamp
+(`stopped_at IS NULL` guard). `/resume` refuses a stopped run like `/start`.
+Stop on a list uploaded and never started does nothing to it — there is no
+campaign yet.
 
 **Reset never leaves a phantom (D3).** Read the run id first — Reset nulls it.
 A list staged and never walked, with nothing live, has its queue rows discarded
@@ -777,7 +782,10 @@ stays, for the id-reuse reason in that function) — otherwise it sat in the
 "never reached" banner as people who were never in a campaign. Anything else is
 closed out like Stop with `stop_note = 'Reset'`. The discard is refused while
 live, because a Start pressed a moment ago has a send in flight whose queue row
-must still be there to stamp.
+must still be there to stamp. "Walked" (`runWalked`) includes a run with any
+`'stopped'` row or a `stopped_at`: Started then Stopped before its first send
+(Start at 23:30 parks on quiet hours) leaves no wamid and no `attempted_at`, and
+the next upload's `discardUnstartedRun` used to erase it from History.
 
 **`stopped` is its own bucket (D7)**, ahead of the generic give-up line in
 `BUCKET_CASE` — "Meta refused them" and "you ended the campaign first" are
@@ -816,14 +824,20 @@ M = that ladder's length + 1 (`lib/errors.js:retryPosition`), computed server-si
 on every row. Never the overall total — a contact with three network blips then a
 131049 is try 2 of 4, and mixing the counts printed "Try 5 of 4"; the overall
 count is shown beside it only when it differs. `MAX_RETRIES_TOTAL` is not in M:
-it cannot bind on a five-rung ladder.
+it cannot bind on a five-rung ladder. A waiting row's explanation is
+`retryExplanation` — the title plus the tries actually left, by
+`ladderPosition`'s stop rule — never META_ERRORS' 131049 action, whose fixed
+"up to three more times" is false from try 3 on.
 
 **History records what was sent, not what was picked at upload (D8).** A run is
 opened at CSV upload, and it used to be named from whatever template was selected
 then: SATVA is in History as "prom_1". The FIRST Start (`restampRun`, a no-op
 once walked) re-stamps label, body, language, header and `started_at` from the
 template `/start` has just adopted, keeping a " (server list)" suffix; a walked
-run refuses to continue under a different template. Every template send writes
+run refuses to continue under a different template. `/start` re-checks the header
+file after its awaits: nothing holds it while idle, and `pickedHeader()` would
+silently null a file deleted in that window, sending a media-header template
+headerless to every contact. Every template send writes
 `messages.asset_id`, and run detail counts people per file actually sent (a GROUP
 BY over non-refused outbound rows joined to the run's own recipients, so a test
 send is not "someone on the list"); `header_asset` stays what the run intended.
@@ -1125,14 +1139,6 @@ retried, never written off — and the `META_ERRORS` entry exists so that report
 a sentence rather than a bare number to look up.
 
 ## Known open items
-
-- A Stop on a run that had already reached `done` (only reachable by curl — the
-  bar hides Stop then) stamps nothing, by design. A late 131049 for it is still
-  refused while `stopFlag` is set, but that flag is in memory: after a restart the
-  run is current and `idle`, and the webhook ladder would requeue the contact onto
-  a queue nothing walks. If it ever matters, refuse the requeue for any current
-  run that is neither live nor `done`; today the delivery-failure tests model a
-  finished run as `idle`, which is why that is not the rule yet.
 
 - `skipDisposition()` is written, but its tables are a policy call, not a
   reference: adding a code to `RETRY` costs re-sends if it was wrong, and adding
