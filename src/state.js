@@ -58,14 +58,29 @@ const S = {
     // the send back through the Cloud API anyway (CLOUD_API_FALLBACK), so
     // turning it on early is safe but pointless.
     mmLite:           false,
+    // How many times an ordinary retryable failure is retried, three hours
+    // apart, and how many times a 131049 (Meta's per-person marketing cap) is,
+    // one day apart. Two settings on purpose — see lib/errors.js above
+    // backoffFor. Whole numbers 0–10; these defaults are how the app shipped.
+    retriesDefault:   5,
+    retries131049:    3,
   },
   pauseReason: null,
+  // When the loop is parked for the night, the instant it resumes (05:00 IST).
+  // In memory only, beside pauseReason: the screens render it as "today, 5:00
+  // am" at read time, which a stored sentence cannot do. null otherwise.
+  nightPauseUntil: null,
   logs:        [],
 };
 
 // The loop's control flags. Kept together so routes can flip them without
 // importing the loop itself.
 const flags = { running: false, stopFlag: false, pauseFlag: false };
+
+// The configured ladder counts, as the object every lib/errors.js ladder
+// function takes. One builder, so the send entrance, the webhook entrance, the
+// finish estimate and the report all ask with the same numbers.
+const retryCounts = () => ({ retriesDefault: S.config.retriesDefault, retries131049: S.config.retries131049 });
 
 // Which phases mean "a campaign is under way". It lives here, next to S.phase,
 // because three modules ask the question and two of them had grown their own
@@ -99,4 +114,4 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 function todayKey() { return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }); }
 
-module.exports = { S, flags, ACTIVE_PHASES, campaignActive, setIO, emit, log, sleep, todayKey };
+module.exports = { S, flags, retryCounts, ACTIVE_PHASES, campaignActive, setIO, emit, log, sleep, todayKey };

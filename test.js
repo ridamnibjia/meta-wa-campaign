@@ -31,7 +31,7 @@ require('fs').mkdirSync(process.env.WA_DATA_DIR, { recursive: true });
 // deliberately, in its own test, by raising it — so the default here is zero.
 process.env.WA_MEDIA_MIN_FREE_BYTES = '0';
 
-// The loop refuses to send between 23:00 and 07:00 IST. The tests that drive the
+// The loop refuses to send between 23:00 and 05:00 IST. The tests that drive the
 // real loop would otherwise park until morning for anyone running them at night,
 // which is a suite that passes or hangs depending on the wall clock. The gate's
 // own arithmetic is tested directly, against fixed timestamps, further down.
@@ -4051,39 +4051,33 @@ console.log('\nlib/schedule — retries do not fire in the middle of the night')
   // IST and on a server in UTC. 18:30 UTC is 00:00 IST the following day.
   const ist = (y, m, d, h, min = 0) => Date.UTC(y, m - 1, d, h - 5, min - 30);
 
-  test('deferPastQuietHours — daytime and pre-window deadlines untouched, night deadlines land at the right 8am, [23:00, 07:00) boundaries, 07:00-08:00 grace', () => {
-    // a daytime deadline is left exactly where it is
+  // The sending window is 05:00–23:00 IST (owner decision, 2026-10): quiet
+  // hours are [23:00, 05:00) and anything inside them moves to 05:00 — no
+  // 08:00, no grace hour.
+  test('deferPastQuietHours — the window is [23:00, 05:00) and anything in it moves to 05:00', () => {
     const at = ist(2026, 8, 14, 14, 0);
     assert.equal(deferPastQuietHours(at), at,
       'deferring a 2pm retry would delay every rung in the working day for no reason');
-    // a deadline just before the window is left alone
     const preWindow = ist(2026, 8, 14, 22, 59);
-    assert.equal(deferPastQuietHours(preWindow), preWindow,
-      '22:59 is outside a 23:00-07:00 window and must fire on time');
-    // a late-evening deadline moves to 8am the NEXT morning
-    assert.equal(deferPastQuietHours(ist(2026, 8, 14, 23, 30)), ist(2026, 8, 15, 8, 0),
-      'the next morning after the 14th is the 15th — landing back on the 14th would be in the past');
-    // an after-midnight deadline moves to 8am the SAME morning
-    assert.equal(deferPastQuietHours(ist(2026, 8, 15, 2, 0)), ist(2026, 8, 15, 8, 0),
-      '02:00 IST is already the 15th, and pushing it to the 16th would cost the contact a whole day');
-    // the window is closed at its start and open at its end
-    assert.equal(deferPastQuietHours(ist(2026, 8, 14, 23, 0)), ist(2026, 8, 15, 8, 0),
+    assert.equal(deferPastQuietHours(preWindow), preWindow, '22:59 is still the sending day and goes on time');
+    assert.equal(deferPastQuietHours(ist(2026, 8, 14, 23, 30)), ist(2026, 8, 15, 5, 0),
+      '23:30 moves to 05:00 the NEXT morning — landing back on the 14th would be in the past');
+    assert.equal(deferPastQuietHours(ist(2026, 8, 14, 23, 0)), ist(2026, 8, 15, 5, 0),
       '23:00:00 exactly is inside the quiet window');
-    const seven = ist(2026, 8, 15, 7, 0);
-    assert.equal(deferPastQuietHours(seven), seven,
-      '07:00:00 exactly is outside it — the window is [23:00, 07:00)');
-    // the hour between 07:00 and 08:00 is grace, not a gap
-    const halfSeven = ist(2026, 8, 15, 7, 30);
-    assert.equal(deferPastQuietHours(halfSeven), halfSeven,
-      'a deadline that reached 07:30 on its own is a morning deadline; 08:00 is only where a ' +
-      "deferred night's worth of retries is released, staggered off the moment people wake");
+    assert.equal(deferPastQuietHours(ist(2026, 8, 15, 2, 0)), ist(2026, 8, 15, 5, 0),
+      '02:00 IST is already the 15th, and pushing it to the 16th would cost the contact a whole day');
+    assert.equal(deferPastQuietHours(ist(2026, 8, 15, 4, 59)), ist(2026, 8, 15, 5, 0), '04:59 waits one minute');
+    const five = ist(2026, 8, 15, 5, 0);
+    assert.equal(deferPastQuietHours(five), five, '05:00:00 exactly sends — the window is [23:00, 05:00)');
+    const halfFive = ist(2026, 8, 15, 5, 30);
+    assert.equal(deferPastQuietHours(halfFive), halfFive, 'and there is no grace hour after it any more');
   });
 
   test('quiet hours are IST whatever timezone the server runs in', () => {
     const saved = process.env.TZ;
     try {
       process.env.TZ = 'America/New_York';
-      assert.equal(deferPastQuietHours(ist(2026, 8, 14, 23, 30)), ist(2026, 8, 15, 8, 0),
+      assert.equal(deferPastQuietHours(ist(2026, 8, 14, 23, 30)), ist(2026, 8, 15, 5, 0),
         'the deployment host may not run in IST, and the dealers always do');
     } finally { process.env.TZ = saved; }
   });
@@ -4234,7 +4228,7 @@ console.log('\nrun_recipients — retrying a moment-based failure');
     assert.ok(day.every(ms => ms >= 24 * HOUR_MS),
       'Meta says wait AT LEAST 24h, and that resends inside 24h can extend the block by another 24h — ' +
       'the old 3-hour rungs were hammering the very cap they retried');
-    assert.equal(M2.backoffFor(131000), M2.RETRY_BACKOFF_MS, 'unlisted codes use the default ladder');
+    assert.deepEqual(M2.backoffFor(131000), M2.RETRY_BACKOFF_MS, 'unlisted codes use the default ladder');
     const spam = M2.backoffFor(131048);
     assert.ok(spam.every((ms, i, a) => i === 0 || ms >= a[i - 1]),
       'the spam throttle backs off harder each time, never faster — hammering it feeds the signal that raised it');
@@ -4247,7 +4241,7 @@ console.log('\nrun_recipients — retrying a moment-based failure');
     const { ladderPosition, MAX_RETRIES_TOTAL } = M;
     const fresh = ladderPosition({ attempts: 0, ladder_code: null, ladder_attempts: 0 }, 131049);
     assert.deepEqual([fresh.made, fresh.exhausted], [0, false], 'a contact never retried is on the first rung');
-    assert.equal(fresh.ladder, M.backoffFor(131049), 'and the rungs are that code\'s own');
+    assert.deepEqual(fresh.ladder, M.backoffFor(131049), 'and the rungs are that code\'s own');
 
     const afterBlips = ladderPosition({ attempts: 3, ladder_code: -1, ladder_attempts: 3 }, 131049);
     assert.deepEqual([afterBlips.made, afterBlips.exhausted], [0, false],
@@ -4321,7 +4315,7 @@ console.log('\nrun_recipients — retrying a moment-based failure');
   test('with WA_QUIET_HOURS=0 the stored deadline is exactly the backoff — the opt-out reaches the ladder too', () => {
     // The suite runs with quiet hours off, and that flag used to apply only to
     // the loop's clock gate: scheduleRetry still deferred every night-time
-    // deadline to 08:00, so a deployment that explicitly opted out of quiet
+    // deadline to morning, so a deployment that explicitly opted out of quiet
     // hours parked all night anyway. The deferral arithmetic itself is tested
     // against deferPastQuietHours directly, above.
     const run = newRun();
@@ -10287,15 +10281,15 @@ test('a retry whose deadline has not arrived is not pending', () => {
 // reaches at 00:02 sends at 00:02 — production did exactly that, 113 marketing
 // templates between midnight and 01:00 IST on a run whose every retry_after had
 // been correctly deferred.
-test('the send gate closes at night and reopens at 08:00, whatever the deadline said', () => {
+test('the send gate closes at night and reopens at 05:00, whatever the deadline said', () => {
   const IST = 5.5 * 3600000;
   const istAt = (h, m = 0) => Date.UTC(2026, 7, 16, h, m) - IST;   // 2026-08-16 h:m IST
 
   const at0002 = istAt(0, 2);
   assert.ok(deferPastQuietHours(at0002) > at0002,
     '00:02 is inside quiet hours, so a send attempted then must be held');
-  assert.equal(new Date(deferPastQuietHours(at0002) + IST).getUTCHours(), 8,
-    'and held until 08:00 IST, not 07:00 — releasing a whole night at 07:00 sharp wakes people');
+  assert.equal(new Date(deferPastQuietHours(at0002) + IST).getUTCHours(), 5,
+    'and held until 05:00 IST, where the owner\'s sending window opens');
 
   const at1030 = istAt(10, 30);
   assert.equal(deferPastQuietHours(at1030), at1030,
@@ -10303,7 +10297,7 @@ test('the send gate closes at night and reopens at 08:00, whatever the deadline 
   const at2200 = istAt(22, 0);
   assert.equal(deferPastQuietHours(at2200), at2200, '22:00 is still evening, not night');
   const at2330 = istAt(23, 30);
-  assert.ok(deferPastQuietHours(at2330) > at2330 + 8 * 3600000,
+  assert.ok(deferPastQuietHours(at2330) > at2330 + 5 * 3600000,
     '23:30 rolls to the NEXT morning — the pre-midnight half of the window is the one that rolls over');
 });
 
@@ -10904,12 +10898,12 @@ console.log('\ncampaign retries — the finish, the try count, the blocker');
   });
 
   // Edge case 11, second half.
-  test('a projected rung landing in the night is pushed to 08:00, as the writer would push it', () => {
+  test('a projected rung landing in the night is pushed to 05:00, as the writer would push it', () => {
     // 23:30 IST tonight. The next rung, 24 h on, is 23:30 tomorrow — quiet
-    // hours — and the scheduler would store 08:00 the morning after.
+    // hours — and the scheduler would store 05:00 the morning after.
     const late = Date.UTC(2026, 9, 20, 18, 0);
     const row = { retry_after: late, attempts: 2, ladder_code: 131049, ladder_attempts: 2 };
-    assert.equal(M.istDateTime(M.lastTryIfRefused(row, M.deferPastQuietHours)), 'Thu 22 Oct, 8:00 am',
+    assert.equal(M.istDateTime(M.lastTryIfRefused(row, M.deferPastQuietHours)), 'Thu 22 Oct, 5:00 am',
       'the estimate must land where the deadline writer would, or the screen promises a night send');
   });
 
@@ -11110,7 +11104,7 @@ console.log('\ncampaign retries — review fixes');
     await keep(async () => {
       const run = M.startRun('stopped-before-send');
       M.buildRun(run, [phone(), phone()].map(dialStr => ({ dialStr, name: 'Asha' })));
-      S.phase = 'paused'; S.pauseReason = 'Quiet hours — sending pauses 23:00–07:00 IST.';
+      S.phase = 'paused'; S.pauseReason = 'Night pause — sending resumes at 5:00 am.';
       await callRoute('post', '/stop');
       flags.stopFlag = false;
       assert.equal(M.discardUnstartedRun(run), false,
@@ -11208,6 +11202,203 @@ console.log('\ncampaign retries — review fixes');
     assert.doesNotMatch(r.explanation, /three more times/, 'from try 3 on that sentence is false');
     assert.match(r.explanation, /1 more try/, 'one try is left after the next one');
     assert.match(M.retryExplanation({ ladder_code: 131049, ladder_attempts: 3, attempts: 3 }), /last try/);
+  });
+}
+
+// ── Retry counts in Settings, and a 05:00–23:00 sending window ─────────────────
+// Owner decisions (2026-10): ordinary failures retry every three hours, X times;
+// 131049 once a day, its OWN count; 131048 unchanged; campaigns send only
+// between 05:00 and 23:00 IST.
+console.log('\nretry settings — configurable counts, the 05:00 window');
+{
+  const M = require('./server');
+  const { S, flags } = M;
+  const HOUR = 3600000;
+  let seq = 0;
+  const phone = () => `91900008${String(++seq).padStart(4, '0')}`;
+  const settings = body => callRoute('post', '/config', body, './src/routes/settings');
+  const withCounts = async (counts, fn) => {
+    const saved = { d: S.config.retriesDefault, c: S.config.retries131049 };
+    Object.assign(S.config, counts);
+    try { return await fn(); } finally { S.config.retriesDefault = saved.d; S.config.retries131049 = saved.c; }
+  };
+
+  test('the app ships with five ordinary retries and three for 131049 — today\'s ladders', () => {
+    const id = require.resolve('./src/state');
+    const held = require.cache[id];
+    delete require.cache[id];
+    const fresh = require('./src/state').S;
+    require.cache[id] = held;
+    assert.equal(fresh.config.retriesDefault, 5, 'five three-hour rungs is how the app always shipped');
+    assert.equal(fresh.config.retries131049, 3, 'and three day-spaced rungs for the per-person cap');
+    assert.equal(M.maxRetriesTotal(), 8, 'so the derived total ceiling is the 8 it always was');
+  });
+
+  testAsync('/api/config validates the retry counts strictly and refuses without writing anything', async () => {
+    await withCounts({}, async () => {
+      const before = { d: S.config.retriesDefault, c: S.config.retries131049, delay: S.config.delaySec };
+      for (const bad of ['abc', 11, -1, 2.5, '3x', true]) {
+        const r = await settings({ retriesDefault: bad, retries131049: 2, delaySec: 9 });
+        assert.equal(r.ok, false, `${JSON.stringify(bad)} must be refused, never coerced into a number of paid sends`);
+        assert.match(r.error, /whole number from 0 to 10/);
+      }
+      const r131049 = await settings({ retries131049: 12 });
+      assert.match(r131049.error, /131049/, 'the refusal names which of the two settings is wrong');
+      assert.deepEqual([S.config.retriesDefault, S.config.retries131049, S.config.delaySec], [before.d, before.c, before.delay],
+        'a refused request mutates nothing at all');
+      assert.equal((await settings({ retriesDefault: '0', retries131049: 10 })).ok, true, '0 and 10 are the two ends of the range');
+      assert.deepEqual([S.config.retriesDefault, S.config.retries131049], [0, 10]);
+      assert.equal((await settings({ retriesDefault: '' })).ok, true, 'blank is "not sent", like the other fields');
+      assert.equal(S.config.retriesDefault, 0);
+    });
+  });
+
+  testAsync('the retry counts persist in campaign.json and come back on boot', async () => {
+    const fs = require('node:fs');
+    const cfile = require('./src/config').FILES.campaign;
+    const prev = fs.existsSync(cfile) ? fs.readFileSync(cfile) : null;
+    const saved = { run: S.currentRunId, phase: S.phase };
+    try {
+      await withCounts({}, async () => {
+        const run = M.startRun('persist-counts');
+        M.buildRun(run, [{ dialStr: phone(), name: 'Asha' }]);
+        assert.equal((await settings({ retriesDefault: 7, retries131049: 1 })).ok, true);
+        const disk = JSON.parse(fs.readFileSync(cfile, 'utf8'));
+        assert.deepEqual([disk.config.retriesDefault, disk.config.retries131049], [7, 1],
+          'saved at once — a setting that only reached disk at the next campaign save would be lost by a restart in between');
+        S.config.retriesDefault = 5; S.config.retries131049 = 3;
+        M.loadCampaign();
+        assert.deepEqual([S.config.retriesDefault, S.config.retries131049], [7, 1]);
+      });
+    } finally {
+      if (prev) fs.writeFileSync(cfile, prev); else fs.rmSync(cfile, { force: true });
+      Object.assign(S, { currentRunId: saved.run, phase: saved.phase });
+    }
+  });
+
+  test('X = 0 never retries an ordinary failure; X = 10 is ten three-hour rungs, not cut short', () => {
+    const zero = { retriesDefault: 0, retries131049: 3 };
+    assert.deepEqual(M.backoffFor(-1, zero), []);
+    assert.equal(M.ladderPosition({ attempts: 0, ladder_code: null, ladder_attempts: 0 }, -1, zero).exhausted, true,
+      '0 means a network blip is reported, not retried');
+    assert.equal(M.ladderPosition({ attempts: 0, ladder_code: null, ladder_attempts: 0 }, 131048, zero).exhausted, false,
+      'the 131048 throttle is not one of the two settings and still walks its own ladder');
+    const ten = { retriesDefault: 10, retries131049: 3 };
+    const ladder = M.backoffFor(131000, ten);
+    assert.equal(ladder.length, 10);
+    assert.ok(ladder.every(ms => ms === 3 * HOUR), 'every three hours, as the owner asked');
+    assert.equal(M.ladderPosition({ attempts: 9, ladder_code: 131000, ladder_attempts: 9 }, 131000, ten).exhausted, false,
+      'a fixed total of 8 would have stopped this ladder at its ninth rung without saying so');
+    assert.equal(M.ladderPosition({ attempts: 10, ladder_code: 131000, ladder_attempts: 10 }, 131000, ten).exhausted, true);
+    // Still bounded: two codes taking turns cannot loop past both ladders.
+    assert.equal(M.ladderPosition({ attempts: 13, ladder_code: 131049, ladder_attempts: 1 }, -1, ten).exhausted, true,
+      'the total is derived from the counts — still a ceiling, so alternating codes end');
+  });
+
+  test('131049 keeps its own count, and its rungs stay a day apart whatever the count', () => {
+    const counts = { retriesDefault: 2, retries131049: 6 };
+    const cap = M.backoffFor(131049, counts);
+    assert.equal(cap.length, 6, 'a separate setting from the ordinary retries');
+    assert.ok(cap.every(ms => ms === 24 * HOUR),
+      'Meta: wait at least 24 hours, and resends inside 24 hours can extend the block');
+    assert.equal(M.backoffFor(-1, counts).length, 2, 'and the ordinary count does not follow it');
+    assert.deepEqual(M.retryPosition({ ladder_code: 131049, ladder_attempts: 1, attempts: 1 }, counts), { n: 2, of: 7, overall: 2 },
+      '"Try N of M" follows the configured count');
+  });
+
+  test('the finish estimate walks the configured counts', () => {
+    const row = { retry_after: 0, attempts: 1, ladder_code: 131049, ladder_attempts: 1 };
+    assert.equal(M.lastTryIfRefused(row, undefined, { retriesDefault: 5, retries131049: 5 }), 4 * 24 * HOUR,
+      'five day-rungs, one used: four more days if Meta keeps refusing');
+    assert.equal(M.lastTryIfRefused(row, undefined, { retriesDefault: 5, retries131049: 1 }), 0,
+      'with a count of one, the try already due is the last');
+  });
+
+  // Edge case the owner named: lowering a count below a contact's rung.
+  testAsync('changing counts mid-ladder applies from the next failure, at both entrances alike', async () => {
+    const savedRun = S.currentRunId, savedPhase = S.phase;
+    try {
+      const run = M.startRun('mid-ladder');
+      const [a, b] = [phone(), phone()];
+      M.buildRun(run, [a, b].map(dialStr => ({ dialStr, name: 'Rahul' })));
+      S.currentRunId = run; S.phase = 'idle';
+      // Both on 131049's ladder, two rungs climbed.
+      for (const p of [a, b]) {
+        M.recordRecipientRetry(run, p, 131049, Date.now());
+        M.recordRecipientRetry(run, p, 131049, Date.now());
+      }
+      const stored = M.recipientFor(run, a).retry_after;
+      await withCounts({ retries131049: 2 }, async () => {
+        assert.equal(M.recipientFor(run, a).retry_after, stored, 'a stored deadline is never rewritten by a settings change');
+        // Send-time entrance.
+        const row = M.recipientFor(run, a);
+        assert.equal(M.scheduleRetry({ name: 'Rahul', dialStr: a }, row, { errorCode: 131049, error: 'capped' }, '[t]', run), false,
+          'lowered below the rung, the next failure gives up — exhausted');
+        // Webhook entrance, same rung, same counts.
+        M.recordRecipientSent(run, b, 'wamid.midladder.b');
+        M.db.prepare("INSERT INTO messages (wamid, wa_id, dir, type, body, at, status, run_id) VALUES ('wamid.midladder.b', ?, 'out', 'template', 'x', ?, 'accepted', ?)")
+          .run(b, Date.now(), run);
+        const failure = M.applyStatus({ id: 'wamid.midladder.b', status: 'failed', errors: [{ code: 131049, title: 'x' }] });
+        assert.equal(M.handleDeliveryFailure(failure), 'exhausted', 'and the webhook entrance agrees with it');
+      });
+      await withCounts({ retries131049: 5 }, async () => {
+        const row = M.recipientFor(run, a);
+        const before = Date.now();
+        assert.equal(M.scheduleRetry({ name: 'Rahul', dialStr: a }, row, { errorCode: 131049, error: 'capped' }, '[t]', run), true,
+          'raised, the same contact has rungs left');
+        const after = M.recipientFor(run, a);
+        assert.ok(after.retry_after >= before + 24 * HOUR - 1000, 'still a day apart');
+        assert.equal(after.ladder_attempts, 3);
+      });
+    } finally { S.currentRunId = savedRun; S.phase = savedPhase; }
+  });
+
+  test('"Try N of M" never reads past its own end when a count is lowered', () => {
+    const pos = M.retryPosition({ ladder_code: 131049, ladder_attempts: 3, attempts: 3 }, { retriesDefault: 5, retries131049: 1 });
+    assert.deepEqual([pos.n, pos.of], [4, 4], 'the try they are waiting for is their last — not "Try 4 of 2"');
+    assert.match(M.retryExplanation({ ladder_code: 131049, ladder_attempts: 3, attempts: 3 }, { retriesDefault: 5, retries131049: 1 }),
+      /last try/);
+  });
+
+  // The loop's clock gate, with the real gate switched on for this one test and
+  // the clock moved to 23:30 IST.
+  testAsync('at night the loop parks until 05:00 and says so with the time', async () => {
+    const { QUIET } = require('./src/config');
+    const realNow = Date.now;
+    const savedQuiet = QUIET.on;
+    await withLoop(async () => graphOk('wamid.night.never'), async h => {
+      const istNow = new Date(realNow() + 5.5 * HOUR);
+      const tonight2330 = Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate(), 23, 30) - 5.5 * HOUR;
+      const offset = tonight2330 - realNow();
+      try {
+        QUIET.on = true;
+        Date.now = () => realNow() + offset;
+        const p = phone();
+        const run = h.stage([{ dialStr: p, name: 'Marco' }], 'night-pause');
+        h.start();
+        await h.until(() => S.phase === 'paused' && S.nightPauseUntil);
+        const resume = tonight2330 + 5.5 * HOUR;               // 05:00 IST the next morning
+        assert.equal(S.nightPauseUntil, resume, 'parked until 05:00, not 07:00 or 08:00');
+        assert.equal(S.pauseReason,
+          `Night pause — campaigns send only between 5:00 am and 11:00 pm IST. Sending resumes at ${M.istDateTime(resume)}.`,
+          'a campaign that stops at 23:00 and says only "paused" reads as broken');
+        assert.equal(M.buildState().nightPauseUntil, resume, 'and the screens get the instant, to say "tomorrow, 5:00 am"');
+        assert.equal(h.row(run, p).attempted_at, null, 'nobody is sent to at 23:30');
+      } finally { Date.now = realNow; QUIET.on = savedQuiet; }
+    });
+  });
+
+  // No copy may keep the old window or the old fixed counts.
+  test('no screen, README section or Meta explanation still says 07:00/08:00 or a fixed retry count', () => {
+    const read = f => fsx.readFileSync(pathx.join(__dirname, f), 'utf8');
+    const copy = ['README.md', 'public/ui.jsx', 'public/views/campaign.jsx', 'public/views/dashboard.jsx',
+                  'public/views/history.jsx', 'public/views/settings.jsx'].map(f => [f, read(f)]);
+    copy.push(['META_ERRORS', JSON.stringify(M.META_ERRORS)]);
+    for (const [f, text] of copy) {
+      for (const stale of [/0?7:00/, /0?8:00/, /five rungs/i, /six attempts/i, /three more (times|attempts)/i, /up to three days/i]) {
+        assert.doesNotMatch(text, stale, `${f} still says ${stale} — the window is 05:00–23:00 and the counts are the operator's`);
+      }
+    }
   });
 }
 

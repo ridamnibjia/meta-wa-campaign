@@ -14,7 +14,7 @@ Send approved WhatsApp marketing templates to bulk contacts using Meta's officia
 - **One-tap opt-out.** A "Stop promotions" button on every template; taps arrive by webhook and disable that contact for campaigns — while leaving them replyable in the inbox.
 - **Two-way inbox with attachments.** Inbound replies are threaded, and you can reply free-form — text or a file — inside Meta's 24-hour customer-service window. Files come from a reusable library, so one price list is uploaded once and sent to any number of contacts.
 - **Campaign history, with a downloadable report.** Every past campaign with its start and end, the message body *as it was sent*, and who was reached, delivered to, read by, or missed and why — plus a one-click spreadsheet of the whole thing: totals per outcome, then every contact with Meta's code, how many times they were tried, and what it means.
-- **A retry ladder that respects the night — and Meta's clock.** A failure about the moment rather than about the number goes back on the queue, entered both from the send response *and* from the late `failed` webhook Meta actually uses. Transient faults retry three hours apart, six attempts in all; the per-user marketing cap (`131049`) retries once a day for up to three days, because Meta asks for 24 hours between attempts and blocks harder when you retry sooner. Nothing goes out between 23:00 and 07:00 IST, checked against the clock at send time and not only when the deadline is written.
+- **A retry ladder that respects the night — and Meta's clock.** A failure about the moment rather than about the number goes back on the queue, entered both from the send response *and* from the late `failed` webhook Meta actually uses. Transient faults retry three hours apart; the per-user marketing cap (`131049`) retries once a day, because Meta asks for 24 hours between attempts and blocks harder when you retry sooner. How many times each retries is yours to set in Settings › Retries (5 and 3 out of the box). Campaigns send only between 05:00 and 23:00 IST, checked against the clock at send time and not only when the deadline is written.
 - **Storage management.** One page showing what the disk holds, what it is filled with, and what can safely be removed — with a hard line between files you uploaded and customer files under a retention promise.
 - **Cost estimates** before you start and a running spend figure while you send, per Meta's per-message pricing.
 - **Password gate.** The whole API and the socket sit behind one password. Without `APP_PASSWORD` set, the app refuses to serve anything rather than opening up.
@@ -390,14 +390,24 @@ A send that fails for a reason about the **moment** rather than about the
 Meta fault, or `131049` (the per-person marketing cap, which is counted across
 every business messaging that person and has nothing to do with your settings).
 
-Transient faults — a network throw, a rate limit, a Meta fault — get six
-attempts in all: the original, then five more three hours apart. `131049` walks
-its own ladder: three more attempts, **a day apart**, because Meta's
-per-user-limits page asks for at least 24 hours between attempts and warns that
-resending sooner can extend the block by up to another 24 hours. The old
-three-hour rungs were hammering the very cap they retried; day-scale retries are
-also how WATI, Interakt, Gallabox and the rest pace this error, and the pacing
-recovers a large share of initially-refused sends on its own.
+Transient faults — a network throw, a rate limit, a Meta fault — are retried
+**every three hours**, as many times as **Settings › Retries › Ordinary failures**
+says (default 5; 0 to 10, and 0 means never). `131049` walks its own ladder, with
+its **own** count in the same place (default 3; 0 to 10), **a day apart**
+whatever the count, because Meta's per-user-limits page asks for at least 24
+hours between attempts and warns that resending sooner can extend the block by
+up to another 24 hours. The old three-hour rungs were hammering the very cap they
+retried; day-scale retries are also how WATI, Interakt, Gallabox and the rest
+pace this error, and the pacing recovers a large share of initially-refused sends
+on its own. Raising the 131049 count does not make the cap lift sooner — it only
+means more days of trying. `131048` (Meta limiting your number over spam signals)
+is not configurable: it parks the whole campaign for 4, then 12, then 24 hours.
+
+Changing either count mid-campaign is allowed and applies from each contact's
+**next** failure; a deadline already scheduled keeps its time, and a contact
+already past a lowered count is given up on when their next try fails. Every
+screen says which try is next ("Try 2 of 4 · next tomorrow, 5:00 am") with M
+following the counts in force.
 
 **The ladder has two entrances, and the second is the busy one.** Meta answers
 most sends with HTTP 200 and a message id and only decides minutes or hours later
@@ -425,21 +435,21 @@ per-user marketing cap.
 
 ### Quiet hours
 
-Nothing goes out between **23:00 and 07:00 IST**. A notification at 3am is what
-gets a business blocked and reported, and that feeds the quality rating which
-gates your messaging limit.
+Campaigns send only between **05:00 and 23:00 IST** — first messages and retries
+alike. A notification at 3am is what gets a business blocked and reported, and
+that feeds the quality rating which gates your messaging limit.
 
 This is checked twice, because once was not enough:
 
-- Any retry deadline that would land in the window is moved to **08:00** when it
-  is written. (08:00 and not 07:00 on purpose — a whole night of deferred retries
-  comes due at one instant, and releasing that herd at 07:00 sharp releases it
-  while people are still asleep.)
+- Any retry deadline that would land between 23:00 and 05:00 is moved to
+  **05:00** when it is written. A whole night of deferred retries therefore comes
+  due at 05:00 and goes out from there at the campaign's own pace.
 - The loop also checks the **clock** before every single send, retry or not. A
   deadline is a promise about when a contact becomes sendable, not about when the
   loop reaches them: a backlog due at 21:30 that the loop only gets to at 00:02
   sends at 00:02, and that is exactly what happened before this check existed.
-  A campaign started at 23:30 parks until 08:00 for the same reason.
+  A campaign started at 23:30 parks until 05:00 for the same reason, and every
+  screen says so: "Night pause — sending resumes tomorrow, 5:00 am".
 
 Set `WA_QUIET_HOURS=0` to disable it. There is no UI switch — sending marketing
 at 3am should take writing it down in a file.
@@ -1083,7 +1093,7 @@ while true:
       else → phase = done, exit
 
   if daily cap reached      → sleep until midnight IST, continue
-  if inside quiet hours     → sleep until 08:00 IST, continue
+  if 23:00–05:00 IST        → night pause: sleep until 05:00 IST, continue
   if contact disabled since the queue was built → record 'disabled', continue
 
   POST to Meta API with template name + recipient phone
@@ -1091,8 +1101,8 @@ while true:
   if rate limited  → sleep retry-after, retry the SAME contact,
                      up to 3 times; after that fall through to the ladder
   if retryable and attempts remain
-                   → stamp retry_after on the row (+3h, deferred past
-                     quiet hours), continue
+                   → stamp retry_after on the row (+3h, or +24h for 131049,
+                     deferred past quiet hours), continue
   if undeliverable → disable the contact, record it, continue
   if other error   → record 'failed' on the queue row, log it, continue
 
@@ -1209,7 +1219,7 @@ a working default.
 | `PORT` | `3000` | Server port. |
 | `BIND_HOST` | `127.0.0.1` | Interface the server listens on. Auto-detected as `0.0.0.0` on Render (`process.env.RENDER` is set for you there); the Docker image sets it explicitly, since loopback inside a container is unreachable through a published port. Change it only if you know your host needs it — the default is the safe one. |
 | `WA_DATA_DIR` | the app directory | Where `wa.db`, `warmup.json`, `campaign.json` and the other state files live. The Docker image sets this to `/data`, the mounted volume; outside Docker, leave it unset unless you specifically want state kept somewhere other than the checkout. |
-| `WA_QUIET_HOURS` | on | Set to `0` to let campaigns send between 23:00 and 07:00 IST. Deliberately env-only — there is no UI switch, because night notifications are what get a number blocked and reported. |
+| `WA_QUIET_HOURS` | on | Set to `0` to let campaigns send between 23:00 and 05:00 IST. Deliberately env-only — there is no UI switch, because night notifications are what get a number blocked and reported. |
 
 ### Backup (`scripts/backup.sh` only — the app never reads these)
 
@@ -1252,7 +1262,7 @@ estimate.** Set these to your own country's rates from
 
 The **App behavior** column is `skipDisposition()` in `src/lib/errors.js`, and it
 is the same table the skip report groups by. `retry` puts the contact back on the
-queue (three hours apart by default, a day apart for `131049`, never at night);
+queue (three hours apart by default, a day apart for `131049`, as many times as Settings › Retries says, never at night);
 `fix` means retrying unchanged just reproduces the failure once per contact — and
 the codes that fail *every* contact identically (`haltsCampaign()`: token,
 billing, template, account) pause the whole campaign with the contact still
@@ -1267,7 +1277,7 @@ pending, so Resume after the fix loses nobody.
 | `131057` | Account in maintenance mode | `retry` |
 | `131000`, `131016` | Meta fault it tells you is transient | `retry` |
 | `130429`, `80007`, `4` | Rate limit | Slept off in the loop **three times**, then handed to the ladder so one throttled number cannot own the campaign |
-| `130472` | Meta held this recipient back for a marketing experiment | `unclassified` on purpose — a holdout window runs for days, so all six attempts would land inside it, but the contact is fine and must not be written off |
+| `130472` | Meta held this recipient back for a marketing experiment | `unclassified` on purpose — a holdout window runs for days, so every retry would land inside it, but the contact is fine and must not be written off |
 | `-1` | Network error (no response from Meta) | `retry` — the blip that used to drop one contact from a run forever |
 | `131047` | Re-engagement window expired | `fix` — we sent the wrong kind of message |
 | `132000`, `132001` | Template not found / not approved | `fix` — check the name, or approve it in the dashboard |

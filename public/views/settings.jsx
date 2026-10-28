@@ -10,6 +10,13 @@ function SettingsView() {
   // { msg, ok } | null — ok picks the badge's tone, so a network failure does
   // not flash the same green pill a real save does.
   const [saved,    setSaved]    = useState(null);
+  // Strings, not numbers: the server validates (whole number, 0–10) and says
+  // why it refused — a field that clamped or parsed here would hide that.
+  const [retries,  setRetries]  = useState({ retriesDefault: '5', retries131049: '3' });
+  useEffect(() => {
+    const c = ss.config || {};
+    setRetries({ retriesDefault: String(c.retriesDefault ?? 5), retries131049: String(c.retries131049 ?? 3) });
+  }, [ss.config?.retriesDefault, ss.config?.retries131049]);
 
   // Only the counts are read here — the list itself lives on the Contacts page.
   // size=1 because this asks a question about totals, not about rows: the
@@ -44,6 +51,11 @@ function SettingsView() {
     const r = await api.post('/api/config', { delaySec: settings.delaySec, dailyCap: settings.dailyCap })
       .catch(() => ({ ok: false, error: 'Network error — nothing was saved' }));
     flash(r.ok ? 'Pacing saved' : r.error, r.ok);
+  };
+  const saveRetries = async () => {
+    const r = await api.post('/api/config', retries)
+      .catch(() => ({ ok: false, error: 'Network error — nothing was saved' }));
+    flash(r.ok ? 'Retries saved' : r.error, r.ok);
   };
   const savePrices = async () => {
     const r = await api.post('/api/config', { prices })
@@ -145,6 +157,48 @@ function SettingsView() {
             </p>
           )}
           <Button size="sm" onClick={savePacing}>Save pacing</Button>
+        </CardContent>
+      </Card>
+
+      {/* Retries. Two counts on purpose (owner decision): ordinary failures and
+          Meta's per-person marketing cap are different problems, on different
+          clocks, and one number for both would either hammer the cap or give up
+          on a network blip too soon. 131048 is not here — its 4h/12h/24h park
+          is about the whole number and is not the operator's to shorten. */}
+      <Card>
+        <CardHeader><CardTitle>Retries</CardTitle></CardHeader>
+        <CardContent className="space-y-3">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="Ordinary failures — retry this many times"
+                   hint="Every 3 hours · 0 to 10 · 0 means never retry these">
+              <Input type="number" min="0" max="10" step="1" value={retries.retriesDefault}
+                     onChange={e => setRetries(p => ({ ...p, retriesDefault: e.target.value }))} />
+            </Field>
+            <Field label="Meta's per-person marketing limit (131049) — retry this many times"
+                   hint="Once a day · 0 to 10 · 0 means never retry these">
+              <Input type="number" min="0" max="10" step="1" value={retries.retries131049}
+                     onChange={e => setRetries(p => ({ ...p, retries131049: e.target.value }))} />
+            </Field>
+          </div>
+          <p className="text-xs text-muted-foreground">
+            <strong>Ordinary failures</strong> are the ones about the moment — a network blip, a
+            rate limit, a fault on Meta's side. They are tried again every three hours.
+          </p>
+          <p className="text-xs text-muted-foreground">
+            <strong>131049</strong> means the person has had as much marketing as Meta allows them
+            this period — from every business, not just you. Meta asks for at least 24 hours between
+            tries and warns that trying sooner can extend the block by up to another day, so these are
+            retried once a day whatever number you choose. A higher number does not make the limit
+            lift sooner; it only means more days of trying. To reach someone stuck here reliably, get
+            them to reply first — inside the 24-hour reply window the limit does not apply.
+          </p>
+          <p className="text-xs text-muted-foreground">
+            Changing either number during a campaign is fine: it applies from each person's{' '}
+            <strong>next</strong> failure. Retries already scheduled keep their time, and someone who
+            has already had more tries than a lowered number is given up on if their next one fails.
+            Nothing is sent between 11:00 pm and 5:00 am IST — anything due then waits for 5:00 am.
+          </p>
+          <Button size="sm" onClick={saveRetries}>Save retries</Button>
         </CardContent>
       </Card>
 

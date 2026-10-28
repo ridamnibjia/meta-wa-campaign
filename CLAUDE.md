@@ -325,13 +325,16 @@ window counted across every business that messages that person**, and Meta's
 own per-user-limits page says wait AT LEAST 24 hours before resending AND that
 repeated resends inside a 24-hour window can extend the block by up to another
 24 hours. Five retries in fifteen hours was hammering the cap it was retrying.
-`backoffFor(code)` in `lib/errors.js` now hands BOTH entrances the
-code's own ladder: 131049 gets three rungs of 24h (the industry norm — WATI
-retries daily for up to 7 days, Gallabox 24/12/12, WANotifier and QuickReply
-3×24h), 131048 (the sender-level spam throttle) gets 4h/12h/24h, and everything
-else keeps the default five rungs of three hours. Do not shorten either ladder,
-and do not expect any ladder to zero 131049: the cap belongs to the recipient,
-not to the attempt. Reaching capped people reliably means the 24-hour service
+`backoffFor(code, counts)` in `lib/errors.js` hands BOTH entrances the
+code's own ladder: 131049 gets rungs of 24h (the industry norm — WATI retries
+daily for up to 7 days, Gallabox 24/12/12, WANotifier and QuickReply 3×24h),
+131048 (the sender-level spam throttle) gets 4h/12h/24h, and everything else
+gets rungs of three hours. HOW MANY rungs the default and 131049 ladders have is
+the operator's, in Settings — see "Retry counts are the operator's" below, an
+owner decision that supersedes the old "do not shorten either ladder". What is
+not negotiable is the spacing: 131049's rungs stay a day apart whatever the
+count, and no count zeroes 131049 — the cap belongs to the recipient, not to
+the attempt. Reaching capped people reliably means the 24-hour service
 window — a template that invites a reply, then a free-form send — which is what
 `sendMedia` exists for.
 
@@ -400,14 +403,14 @@ marketing is disabled on Cloud API, and its `META_ERRORS` entry names this
 switch as the fix.
 
 **Quiet hours are asked TWICE — of the deadline, and of the clock.**
-`lib/schedule.js` pushes any deadline landing 23:00–07:00 IST to 08:00. Night
+`lib/schedule.js` pushes any deadline landing 23:00–05:00 IST to 05:00. Night
 notifications are what recipients block and report, and that feeds the quality
 rating which gates the messaging tier. It is applied inside `scheduleRetry`
 before `retry_after` is stored, because that column is both what `nextPending`
 compares against and what the operator is shown — nudging the deadline anywhere
-else leaves the queue and the screen disagreeing. The 07:00–08:00 gap is grace,
-not an oversight: a whole night of deferred retries comes due at one instant, and
-releasing that herd at 07:00 sharp releases it while people are still asleep. The
+else leaves the queue and the screen disagreeing. There is no grace hour any
+more (owner decision, 2026-10, below): the window opens at 05:00 and a night of
+deferred retries comes due then, released at the loop's own pace. The
 wrap-across-midnight branch is load-bearing — a plain range check is wrong, and
 there is a test for a non-wrapping window that proves it.
 
@@ -417,12 +420,16 @@ them.** A rung due at 21:30 that a backlog only reaches at 00:02 sends at 00:02,
 and production did exactly that — 113 marketing templates between midnight and
 01:00 IST on a run whose every `retry_after` had been correctly deferred.
 `campaignLoop` now asks the same function of `Date.now()` before every send and
-parks until 08:00 if the answer moves. It gates the first pass too: a campaign
+parks until 05:00 if the answer moves, announced as "Night pause — … Sending
+resumes at <date>, 5:00 am" with `S.nightPauseUntil` published for the screens
+to render as "tomorrow, 5:00 am". It gates the first pass too: a campaign
 started at 23:30 is the same notification at the same hour, and the quality
 rating does not care which rung woke the recipient up. `QUIET_HOURS` in
 `config.js` exists for `test.js`, which drives the real loop and would otherwise
 park until morning for anyone running the suite at night — it is opt-OUT, env
-only, and deliberately not in the UI.
+only, and deliberately not in the UI. `QUIET.on` is the same flag as an object,
+which `lib/schedule.js:deferIfQuiet` reads, so the one test of the loop's night
+pause can switch the real gate on.
 
 **The phase string is `waiting`; no label says "waiting" alone.** State and
 presentation are allowed to differ. `ACTIVE_PHASES` (in `src/state.js`),
@@ -846,6 +853,44 @@ counts as a reference on the Storage page — both true. The attachment is locke
 while `campaignActive()`, like the template: `/api/config` refuses a changed
 `headerAssetId` before writing anything, and the picker renders locked.
 
+## Retry counts and the sending window (2026-10) — owner decisions
+
+These are the owner's decisions and they override the earlier notes that said
+the ladders and the 07:00/08:00 window must not change.
+
+**Retry counts are the operator's, and there are TWO of them.** Settings ›
+Retries holds `S.config.retriesDefault` — ordinary retryable failures, every
+three hours, default 5 — and `S.config.retries131049` — Meta's per-person
+marketing cap, once a day, default 3. Separate on purpose: one number for both
+would either hammer the cap or give up on a network blip too soon. Whole
+numbers 0–10, 0 meaning never retry; `/api/config` validates both up front with
+`Number()` and refuses anything else with the range (never coerces), writes
+nothing on a refusal, and saves campaign.json at once. 131048's 4h/12h/24h park
+is not configurable. Meta's warning stays the reason 131049's rungs are a day
+apart whatever its count: wait at least 24 hours, and resends inside 24 hours can
+extend the block by up to another 24 hours. A higher count is more days of
+trying, not a faster lift.
+
+`lib/` does not read state, so every ladder function takes the counts —
+`backoffFor`, `ladderPosition`, `retryPosition`, `retryExplanation`,
+`lastTryIfRefused`, `maxRetriesTotal` — and every caller passes
+`state.js:retryCounts()`: the send entrance (`scheduleRetry`, `wouldTryAgain`),
+the webhook entrance (`handleDeliveryFailure`), the finish estimate, the funnel
+rows and the skip report. One builder, so they cannot disagree. Malformed counts
+reaching lib (a hand-edited campaign.json) fall back to the shipped defaults.
+Changing a count mid-campaign applies from each contact's NEXT failure; stored
+`retry_after` values are never rewritten, and a contact already past a lowered
+count is exhausted on that failure. "Try N of M" follows the counts in force and
+never reads past its own end: M is at least N, so a lowered count shows the
+waited-for try as the last ("Try 4 of 4"), not "Try 4 of 2".
+
+**Campaigns send only 05:00–23:00 IST.** Quiet hours are [23:00, 05:00) and any
+deadline or the send-time clock gate landing in them moves to 05:00 — no 08:00,
+no grace hour, first pass and retries alike. `WA_QUIET_HOURS=0` remains the
+opt-out. The night park is announced with its time (above, "Quiet hours are
+asked TWICE"), and the Resume button is hidden for it because the server refuses
+a loop-owned pause anyway.
+
 ## Phase 1 hardening (2026-09) — decisions that look changeable but are not
 
 **131048 parks the loop, and the park is derived from the queue.** 131048 is a
@@ -872,7 +917,10 @@ ladder, and `ladderPosition()` is the one helper both entrances use. The obvious
 fix, `CASE WHEN error_code IS ?`, is wrong: `markSent` nulls `error_code` on
 every accept, and a webhook failure (131049's usual route) arrives after that
 accept, so the counter would reset to 1 forever — unbounded paid retries.
-`MAX_RETRIES_TOTAL = 8` stops two alternating codes looping.
+The total ceiling (`maxRetriesTotal(counts)`) stops two alternating codes
+looping. It is DERIVED — the two configurable ladders back to back, floored at
+131048's three — never a fixed number: a fixed 8 would silently cut a ten-rung
+default ladder at its eighth. At the shipped counts it is 8, as it always was.
 
 **While the warm-up rung is the cap in force, it counts a rolling 24 hours.**
 Meta's limit is unique recipients per rolling 24h, and a calendar day let two
@@ -1094,7 +1142,7 @@ rewritten once with `git filter-repo` to purge real data.
 - The deployment URL and hosting details are not mentioned publicly.
 
 **`failed` holds two populations, and each row says which.** A contact lands in
-"Failed, given up on" either by exhausting all six attempts *or* by carrying a
+"Failed, given up on" either by exhausting every attempt Settings allows *or* by carrying a
 code `skipDisposition()` does not name — `unclassified` never retries, so those
 were tried exactly once. On a real run of 775 the bucket was thirteen contacts,
 all `130472`, all with `attempts = 0`: none of them had ever been on the ladder,
@@ -1130,8 +1178,8 @@ not carry the list. UTF-8 BOM and `Blob`-on-click, for the reasons in Gotchas.
 
 **`130472` is explained but deliberately unclassified.** It is Meta's marketing
 holdout: a slice of recipients excluded to measure the effect on the rest. Not in
-`RETRY`, because a holdout window runs for days or weeks and all six attempts
-would land inside the same one — five guaranteed-useless sends per contact and a
+`RETRY`, because a holdout window runs for days or weeks and every retry would
+land inside the same one — guaranteed-useless sends per contact and a
 report promising retries that cannot work. Not in `PERMANENT` either: switching
 the contact off over a temporary holdout drops a real customer from every future
 campaign. `unclassified` is exactly the behaviour wanted — reported, never

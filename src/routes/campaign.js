@@ -1,7 +1,7 @@
 'use strict';
 const express = require('express');
 const { CFG } = require('../config');
-const { S, flags, log } = require('../state');
+const { S, flags, retryCounts, log } = require('../state');
 const { broadcast } = require('../services/status');
 const { isDisabled, markMessaged, getRow } = require('../services/contacts');
 const { W, effectiveCap, graduated, markWarmupDay, capWindow, warmupDay, adoptQuality } = require('../services/warmup');
@@ -374,7 +374,7 @@ function detailFor(r, active, stop = null) {
   // current code's ladder (lib/errors.js:retryPosition), with the overall
   // total added only when it differs — a code switch must never read "Try 5
   // of 4".
-  const pos = r.skipped_reason === 'retry' ? retryPosition(r) : null;
+  const pos = r.skipped_reason === 'retry' ? retryPosition(r, retryCounts()) : null;
   const tried = r.skipped_reason !== 'retry' ? `Tried ${(r.attempts || 0) + 1}×`
     : active ? `Try ${pos.n} of ${pos.of}${pos.overall !== pos.n ? ` (${pos.overall} tries in all)` : ''}`
         + ` · next ${r.retry_after ? istDateTime(r.retry_after) : 'shortly'}`
@@ -384,7 +384,7 @@ function detailFor(r, active, stop = null) {
   // do" dash of its own, and three in one line stops being a sentence.
   // Beside "Try N of M" the tries left are derived, never META_ERRORS' fixed
   // "up to three more times", which is false from try 3 on.
-  return `${tried}. ${pos && active ? retryExplanation(r) : meaning}`;
+  return `${tried}. ${pos && active ? retryExplanation(r, retryCounts()) : meaning}`;
 }
 
 router.get('/campaign/skips', (req, res) => {

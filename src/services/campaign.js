@@ -1,7 +1,7 @@
 'use strict';
 const { CFG, FILES, TIMEOUTS } = require('../config');
 const { readJSON, writeJSON, debouncedWriter } = require('../lib/store');
-const { S, flags, ACTIVE_PHASES, campaignActive, log, sleep } = require('../state');
+const { S, flags, retryCounts, ACTIVE_PHASES, campaignActive, log, sleep } = require('../state');
 const { broadcast } = require('./status');
 const { isDisabled, disable, markMessaged, getRow } = require('./contacts');
 const { effectiveCap, markWarmupDay, capWindow, capCount, warmupDay,
@@ -293,7 +293,9 @@ const RATE_LIMIT_RETRIES = 3;
 // null run — a row that matches nothing, so the retry is simply lost.
 function scheduleRetry(contact, row, result, n, runId = S.currentRunId) {
   if (skipDisposition(result.errorCode) !== 'retry') return false;
-  const { ladder, made, exhausted } = ladderPosition(row, result.errorCode);
+  // The counts in force now (Settings › Retries) — the same object the webhook
+  // entrance and the finish estimate ask with.
+  const { ladder, made, exhausted } = ladderPosition(row, result.errorCode, retryCounts());
   if (exhausted) {
     log('warn', `${n} ${contact.name} — still failing after ${(row.attempts || 0) + 1} attempts, reporting it [${result.errorCode}]`);
     return false;
@@ -442,7 +444,7 @@ function handleDeliveryFailure({ waId, runId, wamid, code }) {
   // rebuilt. Nothing to put back.
   if (!row || row.wamid !== wamid) return 'stale';
 
-  const { ladder, made, exhausted } = ladderPosition(row, code);
+  const { ladder, made, exhausted } = ladderPosition(row, code, retryCounts());
   if (exhausted) {
     // This code's whole ladder is spent, or the contact has used up the total
     // ceiling. The cap belongs to the recipient, not to the attempt, so there is
@@ -476,7 +478,8 @@ function handleDeliveryFailure({ waId, runId, wamid, code }) {
 // retries later. Everything else is a final answer about this contact.
 function wouldTryAgain(result, row) {
   if (haltsCampaign(result.errorCode) || result.rateLimit || result.transient) return true;
-  return skipDisposition(result.errorCode) === 'retry' && !ladderPosition(row, result.errorCode).exhausted;
+  return skipDisposition(result.errorCode) === 'retry'
+    && !ladderPosition(row, result.errorCode, retryCounts()).exhausted;
 }
 
 // Waits in slices rather than in one call, so Stop and Pause are answered in a
@@ -591,7 +594,7 @@ function campaignBlocker() {
 // ── Campaign loop ──────────────────────────────────────────────────────────────
 function startLoop() {
   if (flags.running) return;
-  flags.pauseFlag = false; flags.stopFlag = false; flags.running = true;
+  flags.pauseFlag = false; flags.stopFlag = false; flags.running = true; S.nightPauseUntil = null;
   campaignLoop().catch(e => {
     flags.running = false;
     // Park honestly. Left as it was, the phase went on saying 'running' with no
@@ -602,6 +605,7 @@ function startLoop() {
     // because the queue is on disk — and the reason is not USER_PAUSE, so a
     // reboot resumes it on its own like every other pause the loop gave itself.
     log('error', 'Loop: ' + (e?.message ?? e));
+    S.nightPauseUntil = null;
     if (flags.stopFlag) {
       // A Stop or Reset already in flight is the operator's last word: both
       // mean idle, exactly as the loop's own stop exit leaves it. Parking it as
@@ -797,13 +801,21 @@ async function campaignLoop() {
     // It applies to the first pass too: a campaign started at 23:30 is the same
     // notification at the same hour, and the quality rating that gates the
     // messaging tier does not care which rung woke the recipient up.
+    //
+    // Announced as a NIGHT PAUSE with the resume time — the one park an
+    // operator most needs named: a campaign that stops at 23:00 and says only
+    // "paused" reads as broken. The sentence is absolute (stored, logged);
+    // S.nightPauseUntil carries the instant so the screens can say "today,
+    // 5:00 am" at read time.
     const gate = deferIfQuiet(Date.now());
     if (gate > Date.now()) {
       S.phase = 'paused';
-      S.pauseReason = `Quiet hours — sending pauses 23:00–07:00 IST and resumes at ${istDateTime(gate)}.`;
+      S.nightPauseUntil = gate;
+      S.pauseReason = `Night pause — campaigns send only between 5:00 am and 11:00 pm IST. Sending resumes at ${istDateTime(gate)}.`;
       log('info', S.pauseReason);
       saveCampaignNow(); broadcast();
       await sleepUntil(gate);
+      S.nightPauseUntil = null;
       if (!flags.stopFlag && !flags.pauseFlag) { S.phase = 'running'; S.pauseReason = null; broadcast(); }
       continue;
     }

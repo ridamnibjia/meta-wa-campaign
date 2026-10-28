@@ -3,7 +3,7 @@
 // Date.now() — every answer is a function of the timestamp handed in, which is
 // what lets test.js assert on 3am without waiting until 3am. The one setting it
 // reads is QUIET_HOURS, a constant fixed at boot.
-const { QUIET_HOURS } = require('../config');
+const { QUIET } = require('../config');
 
 // IST is UTC+05:30 and has no daylight saving, so the whole zone is this one
 // constant. Offsetting a UTC instant by it produces a Date whose *UTC* fields
@@ -15,12 +15,17 @@ const IST_OFFSET_MS = 5.5 * 3600000;
 // is the quality rating, because night notifications are what people block and
 // report — and the quality rating is what gates the messaging tier.
 //
-// resumeAt is 8 while the window ends at 7 on purpose. The extra hour is grace:
-// a night's worth of deferred retries all become due at the same instant, and
-// releasing that herd at 07:00 sharp is releasing it while people are still
-// asleep. A deadline that independently survived to 07:30 is a morning deadline
-// and fires on time.
-function deferPastQuietHours(at, { start = 23, end = 7, resumeAt = 8 } = {}) {
+// The sending window is 05:00–23:00 IST, for every campaign send, first pass and
+// retries alike: quiet hours are [23:00, 05:00), and anything landing in them
+// moves to 05:00. Owner decision (2026-10), and it replaces the old 23:00–07:00
+// window with its 08:00 resume — the extra "grace hour" that staggered a night's
+// worth of deferred retries off the moment people wake is gone on purpose: the
+// owner wants the morning's sends to start at 05:00. A night of deferred
+// retries therefore all comes due at 05:00 and goes out at the loop's own pace
+// from there (delaySec apart), which is the stagger that is left.
+const QUIET_WINDOW = Object.freeze({ start: 23, end: 5, resumeAt: 5 });
+function deferPastQuietHours(at, { start = QUIET_WINDOW.start, end = QUIET_WINDOW.end,
+                                   resumeAt = QUIET_WINDOW.resumeAt } = {}) {
   const ist  = new Date(at + IST_OFFSET_MS);
   const hour = ist.getUTCHours();          // UTC getter, IST value — see above
 
@@ -59,11 +64,11 @@ const nextIstMidnight = (at = Date.now()) => startOfIstDay(at) + 86400000 + 1200
 // both retry-deadline writers, and the finish estimate that has to land each
 // projected rung exactly where those writers would. WA_QUIET_HOURS=0 is the
 // operator's sanctioned opt-out, and it used to apply only to the clock gate — a
-// failure at 23:30 was still deferred to 08:00, so the deployment that
+// failure at 23:30 was still deferred to morning, so the deployment that
 // explicitly disabled quiet hours parked all night anyway. The arithmetic
 // itself stays callable as deferPastQuietHours, because the suite runs with the
 // flag off and still has to test it.
-const deferIfQuiet = t => (QUIET_HOURS ? deferPastQuietHours(t) : t);
+const deferIfQuiet = t => (QUIET.on ? deferPastQuietHours(t) : t);
 
 // ── Saying a time to an operator ───────────────────────────────────────────────
 // "Wed 21 Oct, 1:55 pm", always IST, always with the date. Every server string
@@ -95,5 +100,5 @@ function istDateTime(ms) {
   return `${IST_DAYS[ist.getUTCDay()]} ${ist.getUTCDate()} ${IST_MONTHS[ist.getUTCMonth()]}, ${istClock(ist)}`;
 }
 
-module.exports = { deferPastQuietHours, deferIfQuiet, IST_OFFSET_MS, startOfIstDay, nextIstMidnight,
+module.exports = { deferPastQuietHours, deferIfQuiet, QUIET_WINDOW, IST_OFFSET_MS, startOfIstDay, nextIstMidnight,
                    istDateTime };

@@ -7,7 +7,8 @@ const { buildState, broadcast } = require('../services/status');
 const { fetchAccountInfo } = require('../services/graph');
 const { CONTACT_FIELDS } = require('../services/campaign');
 const { W, saveWarmup, warmupCap, warmupStep, graduated, adoptQuality } = require('../services/warmup');
-const { missingParams } = require('../services/campaign');
+const { missingParams, saveCampaignNow } = require('../services/campaign');
+const { validRetryCount, RETRY_COUNT_MAX } = require('../lib/errors');
 const diagnostics = require('../services/diagnostics');
 const { replayUnprocessed } = require('../services/ingest');
 const { templateLocked } = require('../services/templates');
@@ -34,6 +35,26 @@ router.post('/config', (req, res) => {
   // or paused: a paused campaign resumes with whatever is picked. Before
   // anything is written, like the template check above. Re-sending the same
   // pick is not a change and passes.
+  // The retry counts (Settings › Retries). Validated together and up front, so a
+  // refused request writes nothing: Number(), a whole number, 0–10, and
+  // anything else is refused with the range — never coerced, because every
+  // coercion here spends money ("abc" → 0 retries, 2.7 → 2, 99 → 99 attempts at
+  // a capped person Meta has told us to leave alone). Blank is "not sent", the
+  // way the other fields treat it. Allowed mid-campaign: each contact's NEXT
+  // failure is ladder-checked against these, and deadlines already stored are
+  // left as they are.
+  const counts = {};
+  for (const [key, what] of [['retriesDefault', 'Retries for ordinary failures'],
+                             ['retries131049', 'Retries for Meta\'s per-person marketing limit (131049)']]) {
+    const raw = req.body[key];
+    if (raw === undefined || raw === null || String(raw).trim() === '') continue;
+    const n = Number(String(raw).trim());
+    if (!validRetryCount(n)) {
+      return res.json({ ok: false, error: `${what} must be a whole number from 0 to ${RETRY_COUNT_MAX}. Use 0 to never retry them.` });
+    }
+    counts[key] = n;
+  }
+
   if ('headerAssetId' in req.body && campaignActive()) {
     const next = req.body.headerAssetId ? Number(req.body.headerAssetId) : null;
     const now  = S.config.headerAssetId ?? null;
@@ -81,6 +102,10 @@ router.post('/config', (req, res) => {
     S.config.dailyCap = n;
   }
 
+  // After every refusal above, so a request refused for its delay or its cap
+  // has not already changed the retries.
+  Object.assign(S.config, counts);
+
   // Boolean, checked by type: a checkbox posts true or false and nothing else
   // may flip where marketing sends are routed.
   if (typeof req.body.mmLite === 'boolean') S.config.mmLite = req.body.mmLite;
@@ -110,6 +135,14 @@ router.post('/config', (req, res) => {
     log('info', `Pricing updated — marketing ${PRICES.currency}${PRICES.MARKETING} per delivered message`);
   }
 
+  // Persisted now rather than at the campaign's next save: S.config lives in
+  // campaign.json, and a setting that only reached the disk once a campaign
+  // happened to save would be lost by a restart in between.
+  if (Object.keys(counts).length) {
+    log('info', `Retries set — ordinary failures ${S.config.retriesDefault}× three hours apart, `
+      + `131049 ${S.config.retries131049}× a day apart. Applies from each contact's next failure.`);
+  }
+  saveCampaignNow();
   broadcast();
   res.json({ ok: true, configured: !!(CFG.phoneNumberId && CFG.accessToken) });
 });

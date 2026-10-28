@@ -85,15 +85,19 @@ const LIMITS = {
 
 const OPT_OUT_LABEL = 'Stop promotions';
 
-// The campaign loop refuses to send between 23:00 and 07:00 IST — night
-// notifications are what recipients block and report, and that feeds the quality
-// rating which gates the messaging tier.
+// The campaign loop sends only between 05:00 and 23:00 IST (owner decision,
+// 2026-10) — night notifications are what recipients block and report, and that
+// feeds the quality rating which gates the messaging tier.
+//
+// An object, so test.js can switch the real gate on for one test (the loop's
+// night pause) while the rest of the suite runs with it off.
 //
 // The knob exists for the test suite, which drives the real loop and would
 // otherwise park until morning for anyone who runs `npm test` after 23:00. It is
 // deliberately opt-OUT and not surfaced in the UI: an operator who wants to
 // message people at 3am should have to write it down in a file.
 const QUIET_HOURS = process.env.WA_QUIET_HOURS !== '0';
+const QUIET = { on: QUIET_HOURS };
 
 const FILES = {
   optOuts:  path.join(DATA_DIR, 'opt-outs.json'),
@@ -148,5 +152,5 @@ const MEDIA_LIMITS = {
 // WA_DATA_DIR is, and moves this along with everything else the app writes.
 const UPLOAD_DIR = process.env.WA_UPLOAD_DIR || path.join(DATA_DIR, 'uploads');
 
-module.exports = { CFG, PRICES, LIMITS, OPT_OUT_LABEL, QUIET_HOURS, FILES, PUBLIC_DIR, MEDIA_DIR, UPLOAD_DIR, ROOT,
+module.exports = { CFG, PRICES, LIMITS, OPT_OUT_LABEL, QUIET_HOURS, QUIET, FILES, PUBLIC_DIR, MEDIA_DIR, UPLOAD_DIR, ROOT,
                    DATA_DIR, TIMEOUTS, CLAMAV, MEDIA_LIMITS };

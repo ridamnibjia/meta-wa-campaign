@@ -141,6 +141,9 @@ function buildState() {
     // summary() builds the whole thread list to answer one integer.
     inboxUnread:    inbox.unreadCount(),
     pauseReason:    S.pauseReason,
+    // The instant a night pause ends (05:00 IST), or null — so every screen can
+    // say "Night pause — sending resumes today, 5:00 am" in the reader's terms.
+    nightPauseUntil: S.phase === 'paused' ? S.nightPauseUntil : null,
     config:         S.config,
     configured:     !!(CFG.phoneNumberId && CFG.accessToken),
     // Media headers need Meta's Resumable Upload API, which keys on the app id.

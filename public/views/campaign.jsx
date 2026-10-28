@@ -364,7 +364,10 @@ function CampaignBar({ ss, phase, onPause, onResume, onStop }) {
   const pct  = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
   const paused = phase === 'paused';
 
-  const [tone, label] = {
+  // A night pause is the loop's own and ends by itself at 05:00 — named, with
+  // the time, because "Paused" at 23:00 reads as broken.
+  const night = paused && ss.nightPauseUntil;
+  const [tone, label] = night ? ['warning', 'Night pause'] : {
     running: ['success', 'Sending'],
     waiting: ['warning', 'In progress — retrying'],
     paused:  ['warning', 'Paused'],
@@ -381,7 +384,13 @@ function CampaignBar({ ss, phase, onPause, onResume, onStop }) {
         {ss.config?.templateName && (
           <span className="truncate text-sm text-muted-foreground">“{ss.config.templateName}”</span>
         )}
-        {phase === 'waiting' ? (
+        {night ? (
+          <span className="text-sm">
+            <span className="font-medium">Night pause</span>
+            <span className="text-muted-foreground"> — sending resumes {whenIST(ss.nightPauseUntil)}</span>
+            {retrying > 0 && nextRetry && <span className="text-muted-foreground"> · {num(retrying)} waiting to retry, next {whenIST(nextRetry.at)}</span>}
+          </span>
+        ) : phase === 'waiting' ? (
           <span className="text-sm">
             <span className="font-medium">First pass done</span>
             <span className="text-muted-foreground"> — everyone on the list has been tried once. </span>
@@ -1064,12 +1073,15 @@ function Campaign() {
             <Alert variant="warning" title={`First pass done — ${num(ss.retrying || 0)} waiting to retry`}>
               {ss.nextRetry ? `Next try ${whenIST(ss.nextRetry.at)}. ` : ''}
               {ss.finish ? `If Meta keeps refusing, the last retries are due about ${whenIST(ss.finish.at)}. ` : ''}
+              {/* The counts are the operator's (Settings › Retries), so they are
+                  read from config rather than written into the sentence. */}
               These failed for a reason that may pass. Transient faults — a network blip, a rate
-              limit, a Meta hiccup — retry three hours apart. The per-person marketing cap
-              (131049) retries once a day for up to three days, because Meta itself asks for 24
-              hours between attempts and blocks harder when you retry sooner. Deadlines falling
-              in the night are pushed to 08:00. The campaign is not finished until then, and it
-              carries on by itself across a restart.
+              limit, a Meta hiccup — retry every three hours, up to {num(ss.config?.retriesDefault ?? 5)} times.
+              The per-person marketing cap (131049) retries once a day, up
+              to {num(ss.config?.retries131049 ?? 3)} times, because Meta itself asks for 24 hours between
+              attempts and blocks harder when you retry sooner. Campaigns send only between 5:00 am and
+              11:00 pm IST; anything due at night waits for 5:00 am. The campaign is not finished until
+              then, and it carries on by itself across a restart.
             </Alert>
           )}
           {/* Pause / Resume / Stop are not repeated here. They live in the bar
@@ -1085,7 +1097,9 @@ function Campaign() {
       {/* ── Right: live monitor ────────────────────────────────── */}
       <div className="space-y-4">
         {isPaused && ss.pauseReason && (
-          <Alert variant="warning" title="Paused" action={<Button size="sm" onClick={doResume}>Resume</Button>}>
+          <Alert variant="warning"
+                 title={ss.nightPauseUntil ? `Night pause — sending resumes ${whenIST(ss.nightPauseUntil)}` : 'Paused'}
+                 action={ss.nightPauseUntil ? null : <Button size="sm" onClick={doResume}>Resume</Button>}>
             {ss.pauseReason}
           </Alert>
         )}

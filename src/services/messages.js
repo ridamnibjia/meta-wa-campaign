@@ -1,6 +1,6 @@
 'use strict';
 const { db } = require('../lib/db');
-const { S, flags, campaignActive, log } = require('../state');
+const { S, flags, retryCounts, campaignActive, log } = require('../state');
 const { explainError, skipDisposition, SENDER_LEVEL, disableReasonFor,
         retryPosition, retryReason, retryExplanation, lastTryIfRefused } = require('../lib/errors');
 const { deferIfQuiet } = require('../lib/schedule');
@@ -1004,9 +1004,10 @@ const waitingRowsQ = db.prepare(WAITING_ROWS_SQL);
 function finishEstimate(runId) {
   if (runId == null || nextUntriedQ.get(runId)) return null;
   let at = null, count = 0;
+  const counts = retryCounts();   // the ladders as Settings has them now
   for (const r of waitingRowsQ.all(runId)) {
     if (r.retry_after == null) continue;
-    const last = lastTryIfRefused(r, deferIfQuiet);
+    const last = lastTryIfRefused(r, deferIfQuiet, counts);
     if (at === null || last > at) at = last;
     count++;
   }
@@ -1076,12 +1077,12 @@ function recipientsForRun(runId) {
     // A waiting row's sentence counts the tries actually left (retryExplanation);
     // the static META_ERRORS text names a fixed "how many more" that is only
     // true at the first refusal.
-    explanation: r.skipped_reason === 'retry' ? retryExplanation(r) : explainError(r.code),
+    explanation: r.skipped_reason === 'retry' ? retryExplanation(r, retryCounts()) : explainError(r.code),
     // Where a waiting contact stands — "Try 2 of 4", and why. Computed here, from
     // the ladder the loop will actually walk (lib/errors.js), rather than in the
     // browser, which does not know the ladders and must not grow a copy of them.
     retry: r.skipped_reason === 'retry'
-      ? { ...retryPosition(r), reason: retryReason(r.ladder_code ?? r.error_code) } : null,
+      ? { ...retryPosition(r, retryCounts()), reason: retryReason(r.ladder_code ?? r.error_code) } : null,
     disabledReason: r.disabled_reason,
     at: r.status_at || r.sent_at || r.attempted_at || null,
   }));

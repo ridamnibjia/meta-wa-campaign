@@ -65,7 +65,7 @@ function Dashboard() {
     // Its own label, not 'Sending': the loop can be asleep for hours between
     // retry attempts, and "Sending" over a four-hour sleep reads as a hang.
     waiting: ['warning', 'In progress — retrying'],
-    paused:  ['warning', 'Paused'],
+    paused:  ['warning', ss.nightPauseUntil ? 'Night pause' : 'Paused'],
     done:    ['secondary', 'Finished'],
     idle:    ['outline', 'Idle'],
   }[phase] || ['outline', phase];
@@ -95,7 +95,8 @@ function Dashboard() {
       </div>
 
       {ss.pauseReason && (
-        <Alert variant="warning" title={phase === 'waiting' ? 'Campaign in progress — retrying' : 'Campaign paused'}>
+        <Alert variant="warning" title={phase === 'waiting' ? 'Campaign in progress — retrying'
+          : ss.nightPauseUntil ? `Night pause — sending resumes ${whenIST(ss.nightPauseUntil)}` : 'Campaign paused'}>
           {ss.pauseReason}
         </Alert>
       )}
