@@ -1,4 +1,7 @@
-node_modules/
+# No trailing slash: a worktree's node_modules is often a SYMLINK to the main
+# checkout's, which `node_modules/` does not match — and the link's target is
+# an absolute path with a local username in it, in a public repo.
+node_modules
 # .env* rather than .env: deploys leave .env.bak-<timestamp> beside it, and a
 # bare `.env` rule does not match those — one `git add -A` on a box that has
 # them is a token in a public repo.

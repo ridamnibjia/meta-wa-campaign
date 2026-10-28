@@ -442,18 +442,17 @@ function Thread({ waId, onBack }) {
   const [pickerOpen, setPickerOpen] = useState(false);
   const endRef = useRef(null);
 
-  // Set when "Mark as unread" is pressed, to the conversation it was pressed
-  // on. Every newest-page fetch below is a GET that marks the thread read on
-  // the server (routes/inbox.js), so from that click on none may be made for
-  // it: not the push-driven refreshNewest, and not a load() that a reply or a
-  // file action started before the click and finishes after it. Then the
-  // conversation closes, as Gmail's does, so nothing is left to re-read it.
-  // A waId rather than a boolean, because this component is reused when
-  // another conversation is opened, and that one must load normally.
-  const markedUnread = useRef(null);
+  // Set when "Mark as unread" is pressed. Every newest-page fetch below is a
+  // GET that marks the thread read on the server (routes/inbox.js), so from
+  // that click on none may be made: not the push-driven refreshNewest, and not
+  // a load() that a reply or a file action started before the click and
+  // finishes after it. Then the conversation closes, as Gmail's does, so
+  // nothing is left to re-read it. A plain flag is enough: Inbox mounts a
+  // fresh Thread per conversation (key={selected}), so it cannot leak into the
+  // next one.
+  const markedUnread = useRef(false);
   const [marking, setMarking] = useState(false);
   const [markError, setMarkError] = useState('');
-  useEffect(() => { markedUnread.current = null; setMarkError(''); }, [waId]);
 
   // `older` holds the pages walked back from the newest one, oldest page first.
   // Kept separate from `data` so a reload after sending a reply refreshes the
@@ -462,7 +461,7 @@ function Thread({ waId, onBack }) {
   const [loadingMore, setLoadingMore] = useState(false);
 
   const load = useCallback(() => {
-    if (markedUnread.current === waId) return;
+    if (markedUnread.current) return;
     setOlder([]);
     api.get(`/api/inbox/${waId}`).then(setData).catch(() => setData(null));
   }, [waId]);
@@ -474,7 +473,7 @@ function Thread({ waId, onBack }) {
   // page no longer overlaps the one on screen, more than a page arrived while
   // nobody was watching — reload is the only correct answer to that.
   const refreshNewest = useCallback(() => {
-    if (markedUnread.current === waId) return;
+    if (markedUnread.current) return;
     api.get(`/api/inbox/${waId}`).then(fresh => {
       // Set from inside the updater below, then acted on after it returns —
       // setData's updater must stay a pure function of (cur, fresh) since
@@ -557,21 +556,21 @@ function Thread({ waId, onBack }) {
   };
 
   const markUnread = async () => {
-    markedUnread.current = waId;
+    markedUnread.current = true;
     setMarking(true); setMarkError('');
     const r = await api.post(`/api/inbox/${waId}/unread`).catch(() => ({ ok: false, error: 'Network error' }));
     setMarking(false);
-    // Another conversation was opened while this was in flight: the mark
-    // stands, and there is nothing on screen left to close.
-    if (markedUnread.current !== waId) return;
     if (!r.ok) {
-      markedUnread.current = null;
+      markedUnread.current = false;
       return setMarkError(r.error || 'Could not mark this conversation unread');
     }
     // The fresh list first, so the row is already back under Unread when the
     // conversation closes rather than reappearing a moment later.
     await loadInbox();
-    if (markedUnread.current === waId) go('inbox');
+    // Only while this conversation is still the one on screen. If another was
+    // opened while the request was in flight, the mark stands, and closing
+    // THAT one would be the app acting on a click nobody made.
+    if (window.location.hash.replace(/^#\/?/, '') === `inbox/${waId}`) go('inbox');
   };
 
   if (!data) return <Empty icon="◌" title="Loading conversation…" />;
@@ -831,8 +830,13 @@ function Inbox() {
               and composer and scrolls only the messages between them, which
               needs this cell to be a fixed-height box, nothing more. */}
           <div className={cn('min-h-0', !selected && 'hidden md:block')}>
+            {/* key: one Thread per conversation. Reused across a switch, it
+                kept the reply typed for one customer in the box under the
+                next one — Send then delivered it to the wrong person — along
+                with an open file picker, and showed the previous transcript
+                under the new header until the new one loaded. */}
             {selected
-              ? <Thread waId={selected} onBack={() => go('inbox')} />
+              ? <Thread key={selected} waId={selected} onBack={() => go('inbox')} />
               : <Empty icon="←" title="Pick a conversation">Choose someone on the left to read the thread and reply.</Empty>}
           </div>
         </div>
