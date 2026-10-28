@@ -81,8 +81,13 @@ put('block', 'exe msi bat cmd com scr pif vbs vbe js jse mjs wsf wsh ps1 psm1 ja
 // The one attacker-controlled string that reaches a filesystem path. Everything
 // outside [a-z0-9] is dropped rather than escaped: a real extension has never
 // needed a character outside it, so there is nothing to trade away.
+//
+// Trailing dots and spaces come off first, because Windows drops them when it
+// saves a file: "evil.bat." lands on the operator's disk as evil.bat. Read as
+// written, that name had NO extension, so the gate never judged the .bat the
+// disk would run — the risk verdict and the saved file disagreed.
 function extOf(filename) {
-  const s = String(filename == null ? '' : filename);
+  const s = String(filename == null ? '' : filename).replace(/[.\s]+$/, '');
   const dot = s.lastIndexOf('.');
   if (dot < 0 || dot === s.length - 1) return '';
   const ext = s.slice(dot + 1).toLowerCase();
@@ -299,9 +304,11 @@ function downloadName({ filename, mime, type, at } = {}) {
   const name = filename == null ? '' : String(filename);
   if (knownExt(name)) return name;
   const ext  = DOWNLOAD_EXT.get(bareMime(mime)) || '';
-  // A trailing dot is not part of the name: "Invoice Oct." + .pdf must not
-  // read "Invoice Oct..pdf", and a name of only dots is no name at all.
-  const base = name.replace(/\.+$/, '');
+  // A trailing dot or space is not part of the name: "Invoice Oct." + .pdf must
+  // not read "Invoice Oct..pdf", and a name of only dots is no name at all.
+  // The same characters extOf ignores, so the extension this name ends up
+  // with is one classify() has already judged (or the allowlisted one added).
+  const base = name.replace(/[.\s]+$/, '');
   if (base.trim()) return base + ext;
   const when = istStamp(at);
   return `WhatsApp ${DOWNLOAD_LABEL.get(type) || 'File'}${when ? ` ${when}` : ''}${ext}`;

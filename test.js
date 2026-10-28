@@ -5444,6 +5444,18 @@ console.log('\nstorage — overview, listing, rename, bulk removal');
     assert.equal(dotted.asset.filename, 'Rate card.pdf', 'and a trailing dot is not an extension');
   });
 
+  // An upload of a blocked type is refused (saveUpload), and this name goes to
+  // every recipient as the document's filename — so a rename must not be the
+  // way round that: a text file renamed "offer.bat" runs on a dealer's PC.
+  test('a rename to a type that can run code is refused, trailing dot or not', () => {
+    const a = up('offer.pdf');
+    for (const bad of ['offer.bat', 'offer.exe.', 'offer.js ']) {
+      const r = renameAsset(a.asset.id, bad);
+      assert.equal(r.ok, false, `"${bad}" would reach every recipient as a file that runs code`);
+    }
+    assert.equal(getAsset(a.asset.id).filename, 'offer.pdf', 'and the name is left as it was');
+  });
+
   test('an ordinary name with spaces and dashes still renames', () => {
     const a = up('plain.pdf');
     const r = renameAsset(a.asset.id, 'Price list - August 2026 (final).pdf');
@@ -7594,6 +7606,24 @@ console.log('\ninbound media — save, serve, expire');
       'WhatsApp Image 2026-10-24 at 19.22.55.jpg', 'a name that is only dots is no name');
     assert.equal(downloadName({ type: 'document', mime: 'application/pdf', filename: 'setup.exe', at }),
       'setup.exe', 'a real extension is the customer\'s, even a dangerous one — the risk gate decides about that file, and renaming it would hide what it is');
+  });
+
+  // Windows drops trailing dots and spaces when it saves a file, so the
+  // operator's disk sees "evil.bat" for a customer's "evil.bat." — the risk
+  // gate must judge the same extension the disk will, and the name served must
+  // not end in anything the gate did not see.
+  test('a trailing dot or space cannot hide an extension from the risk gate', () => {
+    const script = Buffer.from('@echo off\r\nstart calc\r\n');
+    for (const name of ['evil.bat.', 'evil.bat ', 'evil.bat. . ', 'evil.exe...']) {
+      const ext = name.startsWith('evil.bat') ? '.bat' : '.exe';
+      assert.equal(extOf(name), ext, `"${name}" saves as …${ext} on Windows, so that is its extension`);
+      assert.equal(classify({ mime: 'application/pdf', filename: name, bytes: script }).tier, 'block',
+        `"${name}" must be judged as the ${ext} it becomes on disk, not as a file with no extension`);
+      for (const mime of ['application/pdf', 'application/octet-stream']) {
+        assert.equal(extOf(downloadName({ type: 'document', mime, filename: name, at: PHOTO_AT })), ext,
+          `${mime}: the served name must not end in an extension the gate never judged`);
+      }
+    }
   });
 
   test('every extension downloadName can add is one classify() itself rates safe or ok', () => {

@@ -24,7 +24,7 @@ const { FILES, MEDIA_DIR, UPLOAD_DIR, MEDIA_LIMITS } = require('../config');
 const { db }  = require('../lib/db');
 const { log } = require('../state');
 const { getAsset, deleteAsset, assetPath, discardInbound, inboundPath } = require('./media');
-const { knownExt } = require('../lib/filerisk');
+const { knownExt, classify } = require('../lib/filerisk');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -250,7 +250,13 @@ function renameAsset(id, filename) {
   // The same string is the document filename every recipient's phone saves, so
   // a rename that leaves the extension out keeps the old one. Without it,
   // "Price list Oct" went to the whole list as a file nothing would open.
-  const named = knownExt(name) ? name : name.replace(/\.+$/, '') + knownExt(asset.filename);
+  const named = knownExt(name) ? name : name.replace(/[.\s]+$/, '') + knownExt(asset.filename);
+  // saveUpload refuses the `block` tier, and this name reaches every recipient
+  // as the document's filename — so a rename must not be the way round it. A
+  // text file renamed "offer.bat" runs on a dealer's PC.
+  if (classify({ mime: asset.mime_type, filename: named }).tier === 'block') {
+    return { ok: false, error: `"${named}" is a type of file that can run code on the recipient's computer. Keep the file's own extension (${knownExt(asset.filename) || 'none'}).` };
+  }
 
   renameRow.run(named, asset.id);
   log('info', `Renamed asset ${asset.id}: "${asset.filename}" → "${named}"`);
