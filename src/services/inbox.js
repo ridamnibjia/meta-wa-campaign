@@ -115,6 +115,34 @@ function markRead(waId) {
   return { waId };
 }
 
+// Which threads the inbox lists: ones the customer has written in from.
+// Campaign sends give every recipient a thread too (recordOutbound), and those
+// are not conversations until somebody answers. ONE fragment, read by the list
+// query below and by markUnread: unreadCount() sums EVERY thread, so an unread
+// count on a thread the list does not show would put a number on the nav badge
+// that no row on the Inbox screen accounts for, and nothing could clear it.
+const REPLIED = 'last_inbound_at > 0';
+
+// max(), not = 1: a thread that already has three unread must not be told two
+// of them were read. Marking only ever raises the count.
+const raiseUnread = db.prepare(`UPDATE threads SET unread = max(unread, 1) WHERE wa_id = ? AND ${REPLIED}`);
+
+// "Mark as unread" — the operator read it and wants it back on the pile. null
+// for an unknown number, exactly as markRead, and an UPDATE rather than an
+// upsert, so marking a number nobody wrote from cannot invent a conversation.
+//
+// The caller must not fetch the newest page of this thread afterwards: GET
+// /inbox/:waId marks it read again, which is why the open conversation closes
+// itself once this succeeds (public/views/inbox.jsx, Thread).
+function markUnread(waId) {
+  if (!threadExists.get(waId)) return null;
+  if (!raiseUnread.run(waId).changes) {
+    return { ok: false, error: 'This contact has never written in, so there is no conversation in the inbox to mark unread. It will appear there once they reply.' };
+  }
+  emit('inbox', summary());
+  return { ok: true, waId };
+}
+
 // Free-form text, only inside the window. The check lives here rather than in
 // the route so it cannot be skipped by a caller — and it is re-checked against
 // the clock at send time, not against whatever the browser last rendered.
@@ -311,7 +339,7 @@ const listThreads = db.prepare(`
          (SELECT m.body FROM messages m WHERE m.wa_id = t.wa_id AND ${VISIBLE} ORDER BY m.at DESC, m.rowid DESC LIMIT 1) AS preview,
          (SELECT m.dir  FROM messages m WHERE m.wa_id = t.wa_id AND ${VISIBLE} ORDER BY m.at DESC, m.rowid DESC LIMIT 1) AS last_dir
     FROM threads t
-   WHERE (? = 1 OR t.last_inbound_at > 0)
+   WHERE (? = 1 OR ${REPLIED})
    ORDER BY t.last_at DESC
 `);
 
@@ -323,8 +351,9 @@ const getThread = db.prepare('SELECT wa_id, name, last_inbound_at FROM threads W
 // every webhook envelope, to sum a column and throw the list away. Threads
 // grow with the contact directory (recordOutbound upserts one per recipient),
 // so that scan grew with the business on the hottest path in the app.
-// unread only ever increments on inbound rows, so a plain sum is the same
-// number summary() computes.
+// unread is only ever raised on a thread the customer has written in from —
+// by an inbound row, or by markUnread, which refuses anything else (REPLIED) —
+// so a plain sum is the same number summary() computes.
 const sumUnreadQ = db.prepare('SELECT COALESCE(sum(unread), 0) AS n FROM threads');
 const unreadCount = () => sumUnreadQ.get().n;
 
@@ -534,5 +563,5 @@ function search(q, { waId = null, limit = 50 } = {}) {
   };
 }
 
-module.exports = { WINDOW_MS, PAGE_SIZE, CAPTION_LIMIT, isWindowOpen, recordInbound, markRead,
+module.exports = { WINDOW_MS, PAGE_SIZE, CAPTION_LIMIT, isWindowOpen, recordInbound, markRead, markUnread,
                    sendReply, sendMedia, summary, unreadCount, thread, describe, search };

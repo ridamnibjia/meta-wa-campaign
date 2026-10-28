@@ -442,6 +442,19 @@ function Thread({ waId, onBack }) {
   const [pickerOpen, setPickerOpen] = useState(false);
   const endRef = useRef(null);
 
+  // Set when "Mark as unread" is pressed, to the conversation it was pressed
+  // on. Every newest-page fetch below is a GET that marks the thread read on
+  // the server (routes/inbox.js), so from that click on none may be made for
+  // it: not the push-driven refreshNewest, and not a load() that a reply or a
+  // file action started before the click and finishes after it. Then the
+  // conversation closes, as Gmail's does, so nothing is left to re-read it.
+  // A waId rather than a boolean, because this component is reused when
+  // another conversation is opened, and that one must load normally.
+  const markedUnread = useRef(null);
+  const [marking, setMarking] = useState(false);
+  const [markError, setMarkError] = useState('');
+  useEffect(() => { markedUnread.current = null; setMarkError(''); }, [waId]);
+
   // `older` holds the pages walked back from the newest one, oldest page first.
   // Kept separate from `data` so a reload after sending a reply refreshes the
   // newest page without discarding the history already fetched.
@@ -449,6 +462,7 @@ function Thread({ waId, onBack }) {
   const [loadingMore, setLoadingMore] = useState(false);
 
   const load = useCallback(() => {
+    if (markedUnread.current === waId) return;
     setOlder([]);
     api.get(`/api/inbox/${waId}`).then(setData).catch(() => setData(null));
   }, [waId]);
@@ -460,6 +474,7 @@ function Thread({ waId, onBack }) {
   // page no longer overlaps the one on screen, more than a page arrived while
   // nobody was watching — reload is the only correct answer to that.
   const refreshNewest = useCallback(() => {
+    if (markedUnread.current === waId) return;
     api.get(`/api/inbox/${waId}`).then(fresh => {
       // Set from inside the updater below, then acted on after it returns —
       // setData's updater must stay a pure function of (cur, fresh) since
@@ -541,23 +556,61 @@ function Thread({ waId, onBack }) {
     load(); loadInbox();
   };
 
+  const markUnread = async () => {
+    markedUnread.current = waId;
+    setMarking(true); setMarkError('');
+    const r = await api.post(`/api/inbox/${waId}/unread`).catch(() => ({ ok: false, error: 'Network error' }));
+    setMarking(false);
+    // Another conversation was opened while this was in flight: the mark
+    // stands, and there is nothing on screen left to close.
+    if (markedUnread.current !== waId) return;
+    if (!r.ok) {
+      markedUnread.current = null;
+      return setMarkError(r.error || 'Could not mark this conversation unread');
+    }
+    // The fresh list first, so the row is already back under Unread when the
+    // conversation closes rather than reappearing a moment later.
+    await loadInbox();
+    if (markedUnread.current === waId) go('inbox');
+  };
+
   if (!data) return <Empty icon="◌" title="Loading conversation…" />;
 
   const msLeft = data.windowClosesAt ? data.windowClosesAt - Date.now() : 0;
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex items-center gap-3 border-b border-border p-4">
+      {/* Wraps on a narrow pane rather than squeezing the name to nothing:
+          beside the back arrow, Mark as unread and the reply-window badge, a
+          phone had room for a few pixels of who this conversation is with. A
+          wide pane still fits it all on one line. */}
+      <div className="flex flex-wrap items-center gap-3 border-b border-border p-4">
         <Button variant="ghost" size="sm" className="md:hidden" onClick={onBack}>←</Button>
-        <div className="min-w-0 flex-1">
+        <div className="min-w-[7rem] flex-1">
           <p className="truncate text-sm font-semibold">{data.name}</p>
           <p className="font-mono text-[11px] text-muted-foreground">+{data.waId}</p>
         </div>
+        {/* Only where the customer has written in. A thread that only campaign
+            sends ever touched is not in the inbox list, so the server refuses
+            to mark it (services/inbox.js, REPLIED) — and windowClosesAt is null
+            exactly then. The words show only where the pane is wide; this
+            header is already tight on a phone, so the envelope and its label
+            carry it everywhere else. */}
+        {data.windowClosesAt != null && (
+          <Button variant="ghost" size="sm" className="shrink-0" disabled={marking} onClick={markUnread}
+                  title="Mark as unread" aria-label="Mark as unread">
+            ✉<span className="hidden xl:inline">Mark as unread</span>
+          </Button>
+        )}
         <Badge variant={data.windowOpen ? 'success' : 'outline'}>
           {data.windowOpen ? `Reply window ${countdown(msLeft)}` : 'Window closed'}
         </Badge>
         <MediaInfo previewHours={data.previewHours} />
       </div>
+
+      {markError && (
+        <p className="border-b border-border px-4 py-2 text-[11px] font-medium text-destructive">{markError}</p>
+      )}
 
       {/* A transcript is what the two people said to each other, so a message
           Meta refused is not in it — the customer never saw it, cannot answer
@@ -716,11 +769,24 @@ function Inbox() {
   const [, full] = useRoute();
   const selected = full.split('/')[1] || null;
   const [q, setQ] = useState('');
+  // All or Unread. Plain component state rather than the hash, which is
+  // already `inbox/<waId>`: the filter only narrows the list already loaded.
+  const [show, setShow] = useState('all');
 
   useEffect(() => { loadInbox(); }, [loadInbox]);
 
   const open = waId => { setQ(''); go('inbox/' + waId); };
   const searching = q.trim().length >= 2;
+
+  // Conversations, not messages — the nav badge already counts messages.
+  const unreadThreads = threads.filter(t => t.unread > 0).length;
+  // The open conversation stays listed until it is left. Opening it is what
+  // marks it read (GET /inbox/:waId), so filtering on unread alone would pull
+  // the row out from under the operator the moment they clicked it. Picking
+  // another conversation, or going back, drops it like any other read one.
+  const listed = show === 'unread'
+    ? threads.filter(t => t.unread > 0 || t.waId === selected)
+    : threads;
 
   return (
     <div className="mx-auto max-w-6xl space-y-4">
@@ -741,13 +807,24 @@ function Inbox() {
         <div className="grid h-[calc(100dvh-11.5rem)] min-h-[28rem] md:grid-cols-[18rem_1fr] md:divide-x md:divide-border">
           {/* Thread list — hidden on mobile once a conversation is open */}
           <div className={cn('min-h-0 overflow-y-auto', selected && 'hidden md:block')}>
-            <div className="sticky top-0 z-10 border-b border-border bg-card p-2">
+            <div className="sticky top-0 z-10 space-y-2 border-b border-border bg-card p-2">
               <Input value={q} onChange={e => setQ(e.target.value)}
                      placeholder="Search messages and people" className="h-8 text-xs" />
+              {/* A search already spans every conversation, read or not, so
+                  while one is showing the toggle steps aside instead of
+                  quietly hiding results. It comes back as it was left. */}
+              <div className="flex gap-1" role="group" aria-label="Show conversations">
+                {[['all', 'All'], ['unread', `Unread (${num(unreadThreads)})`]].map(([key, label]) => (
+                  <Button key={key} size="sm" variant={show === key ? 'default' : 'ghost'}
+                          aria-pressed={show === key} disabled={searching} onClick={() => setShow(key)}>
+                    {label}
+                  </Button>
+                ))}
+              </div>
             </div>
             {searching
               ? <SearchResults q={q} onOpen={open} />
-              : <ThreadList threads={threads} selected={selected} open={open} />}
+              : <ThreadList threads={listed} selected={selected} open={open} unreadOnly={show === 'unread'} />}
           </div>
 
           {/* Transcript. NOT overflow-y-auto here: Thread pins its own header
@@ -764,10 +841,14 @@ function Inbox() {
   );
 }
 
-function ThreadList({ threads, selected, open }) {
+function ThreadList({ threads, selected, open, unreadOnly }) {
   return (
     <div className="divide-y divide-border">
-            {threads.length === 0 ? (
+            {/* Not the webhook advice below: under Unread an empty list means
+                everything has been read, not that nothing ever arrived. */}
+            {threads.length === 0 && unreadOnly ? (
+              <Empty icon="✓" title="No unread conversations">You're all caught up.</Empty>
+            ) : threads.length === 0 ? (
               <Empty icon="✉" title="No conversations yet">
                 When someone replies to a campaign message it appears here. Make sure the
                 <span className="font-mono"> messages </span> webhook field is subscribed in the Meta App Dashboard —
