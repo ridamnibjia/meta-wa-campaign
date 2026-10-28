@@ -130,14 +130,17 @@ async function sendTemplate(contact) {
     return { ok: false, error: 'Missing credentials', errorCode: -1 };
   }
   const params = buildParams(contact);
+  // Read once, beside the params: the file attach() resolves is the file this
+  // send reports having carried.
+  const assetId = S.config.headerAssetId ?? null;
 
   // The template a campaign sends is approved for the SHAPE of its header — a
   // document — not for a particular document. Resolving the asset here rather
   // than at approval is what lets next month's price list reuse this month's
   // approved template.
   const attach = async ({ force = false } = {}) => {
-    if (!S.config.headerAssetId) return null;
-    const h = await headerComponent(S.config.headerAssetId, { force });
+    if (!assetId) return null;
+    const h = await headerComponent(assetId, { force });
     if (!h.ok) throw new Error(h.error);
     return h.component;
   };
@@ -201,7 +204,12 @@ async function sendTemplate(contact) {
     // params travels back with the result so the caller renders the stored body
     // from exactly what was sent, rather than rebuilding it and hoping the two
     // agree. This is the whole "cannot drift" guarantee.
-    if (res.ok && data.messages?.[0]?.id) return { ok: true, messageId: data.messages[0].id, params };
+    //
+    // assetId travels the same way: the file this send actually carried, for
+    // messages.asset_id — what History counts as sent. null with no header.
+    if (res.ok && data.messages?.[0]?.id) {
+      return { ok: true, messageId: data.messages[0].id, params, assetId: header ? assetId : null };
+    }
     const err     = data.error || {};
     const code    = err.code        || 0;
     const subcode = err.error_subcode || 0;
@@ -908,7 +916,7 @@ async function campaignLoop() {
       const early = recordOutbound({ wamid: result.messageId, waId: contact.dialStr, name: contact.name,
                        body: renderBody(S.config.templateBody, result.params)
                              ?? `[template: ${S.config.templateName}]`,
-                       runId });
+                       runId, assetId: result.assetId });
       if (early) handleDeliveryFailure(early);   // its failure webhook beat this send's response
       // Re-read rather than a count plus one: the message row is already written,
       // and asking again is what keeps this line and the cap check reading the

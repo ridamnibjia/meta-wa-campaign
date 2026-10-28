@@ -6,7 +6,8 @@ const { broadcast } = require('../services/status');
 const { isDisabled, markMessaged, getRow } = require('../services/contacts');
 const { W, effectiveCap, graduated, markWarmupDay, capWindow, warmupDay, adoptQuality } = require('../services/warmup');
 const { recordOutbound, progressForRun, skippedForRun, listRuns, runDetail,
-        closeOutRun, runStopped, runWalked, discardUnstartedRun } = require('../services/messages');
+        closeOutRun, runStopped, runWalked, discardUnstartedRun,
+        restampRun, runTemplate } = require('../services/messages');
 const { normalizePhone } = require('../lib/phone');
 const { validateTemplate, adoptTemplate, renderBody } = require('../services/templates');
 const { fetchAccountInfo } = require('../services/graph');
@@ -74,7 +75,7 @@ router.post('/test-send', async (req, res) => {
       const early = recordOutbound({ wamid: r.messageId, waId: dialStr, name: contact.name,
                        body: renderBody(S.config.templateBody, r.params)
                              ?? `[template: ${S.config.templateName}]`,
-                       runId: S.currentRunId });
+                       runId: S.currentRunId, assetId: r.assetId });
       if (early) handleDeliveryFailure(early);   // its failure webhook beat this send's response
       log('success', `test send accepted — +${dialStr}`);
     } else {
@@ -115,6 +116,19 @@ router.post('/start', async (req, res) => {
   const stopped = runStopped(runId);
   if (stopped) {
     return res.json({ ok: false, error: `This campaign was stopped on ${istDateTime(stopped.at)} — a stopped campaign does not continue. Upload a list to start a new one.` });
+  }
+  // A run that has already sent is history for the template it sent. Carrying
+  // it on with a different one would split one campaign across two messages,
+  // and History could only name one of them. Rare now that Stop is final —
+  // a paused run is resumed, not started — but an idle run with people left on
+  // it can still exist, and it must not change what it is mid-list.
+  if (runWalked(runId)) {
+    const was = runTemplate(runId);
+    const differs = was?.name && (was.name !== S.config.templateName
+      || (was.language && S.config.templateLanguage && was.language !== S.config.templateLanguage));
+    if (differs) {
+      return res.json({ ok: false, error: `This campaign was started with ${was.name}${was.language ? ` (${was.language})` : ''} — switch back to ${was.name} to continue it, or upload the list again to send ${S.config.templateName}.` });
+    }
   }
   if (!staged.pending) return res.json({ ok: false, error: 'Every contact in this run has already been attempted. Upload a CSV to start a new one.' });
 
@@ -183,6 +197,9 @@ router.post('/start', async (req, res) => {
   // No failure counter to clear — the queue rows are the count now, and a Start
   // must not appear to erase failures that really happened.
   S.failLog = []; S.logs = [];
+  // The first Start is when the campaign's identity is decided, not the upload:
+  // History names what was sent (messages.js:restampRun). A no-op once walked.
+  restampRun(runId);
   // `running` is NOT cleared here. It means "a loop is executing" and only the
   // loop may set it — clearing it from a route was what let startLoop() spawn a
   // second walk over one queue while the first was still inside an await.

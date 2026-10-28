@@ -10975,6 +10975,103 @@ console.log('\ncampaign retries — the finish, the try count, the blocker');
   });
 }
 
+// ── History records what was actually sent ────────────────────────────────────
+console.log('\ncampaign retries — History records what was sent');
+{
+  const M = require('./server');
+  const { S, flags } = M;
+  const { CFG: CFGh } = require('./src/config');
+  let seq = 0;
+  const phone = () => `91900006${String(++seq).padStart(4, '0')}`;
+  const tmpl = (name, text) => ({ ok: true, json: async () => ({ data: [{
+    name, status: 'APPROVED', category: 'MARKETING', language: 'en',
+    components: [{ type: 'BODY', text }] }] }) });
+  const account = () => ({ ok: true, json: async () => ({ quality_rating: 'GREEN', messaging_limit_tier: 'TIER_1K' }) });
+
+  // Edge case 8. The upload is when the queue is staged; the Start is when the
+  // campaign decides what it is — SATVA was in History as "prom_1".
+  testAsync('the first Start re-stamps the run with the template it actually sends', async () => {
+    await withLoop(async url => {
+      if (String(url).includes('/message_templates')) return tmpl('dussehra', 'Happy Dussehra, {{1}}!');
+      if (String(url).endsWith('/messages')) return graphOk('wamid.restamp.1');
+      return account();
+    }, async h => {
+      CFGh.wabaId = 'test-waba';
+      S.config.templateName = 'template_1';          // selected when the CSV went up
+      S.config.templateBody = 'the wrong body';
+      const run = h.stage([{ dialStr: phone(), name: 'Asha' }], 'template_1');
+      M.db.prepare('UPDATE campaign_runs SET started_at = 1000 WHERE id = ?').run(run);
+      S.config.templateName = 'dussehra';            // then changed, then Start
+      S.config.templateLanguage = 'en';
+      S.config.paramValues = [{ source: 'name', value: '' }];
+      S.phase = 'idle';
+      const before = Date.now();
+      const r = await callRoute('post', '/start');
+      assert.equal(r.ok, true, r.error);
+      const d = M.runDetail(run);
+      assert.equal(d.label, 'dussehra', 'History names the template that was sent, not the one picked at upload');
+      assert.equal(d.body, 'Happy Dussehra, {{1}}!', 'and the body Meta approved for it');
+      assert.equal(d.language, 'en');
+      assert.ok(d.startedAt >= before, '"Started" is when it started, not when the list was uploaded');
+      await h.until(() => h.row(run, M.recipientsForRun(run)[0].phone).wamid);
+      // Once walked, nothing rewrites the record of what went out.
+      S.config.templateName = 'something_else';
+      assert.equal(M.restampRun(run), false);
+      assert.equal(M.runDetail(run).label, 'dussehra');
+    });
+  });
+
+  test('a list staged from the server keeps saying so after the re-stamp', () => {
+    const saved = { name: S.config.templateName, run: S.currentRunId };
+    try {
+      S.config.templateName = 'prom_1';
+      // What /upload-from-contacts stages (stageRun's own label), without its
+      // discard of whatever run is current in the suite at this moment.
+      const run = M.startRun('prom_1 (server list)');
+      M.buildRun(run, [{ dialStr: phone(), name: 'Rahul' }]);
+      S.config.templateName = 'satva';
+      M.restampRun(run);
+      assert.equal(M.runDetail(run).label, 'satva (server list)');
+    } finally { S.config.templateName = saved.name; S.currentRunId = saved.run; }
+  });
+
+  test('every template send records its file, and History counts people per file', () => {
+    const up = M.saveUpload({ buffer: Buffer.from('%PDF-1.4 SATVA series ' + Date.now()), originalname: 'SATVA-SERIES.pdf', mimetype: 'application/pdf' });
+    assert.equal(up.ok, true, up.error);
+    const run = M.startRun('satva');
+    const p = [phone(), phone(), phone()];
+    M.buildRun(run, p.map(dialStr => ({ dialStr, name: 'Marco' })));
+    p.forEach((ph, i) => {
+      M.recordRecipientSent(run, ph, `wamid.files.${i}`);
+      M.recordOutbound({ wamid: `wamid.files.${i}`, waId: ph, name: 'Marco', body: 'x', runId: run, assetId: up.asset.id });
+    });
+    M.applyStatus({ id: 'wamid.files.2', status: 'failed', errors: [{ code: 131026, title: 'x' }] });
+    // A test send on the same run is not someone on the list.
+    M.recordOutbound({ wamid: 'wamid.files.test', waId: phone(), name: 'Me', body: 'x', runId: run, assetId: up.asset.id });
+    const files = M.runDetail(run).files;
+    assert.deepEqual(files.map(f => [f.filename, f.people]), [['SATVA-SERIES.pdf', 2]],
+      'two people on the list got it — the refusal and the test send are not "sent"');
+  });
+
+  testAsync('the attachment is locked while a campaign is active, before anything is written', async () => {
+    const saved = { phase: S.phase, header: S.config.headerAssetId, delay: S.config.delaySec };
+    try {
+      const up = M.saveUpload({ buffer: Buffer.from('%PDF-1.4 locked ' + Date.now()), originalname: 'price-list.pdf', mimetype: 'application/pdf' });
+      S.config.headerAssetId = up.asset.id;
+      S.phase = 'paused';                              // a paused campaign resumes with whatever is picked
+      const r = await callRoute('post', '/config', { headerAssetId: null, delaySec: 9 }, './src/routes/settings');
+      assert.deepEqual(r, { ok: false, error: 'A campaign is sending with “price-list.pdf” attached right now — stop it before changing the attachment.' });
+      assert.equal(S.config.headerAssetId, up.asset.id, 'the file is unchanged');
+      assert.equal(S.config.delaySec, saved.delay, 'and a refused request mutates nothing at all');
+      const same = await callRoute('post', '/config', { headerAssetId: up.asset.id }, './src/routes/settings');
+      assert.equal(same.ok, true, 're-sending the same pick is not a change');
+      S.phase = 'idle';
+      const free = await callRoute('post', '/config', { headerAssetId: null }, './src/routes/settings');
+      assert.equal(free.ok, true, 'between campaigns the file is the operator\'s to change');
+    } finally { Object.assign(S, { phase: saved.phase }); S.config.headerAssetId = saved.header; S.config.delaySec = saved.delay; }
+  });
+}
+
 // ── Frontend scripts share one global scope ──────────────────────────────────
 console.log('\nfrontend — global scope');
 test('no top-level name is declared in two frontend scripts', () => {

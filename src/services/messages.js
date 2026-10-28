@@ -356,34 +356,79 @@ const insertRun = db.prepare(`
 //
 // ?? null on every bind is required: node:sqlite throws on an undefined bind,
 // and a campaign.json saved before this change carries no headerAssetId.
-function startRun(label) {
-  // The picked header is validated against the library before it is bound:
-  // node:sqlite enforces the header_asset REFERENCES, so a pick whose row was
-  // since deleted would make this INSERT throw "FOREIGN KEY constraint failed"
-  // and every CSV upload with it. A tombstoned pick is nulled too — its bytes
-  // are gone and every send of it would be refused by name anyway.
+// The picked header, validated against the library before it is bound:
+// node:sqlite enforces the header_asset REFERENCES, so a pick whose row was
+// since deleted would make the write throw "FOREIGN KEY constraint failed" —
+// and every CSV upload, or every Start, with it. A tombstoned pick is nulled
+// too — its bytes are gone and every send of it would be refused by name anyway.
+function pickedHeader() {
   let headerAsset = S.config.headerAssetId ?? null;
   if (headerAsset != null) {
     const a = require('./media').getAsset(headerAsset);
     if (!a || a.deleted_at) headerAsset = S.config.headerAssetId = null;
   }
+  return headerAsset;
+}
+
+function startRun(label) {
   const id = Number(insertRun.run(
     Date.now(),
     label ?? null,
     S.config.templateBody     ?? null,
     S.config.templateLanguage ?? null,
-    headerAsset,
+    pickedHeader(),
   ).lastInsertRowid);
   S.currentRunId = id;
   return id;
 }
 
+// ── History records what was SENT, not what was picked at upload ────────────────
+// A run is opened when the CSV is uploaded, and it used to be named and
+// described from whatever template was selected at that moment. The operator
+// then picked a different one and pressed Start — so SATVA's campaign is in
+// History as "prom_1", and Dussehra's as "template_1" with the wrong body and
+// no image. Re-stamped at the FIRST Start, after /start has adopted the
+// template from Meta and passed every check: label, body, language, header and
+// the start time ("Started" otherwise shows the upload time). Only ever before
+// the run is walked — once a message has gone out, the record of what it said
+// is history and nothing rewrites it.
+//
+// A run staged from the server's own contact list keeps saying so.
+const SERVER_LIST = ' (server list)';
+const restampQ = db.prepare(`
+  UPDATE campaign_runs SET started_at = ?, label = ?, template_body = ?, template_lang = ?, header_asset = ?
+   WHERE id = ?`);
+const runRecordQ = db.prepare('SELECT label, template_lang FROM campaign_runs WHERE id = ?');
+
+function restampRun(runId, at = Date.now()) {
+  if (runId == null || runWalked(runId)) return false;
+  const was = runRecordQ.get(runId)?.label || '';
+  const name = S.config.templateName || was.replace(SERVER_LIST, '') || null;
+  const label = name && was.endsWith(SERVER_LIST) ? name + SERVER_LIST : name;
+  restampQ.run(at, label, S.config.templateBody ?? null, S.config.templateLanguage ?? null, pickedHeader(), runId);
+  return true;
+}
+
+// Which template a run was STARTED with — its label, minus the server-list
+// suffix, and its language — for /start's refusal to continue a walked run
+// with a different one. null when nothing is recorded.
+function runTemplate(runId) {
+  const r = runId == null ? null : runRecordQ.get(runId);
+  if (!r) return null;
+  return { name: (r.label || '').replace(SERVER_LIST, '') || null, language: r.template_lang ?? null };
+}
+
 // The single outbound write path. Both the campaign loop and the test-send
 // route call this, which is what ends the two-parallel-stores problem — and it
 // is why a thread now shows the template that opened the conversation.
+//
+// asset_id is the template's header file, for a campaign or test send that had
+// one: what History counts ("SATVA-SERIES.pdf — 676 people"). Without it the
+// only record of the file was campaign_runs.header_asset, which is what the run
+// INTENDED — and the one thing the old History could not say was what went out.
 const insertOut = db.prepare(`
-  INSERT OR IGNORE INTO messages (wamid, wa_id, dir, type, body, at, status, run_id)
-  VALUES (?, ?, 'out', ?, ?, ?, 'accepted', ?)
+  INSERT OR IGNORE INTO messages (wamid, wa_id, dir, type, body, at, status, run_id, asset_id)
+  VALUES (?, ?, 'out', ?, ?, ?, 'accepted', ?, ?)
 `);
 
 // last_inbound_at is untouched: an outbound message does not open the customer
@@ -402,10 +447,11 @@ const upsertOutThread = db.prepare(`
 // exactly as services/ingest.js would have: what to do about a failure is a
 // campaign decision, and this module does not import the loop. Claimed after
 // the COMMIT, so the row the held status is about already exists.
-function recordOutbound({ wamid, waId, name, type = 'template', body = null, at = Date.now(), runId = null }) {
+function recordOutbound({ wamid, waId, name, type = 'template', body = null, at = Date.now(), runId = null,
+                          assetId = null }) {
   db.exec('BEGIN');
   try {
-    insertOut.run(wamid, waId, type, body, at, runId);
+    insertOut.run(wamid, waId, type, body, at, runId, assetId ?? null);
     upsertOutThread.run(waId, name || waId, at);
     db.exec('COMMIT');
   } catch (e) {
@@ -1214,6 +1260,27 @@ function listRuns({ limit = 100 } = {}) {
     });
 }
 
+// Which file each person on this run was actually sent, from the message rows —
+// a GROUP BY over what went out, not the run's own header_asset, which is what
+// it intended. Counted per PERSON (a contact the ladder reached on a second try
+// has two rows and is one person), only over sends Meta did not refuse, and
+// only over the run's own contacts: a test send is stamped with the current run
+// but is not someone on the list. A tombstoned file still names itself — the
+// bytes are gone, the record of what was sent is not.
+const runFilesQ = db.prepare(`
+  SELECT m.asset_id AS id, a.filename, a.deleted_at, count(DISTINCT m.wa_id) AS people
+    FROM messages m
+    JOIN run_recipients r ON r.run_id = m.run_id AND r.phone = m.wa_id
+    LEFT JOIN media_assets a ON a.id = m.asset_id
+   WHERE m.run_id = ? AND m.dir = 'out' AND m.type = 'template'
+     AND m.asset_id IS NOT NULL AND m.status IS NOT 'failed'
+   GROUP BY m.asset_id
+   ORDER BY people DESC`);
+const assetNameQ = db.prepare('SELECT filename, deleted_at FROM media_assets WHERE id = ?');
+
+const filesForRun = runId => (runId == null ? []
+  : runFilesQ.all(runId).map(f => ({ id: f.id, filename: f.filename, deleted: f.deleted_at != null, people: f.people })));
+
 function runDetail(runId) {
   const id = Number(runId);
   // Null, never a quiet fall back to the current run. A stale bookmark that
@@ -1230,6 +1297,8 @@ function runDetail(runId) {
     stoppedAt: r.stopped_at ?? null, stopNote: r.stop_note ?? null,
     status: statusForRun(id, progress.pending),
     language: r.template_lang, body: r.template_body, headerAsset: r.header_asset,
+    headerAssetName: r.header_asset != null ? (assetNameQ.get(r.header_asset)?.filename ?? null) : null,
+    files: filesForRun(id),
     counts: countsForRun(id), progress, funnel: funnelForRun(id),
     billable: billableForRun(id), nextRetry: nextRetryForRun(id), finish: finishEstimate(id),
     recipients: recipientsForRun(id),
@@ -1244,7 +1313,7 @@ function runDetail(runId) {
 module.exports = {
   applyStatus, STATUS_RANK, countsForRun, listRuns, runDetail,
   recordEnvelope, markEnvelopeProcessed, unprocessedWebhookCount,
-  startRun, recordOutbound,
+  startRun, restampRun, runTemplate, filesForRun, recordOutbound,
   buildRun, nextPending, recordRecipientSent, recordRecipientSkipped,
   recordRecipientRetry, recordRecipientStopped, requeueFailedRecipient, recipientFor, runExists,
   discardUnstartedRun, runWalked, closeOutRun, runStopped,
