@@ -227,6 +227,13 @@ const FUNNEL_ROWS = [
       : 'Failed for a reason that may pass, but this campaign is no longer running, so no further attempt will be made. Put them in a later campaign.') },
   { key: 'pending',     label: 'Not attempted yet',
     hint: 'Still in the queue, in CSV order.' },
+  // Closed out by Stop or Reset. Its own row rather than inside "retrying" or
+  // "failed": nothing is waiting on them (a stopped campaign never resumes),
+  // and Meta did not refuse them — the campaign ended first. Every row of a
+  // run lands in exactly one bucket, so leaving this out would make the card
+  // miss its own total by exactly the people Stop left un-messaged.
+  { key: 'stopped',     label: 'Not sent — campaign stopped', tone: 'text-warning',
+    hint: 'The campaign was stopped (or reset) before these people got their first or next try. Nobody will try them now — put them in a later campaign if you still want to reach them. Nothing was billed for them.' },
   // Two populations under one label, and the difference matters: some used all
   // six attempts, and some were never retried at all because their Meta code is
   // not on the retry whitelist. Each contact's row says which.

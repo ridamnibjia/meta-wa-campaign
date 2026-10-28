@@ -527,13 +527,57 @@ const markSkipped = db.prepare(`
 // ? with ?N).
 const LADDER_SET = `ladder_attempts = CASE WHEN ladder_code IS ? THEN ladder_attempts + 1 ELSE 1 END,
          ladder_code = ?`;
+//
+// `IS NOT 'stopped'`: a Stop is final, and it closes the queue synchronously
+// while a send can still be in flight. The loop checks stopFlag before it gets
+// here, but the guard is in SQL so that a write racing the close-out is a no-op
+// whatever the JS checked — parking a stopped contact back on the ladder is how
+// a campaign the operator ended comes back to message them.
 const markRetry = db.prepare(`
   UPDATE run_recipients
      SET skipped_reason = 'retry', error_code = ?, attempted_at = ?,
          retry_after = ?, attempts = attempts + 1,
          ${LADDER_SET}
-   WHERE run_id = ? AND phone = ?
+   WHERE run_id = ? AND phone = ? AND skipped_reason IS NOT 'stopped'
 `);
+
+// ── Stop is final ──────────────────────────────────────────────────────────────
+// Everyone the run still owed a message to — never tried, or waiting on the
+// ladder — is closed out as 'stopped'. They are RESOLVED, not pending: nothing
+// will ever walk this queue again, and leaving them as 'retry' is exactly the
+// limbo the owner found a month later, 72 people on screen as "retrying" for a
+// campaign that had been stopped. retry_after goes with it, because a deadline
+// nothing acts on is a promise the screen would go on making.
+//
+// attempted_at is left alone: it is when we last TRIED them, and ended_at is the
+// max of it. When the campaign was stopped is campaign_runs.stopped_at.
+//
+// One-off UPDATE, so the disjunction costs nothing — this is not the per-message
+// path nextPending's two-query split exists for.
+const closeOutQ = db.prepare(`
+  UPDATE run_recipients SET skipped_reason = 'stopped', retry_after = NULL
+   WHERE run_id = ? AND wamid IS NULL
+     AND (skipped_reason IS NULL OR skipped_reason = 'retry')`);
+// Stamped once. A second Stop, or a Reset after a Stop, must not move the date
+// the history line names — the first is when the operator ended it.
+const stampStopQ = db.prepare(
+  'UPDATE campaign_runs SET stopped_at = ?, stop_note = ? WHERE id = ? AND stopped_at IS NULL');
+const stoppedQ = db.prepare('SELECT stopped_at, stop_note FROM campaign_runs WHERE id = ?');
+
+// The send that was already on the wire when Stop landed, and failed. Truth for
+// a success wins outright (markSent has no guard: a message that went out went
+// out). A failure the campaign would have tried AGAIN is recorded as 'stopped'
+// with its code — the try happened, so the report can say what Meta answered —
+// and never as 'retry'. `attempts + 1` because for a stopped row the column is
+// the tries actually made, the same reading a retry row has (ui.jsx:triesFor).
+// It closes the row itself rather than assuming the route already did, so a
+// row the close-out somehow missed cannot be left pending under a stopped run.
+const markStoppedTry = db.prepare(`
+  UPDATE run_recipients
+     SET skipped_reason = 'stopped', retry_after = NULL, error_code = ?,
+         attempted_at = ?, attempts = attempts + 1
+   WHERE run_id = ? AND phone = ? AND wamid IS NULL
+     AND (skipped_reason IS NULL OR skipped_reason IN ('retry', 'stopped'))`);
 
 // The same ladder, entered from the other end. Meta accepted the send — so this
 // row already carries a wamid and the queue reads it as done — and only failed
@@ -575,6 +619,10 @@ const recipientQ = db.prepare(
 // Folding it into `skipped` would make a run with people still to message
 // report itself as finished — which is exactly the leak the retry ladder exists
 // to close.
+//
+// 'stopped' IS inside `skipped` — resolved, so a stopped run reads as finished —
+// and is also counted on its own, with the part of it nobody ever tried broken
+// out: progressForRun needs that to keep `attempted` honest.
 const progressQ = db.prepare(`
   SELECT count(*)                                                    AS total,
          sum(CASE WHEN wamid IS NOT NULL THEN 1 ELSE 0 END)          AS sent,
@@ -582,7 +630,11 @@ const progressQ = db.prepare(`
                    AND skipped_reason <> 'retry' THEN 1 ELSE 0 END)  AS skipped,
          sum(CASE WHEN skipped_reason = 'disabled' THEN 1 ELSE 0 END) AS disabled,
          sum(CASE WHEN wamid IS NULL
-                   AND skipped_reason = 'retry' THEN 1 ELSE 0 END)   AS retrying
+                   AND skipped_reason = 'retry' THEN 1 ELSE 0 END)   AS retrying,
+         sum(CASE WHEN wamid IS NULL
+                   AND skipped_reason = 'stopped' THEN 1 ELSE 0 END) AS stopped,
+         sum(CASE WHEN wamid IS NULL AND skipped_reason = 'stopped'
+                   AND attempted_at IS NULL THEN 1 ELSE 0 END)       AS stopped_untried
     FROM run_recipients WHERE run_id = ?
 `);
 
@@ -615,6 +667,11 @@ const BUCKET_CASE = `CASE
     WHEN r.skipped_reason = 'disabled' AND c.disabled_reason = 'failed_hard' THEN 'unreachable'
     WHEN r.skipped_reason = 'disabled'                                       THEN 'optedOut'
     WHEN r.skipped_reason = 'retry'                                          THEN 'retrying'
+    -- Closed out by Stop or Reset before anyone tried them again (or at all).
+    -- Its own bucket, ahead of the generic give-up below: "Meta refused them"
+    -- and "you ended the campaign first" are different facts, and filing these
+    -- under failed would blame Meta for the operator's Stop.
+    WHEN r.skipped_reason = 'stopped'                                        THEN 'stopped'
     -- Attempted and given up on: the send-time ladder exhausted, or a code that
     -- was never retryable. Which of the two buckets it belongs to is the error
     -- code's business — bucketOf() below, never a code list repeated in SQL.
@@ -661,7 +718,7 @@ function bucketOf(raw, code) {
 
 const ZERO_FUNNEL = {
   total: 0, delivered: 0, read: 0, sent: 0, pending: 0,
-  retrying: 0, failed: 0, unreachable: 0, optedOut: 0,
+  retrying: 0, stopped: 0, failed: 0, unreachable: 0, optedOut: 0,
 };
 
 // `unreachable` is the one an operator asked for by name: contacts nothing will
@@ -736,6 +793,37 @@ const recipientsQ = db.prepare(
           c.disabled_reason
    ${BUCKET_FROM} ORDER BY r.seq`);
 
+// Closes out a run (see closeOutQ) and, the first time it closes anyone — or
+// when `stamp` says the campaign was live when the operator ended it — records
+// when and why. One transaction, so the history line can never name a Stop
+// whose people are still on the ladder, or the reverse. Idempotent: a second
+// Stop finds nothing to close and a stamp already there.
+//
+// `stamp` exists for a Stop landing in the moment between the loop's last send
+// and its own 'done': nothing is left to close, but the operator DID end a live
+// campaign, and an unstamped run is one a late failure webhook would reopen.
+// A Stop on a run that had already finished passes false and stamps nothing.
+function closeOutRun(runId, { note = null, stamp = false, at = Date.now() } = {}) {
+  if (runId == null) return { closed: 0, stamped: false };
+  db.exec('BEGIN');
+  try {
+    const closed = Number(closeOutQ.run(runId).changes);
+    const stamped = (closed > 0 || stamp) && stampStopQ.run(at, note, runId).changes > 0;
+    db.exec('COMMIT');
+    return { closed, stamped };
+  } catch (e) {
+    db.exec('ROLLBACK');
+    throw e;
+  }
+}
+
+// { at, note } when the operator ended this run, else null.
+function runStopped(runId) {
+  if (runId == null) return null;
+  const r = stoppedQ.get(runId);
+  return r && r.stopped_at != null ? { at: r.stopped_at, note: r.stop_note } : null;
+}
+
 // Building a run twice for the same id replaces it: /upload-csv opens a fresh
 // run for every upload, so this only ever fires if a caller reuses one.
 const clearRun = db.prepare('DELETE FROM run_recipients WHERE run_id = ?');
@@ -761,8 +849,10 @@ const runWalkedQ   = db.prepare(`
 // prevent. A run with no recipients is already invisible in History (listRuns
 // filters `queued > 0` as "staged and never started is noise, not history"),
 // and any test sends filed under it keep a run row to name.
+const runWalked = runId => runId != null && !!runWalkedQ.get(runId);
+
 function discardUnstartedRun(runId) {
-  if (runId == null || runWalkedQ.get(runId)) return false;
+  if (runId == null || runWalked(runId)) return false;
   clearRun.run(runId);
   return true;
 }
@@ -803,8 +893,13 @@ const recordRecipientSkipped = (runId, phone, reason, errorCode = null) =>
 
 // Puts a contact back in the queue at a stated time instead of dropping them.
 // errorCode three times: error_code, then the two LADDER_SET terms.
+// True when the row was parked; false when a Stop had already closed it.
 const recordRecipientRetry = (runId, phone, errorCode, retryAfter) =>
-  markRetry.run(errorCode, Date.now(), retryAfter, errorCode, errorCode, runId, phone);
+  markRetry.run(errorCode, Date.now(), retryAfter, errorCode, errorCode, runId, phone).changes > 0;
+
+// An in-flight send that failed after Stop — see markStoppedTry.
+const recordRecipientStopped = (runId, phone, errorCode) =>
+  markStoppedTry.run(errorCode ?? null, Date.now(), runId, phone).changes > 0;
 
 // Same, for a send Meta accepted and then failed hours later. True when the row
 // was actually put back — false means the webhook was a redelivery, or was
@@ -833,11 +928,11 @@ const senderThrottleUntil = (runId, now = Date.now()) =>
 
 function progressForRun(runId) {
   if (runId == null) {
-    return { total: 0, sent: 0, skipped: 0, disabled: 0, retrying: 0, pending: 0, attempted: 0 };
+    return { total: 0, sent: 0, skipped: 0, disabled: 0, retrying: 0, stopped: 0, pending: 0, attempted: 0 };
   }
   const r = progressQ.get(runId);
   const total = r.total || 0, sent = r.sent || 0, skipped = r.skipped || 0;
-  const retrying = r.retrying || 0;
+  const retrying = r.retrying || 0, stopped = r.stopped || 0;
   // `pending` therefore includes the rows waiting on backoff. That is the point:
   // the run is not finished while any of them are outstanding.
   //
@@ -849,8 +944,16 @@ function progressForRun(runId) {
   // had simply stopped calling that attempt finished. Retries are inside it for
   // the same reason: we did message that person, and the ladder owing them
   // another go is what `pending` and `retrying` are for.
-  return { total, sent, skipped, disabled: r.disabled || 0, retrying,
-           pending: total - sent - skipped, attempted: sent + skipped + retrying };
+  //
+  // A Stop must not move it either way. The people it closes out are inside
+  // `skipped` now, and the ones nobody ever tried would have jumped the bar to
+  // 100% the instant Stop was pressed — reading as "everyone was messaged" about
+  // a campaign that was cut short. So they are taken back out. A stopped row
+  // that WAS tried (a retry closed out, or the send in flight at the Stop) has
+  // attempted_at, and stays counted, because it already was.
+  return { total, sent, skipped, disabled: r.disabled || 0, retrying, stopped,
+           pending: total - sent - skipped,
+           attempted: sent + skipped + retrying - (r.stopped_untried || 0) };
 }
 
 const billableForRun  = runId => (runId == null ? 0 : billableQ.get(runId).n || 0);
@@ -1001,6 +1104,7 @@ function lastRunSummary(already = null) {
 // ended. Exactly the rule the counters already follow.
 const runsQ = db.prepare(`
   SELECT r.id, r.started_at, r.label, r.template_lang, r.template_body, r.header_asset,
+         r.stopped_at, r.stop_note,
          (SELECT max(attempted_at) FROM run_recipients rr WHERE rr.run_id = r.id) AS ended_at,
          (SELECT count(*)          FROM run_recipients rr WHERE rr.run_id = r.id) AS queued
     FROM campaign_runs r
@@ -1010,6 +1114,7 @@ const runsQ = db.prepare(`
 
 const runRowQ = db.prepare(`
   SELECT r.id, r.started_at, r.label, r.template_lang, r.template_body, r.header_asset,
+         r.stopped_at, r.stop_note,
          (SELECT max(attempted_at) FROM run_recipients rr WHERE rr.run_id = r.id) AS ended_at
     FROM campaign_runs r
    WHERE r.id = ?
@@ -1017,11 +1122,15 @@ const runRowQ = db.prepare(`
 
 // Three words an operator can act on, none of them stored.
 //
-// ponytail: 'incomplete' cannot tell a campaign the operator stopped from one a
-// crash abandoned — both leave pending rows on a run nothing points at. The
-// label is honest either way ("Incomplete — 640 of 800 sent") and it costs no
-// column. If that distinction ever drives a decision, add a stopped_at written
-// by the /stop route alone and leave every other status derived.
+// A stopped run reads 'completed': Stop closes its queue out, so nothing is
+// pending, and the owner asked for exactly that — the history line under it
+// (campaign_runs.stopped_at) is what says it was the operator who ended it,
+// and how many people that left un-messaged. That column is the upgrade this
+// comment used to name for the day the distinction drove a decision; it does
+// now (a stopped run never resumes, never reopens, refuses a second Start), and
+// status itself stays derived. 'incomplete' is left for what it always meant:
+// pending rows on a run nothing walks — a superseded run, or one from before
+// Stop closed queues out.
 function statusForRun(runId, pending) {
   const isCurrent = runId === S.currentRunId;
   if (isCurrent && campaignActive()) return 'in-progress';
@@ -1047,6 +1156,7 @@ function listRuns({ limit = 100 } = {}) {
       const progress = progressForRun(r.id);
       return {
         id: r.id, label: r.label, startedAt: r.started_at, endedAt: r.ended_at,
+        stoppedAt: r.stopped_at ?? null, stopNote: r.stop_note ?? null,
         status: statusForRun(r.id, progress.pending),
         // The list line and the campaign it opens must not report different
         // numbers for one run, so both read the funnel.
@@ -1068,6 +1178,7 @@ function runDetail(runId) {
   return {
     id: r.id, label: r.label,
     startedAt: r.started_at, endedAt: r.ended_at,
+    stoppedAt: r.stopped_at ?? null, stopNote: r.stop_note ?? null,
     status: statusForRun(id, progress.pending),
     language: r.template_lang, body: r.template_body, headerAsset: r.header_asset,
     counts: countsForRun(id), progress, funnel: funnelForRun(id),
@@ -1086,7 +1197,8 @@ module.exports = {
   recordEnvelope, markEnvelopeProcessed, unprocessedWebhookCount,
   startRun, recordOutbound,
   buildRun, nextPending, recordRecipientSent, recordRecipientSkipped,
-  recordRecipientRetry, requeueFailedRecipient, recipientFor, runExists, discardUnstartedRun,
+  recordRecipientRetry, recordRecipientStopped, requeueFailedRecipient, recipientFor, runExists,
+  discardUnstartedRun, runWalked, closeOutRun, runStopped,
   nextRetryForRun, lastRunSummary, sentSince, slotFreesAt, SLOT_FREES_SQL, sendingDays, strandedWork,
   progressForRun, funnelForRun, bucketOf, skippedForRun, recipientsForRun, billableForRun,
   waIdForWamid, UNPROCESSED_COUNT_SQL, SENT_SINCE_SQL,

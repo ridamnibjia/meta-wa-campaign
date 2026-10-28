@@ -1573,7 +1573,7 @@ console.log('\nthe funnel — every contact in exactly one bucket');
   // Sums to `total` by construction, which is the contract the dashboard renders.
   // `read` is the one deliberate exception: it is a subset of delivered, so it is
   // left out of the sum rather than counted beside it.
-  const sums = f => f.delivered + f.sent + f.pending + f.retrying
+  const sums = f => f.delivered + f.sent + f.pending + f.retrying + f.stopped
                   + f.failed + f.unreachable + f.optedOut;
 
   let seq = 0;
@@ -1651,7 +1651,7 @@ console.log('\nthe funnel — every contact in exactly one bucket');
 
     const counted = {};
     for (const r of rows) counted[r.bucket] = (counted[r.bucket] || 0) + 1;
-    for (const k of ['delivered', 'sent', 'pending', 'retrying', 'failed', 'unreachable', 'optedOut']) {
+    for (const k of ['delivered', 'sent', 'pending', 'retrying', 'stopped', 'failed', 'unreachable', 'optedOut']) {
       assert.equal(counted[k] || 0, f[k],
         `the "${k}" list has ${counted[k] || 0} contacts but the card says ${f[k]}`);
     }
@@ -1705,7 +1705,7 @@ console.log('\nthe funnel — every contact in exactly one bucket');
     assert.equal(sums(f), f.total, 'and the buckets still sum to the list');
     const counted = {};
     for (const r of M.recipientsForRun(run)) counted[r.bucket] = (counted[r.bucket] || 0) + 1;
-    for (const k of ['delivered', 'sent', 'pending', 'retrying', 'failed', 'unreachable', 'optedOut']) {
+    for (const k of ['delivered', 'sent', 'pending', 'retrying', 'stopped', 'failed', 'unreachable', 'optedOut']) {
       assert.equal(counted[k] || 0, f[k], `the "${k}" list has ${counted[k] || 0} contacts but the card says ${f[k]}`);
     }
   });
@@ -3868,7 +3868,7 @@ console.log('\nrun_recipients — the send queue');
     recordRecipientSent(run, p[2].dialStr, 'wamid.c');
     assert.equal(nextPending(run), null, 'an exhausted queue is null, not an index past the end');
     assert.deepEqual(progressForRun(run),
-      { total: 3, sent: 2, skipped: 1, disabled: 0, retrying: 0, pending: 0, attempted: 3 });
+      { total: 3, sent: 2, skipped: 1, disabled: 0, retrying: 0, stopped: 0, pending: 0, attempted: 3 });
   });
 
   // The whole reason this table exists. The old design saved an integer, and an
@@ -3964,7 +3964,7 @@ console.log('\nrun_recipients — the send queue');
 
   test('progress for no run at all is zeroes, never a throw', () => {
     assert.deepEqual(progressForRun(null),
-      { total: 0, sent: 0, skipped: 0, disabled: 0, retrying: 0, pending: 0, attempted: 0 });
+      { total: 0, sent: 0, skipped: 0, disabled: 0, retrying: 0, stopped: 0, pending: 0, attempted: 0 });
     assert.equal(nextPending(null), null);
     assert.deepEqual(skippedForRun(null), []);
   });
@@ -5120,21 +5120,31 @@ console.log('\ndelivery failures that arrive over the webhook');
     }
   });
 
-  test('a webhook cannot restart a campaign the operator stopped', () => {
+  // Stop is final (the 2026-10 design): the late failure is recorded on the
+  // message row, and the queue is not touched — "the row still waits, for
+  // whenever it is started" is how 72 people sat as "retrying" for a month.
+  testAsync('a webhook cannot restart a campaign the operator stopped', async () => {
     const savedPhase = S.phase, savedRun = S.currentRunId, savedRunning = M.flags.running;
+    const savedFlags = { stop: M.flags.stopFlag, pause: M.flags.pauseFlag };
     const run = newRun();
     const p = people(1);
     try {
       buildRun(run, p);
       accepted(run, p[0], 'w.stopped');
       S.currentRunId = run;
-      S.phase = 'idle';                    // exactly what /stop leaves behind
-      assert.equal(webhook('w.stopped', 131049), 'retrying');
+      S.phase = 'waiting';                 // live — the last send is out, a failure may still come back
+      await callRoute('post', '/stop');
+      M.flags.stopFlag = false;            // no loop here to consume it
+      assert.equal(webhook('w.stopped', 131049), 'stopped');
       assert.equal(M.flags.running, false,
         'only a run that ran out of work by itself ends in "done" — restarting a stopped one '
         + 'would send to people the operator deliberately stopped sending to');
-      assert.equal(progressForRun(run).retrying, 1, 'the row still waits, for whenever it is started');
-    } finally { S.phase = savedPhase; S.currentRunId = savedRun; M.flags.running = savedRunning; }
+      assert.equal(progressForRun(run).retrying, 0, 'and nobody is put back on a ladder nothing will walk');
+      assert.ok(M.runStopped(run), 'a Stop of a live campaign is recorded even when nobody was left to close out');
+    } finally {
+      S.phase = savedPhase; S.currentRunId = savedRun; M.flags.running = savedRunning;
+      M.flags.stopFlag = savedFlags.stop; M.flags.pauseFlag = savedFlags.pause;
+    }
   });
 
   // ── A fault that fails every send, arriving after the accept ────────────────
@@ -9791,7 +9801,8 @@ console.log('\na Reset that lands mid-send');
       assert.equal(S.phase, 'idle', 'a Stop leaves the campaign idle, never "done" — done is what a failure webhook reopens');
       assert.equal(flags.pauseFlag, false, 'and no pause is left behind for the next Start to trip over');
 
-      assert.equal(refused('wamid.stopburst.3', 131049), 'retrying', 'the contact is still owed a message, for whenever the operator starts again');
+      assert.equal(refused('wamid.stopburst.3', 131049), 'stopped',
+        'Stop is final: the failure is on the message row, and nobody is put back on a ladder for a campaign that ended');
       await new Promise(r => setTimeout(r, 200));
       assert.equal(flags.running, false, 'but a webhook must not restart a campaign the operator stopped');
       assert.equal(sends, 3, 'nobody after the Stop is sent to');
@@ -10355,11 +10366,15 @@ testAsync('Stop, Pause or Reset inside the restart grace window is honoured; lef
   let sends = 0;
   await withLoop(async () => graphOk(`wamid.grace.${++sends}`), async h => {
     const { S, flags } = h.M;
-    const phone = '919000032001';
-    const run = h.stage([{ dialStr: phone, name: 'Asha' }], 'restart-grace');
+    // A fresh run per action: Stop and Reset now close the queue they end
+    // (Stop is final), so the next boot over the same run would find nobody
+    // owed a message and — correctly — announce nothing.
+    let n = 0, phone, run;
     // What a boot finds: campaign.json saying a run was sending, and a queue
     // with someone still owed a message.
     const boot = () => {
+      phone = `91900003200${++n}`;
+      run = h.stage([{ dialStr: phone, name: 'Asha' }], `restart-grace-${n}`);
       Object.assign(S, { currentRunId: run, phase: 'running', pauseReason: null });
       h.M.saveCampaignNow();
       Object.assign(S, { currentRunId: null, phase: 'idle', pauseReason: null });
@@ -10612,6 +10627,248 @@ console.log('\ncampaign retries — dates, Stop, Reset, the finish');
       assert.equal(M.istDateTime(WED_1355), 'Wed 21 Oct, 1:55 pm',
         'a host in another zone must still name the IST moment the operator lives in');
     } finally { if (saved === undefined) delete process.env.TZ; else process.env.TZ = saved; }
+  });
+}
+
+// ── Stop is final; Reset leaves no phantom ────────────────────────────────────
+console.log('\ncampaign retries — Stop and Reset close the queue');
+{
+  const M = require('./server');
+  const { S, flags } = M;
+  let seq = 0;
+  const phones = n => Array.from({ length: n }, () => `91900004${String(++seq).padStart(4, '0')}`);
+  const sumF = f => f.delivered + f.sent + f.pending + f.retrying + f.stopped
+                  + f.failed + f.unreachable + f.optedOut;
+  const rowOf = (run, phone) => M.db.prepare('SELECT * FROM run_recipients WHERE run_id = ? AND phone = ?').get(run, phone);
+  // A run the loop has walked, without the loop: one accepted, one on the
+  // ladder, the rest untried. `phase` is what the process would be saying.
+  const walkedRun = (label, n = 4) => {
+    const p = phones(n);
+    const run = M.startRun(label);
+    M.buildRun(run, p.map(dialStr => ({ dialStr, name: 'Asha' })));
+    M.recordRecipientSent(run, p[0], `wamid.${label}.0`);
+    M.db.prepare("INSERT INTO messages (wamid, wa_id, dir, type, body, at, status, run_id) VALUES (?, ?, 'out', 'template', 'hi', ?, 'accepted', ?)")
+      .run(`wamid.${label}.0`, p[0], Date.now(), run);
+    M.recordRecipientRetry(run, p[1], 131049, Date.now() + 86400000);
+    return { run, p };
+  };
+  // Routes write S, the flags and campaign.json; every test here puts them back.
+  const keep = async fn => {
+    const saved = { phase: S.phase, run: S.currentRunId, reason: S.pauseReason,
+                    stop: flags.stopFlag, pause: flags.pauseFlag, running: flags.running, logs: S.logs };
+    try { await fn(); }
+    finally {
+      Object.assign(S, { phase: saved.phase, currentRunId: saved.run, pauseReason: saved.reason, logs: saved.logs });
+      Object.assign(flags, { stopFlag: saved.stop, pauseFlag: saved.pause, running: saved.running });
+    }
+  };
+
+  // Edge case 1, both halves. The route closes the queue without waiting for
+  // the loop, so the send already on the wire has to settle its own row.
+  testAsync('Stop with a send in flight: a success is recorded as sent, the rest are stopped', async () => {
+    let run, p;
+    await withLoop(async () => { await callRoute('post', '/stop'); return graphOk('wamid.stopfly.ok'); }, async h => {
+      p = phones(2);
+      run = h.stage(p.map(dialStr => ({ dialStr, name: 'Rahul' })), 'stop-in-flight-ok');
+      h.start();
+      await h.until(() => !h.M.flags.running);
+      assert.equal(h.row(run, p[0]).wamid, 'wamid.stopfly.ok', 'a message that went out went out — truth beats the close-out');
+      assert.equal(h.row(run, p[0]).skipped_reason, null, 'and it is a sent row, not a stopped one');
+      assert.equal(h.row(run, p[1]).skipped_reason, 'stopped', 'the contact nobody reached is closed out, not left pending');
+      const f = M.funnelForRun(run);
+      assert.deepEqual([f.sent, f.stopped, f.pending, f.retrying], [1, 1, 0, 0]);
+      assert.equal(sumF(f), f.total, 'and the funnel still sums to the list');
+    });
+  });
+
+  testAsync('Stop with a send in flight: a retryable failure is stopped with its code, never put back on the ladder', async () => {
+    await withLoop(async () => {
+      await callRoute('post', '/stop');
+      return graphErr({ code: 131049, message: 'per-user marketing limit' });
+    }, async h => {
+      const p = phones(2);
+      const run = h.stage(p.map(dialStr => ({ dialStr, name: 'Marco' })), 'stop-in-flight-fail');
+      h.start();
+      await h.until(() => !h.M.flags.running);
+      const r = h.row(run, p[0]);
+      assert.equal(r.skipped_reason, 'stopped', 'a Stop is final — "retry" here is how a stopped person comes back');
+      assert.equal(r.error_code, 131049, 'and the report can still say what Meta answered');
+      assert.equal(r.retry_after, null, 'no deadline nothing will ever act on');
+      assert.equal(r.attempts, 1, 'for a stopped row the count is the tries actually made — one');
+      assert.equal(M.nextRetryForRun(run), null, 'nothing on this run waits for anything');
+    });
+  });
+
+  testAsync('Stop with a send in flight: a final answer about the number is still recorded as itself', async () => {
+    await withLoop(async () => {
+      await callRoute('post', '/stop');
+      return graphErr({ code: 131026, message: 'undeliverable' });
+    }, async h => {
+      const p = phones(1);
+      const run = h.stage(p.map(dialStr => ({ dialStr, name: 'Sarah' })), 'stop-in-flight-dead');
+      h.start();
+      await h.until(() => !h.M.flags.running);
+      assert.equal(M.funnelForRun(run).unreachable, 1,
+        'not on WhatsApp is the truth about them whether or not the operator had stopped');
+    });
+  });
+
+  // Edge case 2.
+  testAsync('a late failure webhook on a stopped run touches nothing and reopens nothing', async () => {
+    await keep(async () => {
+      const { run, p } = walkedRun('late-webhook');
+      S.phase = 'waiting';
+      await callRoute('post', '/stop');
+      flags.stopFlag = false;              // no loop here to consume it
+      const failure = M.applyStatus({ id: 'wamid.late-webhook.0', status: 'failed', errors: [{ code: 131049, title: 'capped' }] });
+      assert.ok(failure, 'the failure is still recorded on the message row');
+      assert.equal(M.handleDeliveryFailure(failure), 'stopped', 'a new outcome, asked before the queue is touched');
+      assert.equal(rowOf(run, p[0]).wamid, 'wamid.late-webhook.0', 'the queue row keeps its stamp');
+      assert.equal(M.runDetail(run).status, 'completed', 'the owner asked for a stopped run to read Completed');
+      await new Promise(r => setTimeout(r, 50));
+      assert.equal(flags.running, false, 'and no webhook restarts a campaign the operator ended');
+    });
+  });
+
+  // Edge case 3.
+  testAsync('a second Stop, or a Stop on a finished run, stamps nothing', async () => {
+    await keep(async () => {
+      const { run } = walkedRun('stop-twice');
+      S.phase = 'waiting';
+      const first = await callRoute('post', '/stop');
+      assert.equal(first.closed, 3, 'the retry and the two untried contacts');
+      const stamp = M.runStopped(run);
+      assert.ok(stamp, 'the first Stop is recorded');
+      flags.stopFlag = false;
+      await new Promise(r => setTimeout(r, 5));
+      const second = await callRoute('post', '/stop');
+      assert.equal(second.closed, 0);
+      assert.deepEqual(M.runStopped(run), stamp, 'the history line names the FIRST Stop, not the last click');
+      flags.stopFlag = false;
+
+      const done = M.startRun('stop-finished');
+      const q = phones(1);
+      M.buildRun(done, [{ dialStr: q[0], name: 'Asha' }]);
+      M.recordRecipientSent(done, q[0], 'wamid.stop-finished');
+      S.phase = 'done';
+      await callRoute('post', '/stop');
+      assert.equal(M.runStopped(done), null,
+        'a campaign that had already finished was not stopped by anyone — no "Stopped by you" line');
+    });
+  });
+
+  // Edge case 4.
+  testAsync('Stop while crash-parked closes the run out', async () => {
+    await keep(async () => {
+      const { run } = walkedRun('crash-parked');
+      Object.assign(S, { phase: 'paused', pauseReason: 'The send loop stopped on an error — boom.' });
+      flags.pauseFlag = true; flags.running = false;   // parked, no loop behind it
+      await callRoute('post', '/stop');
+      const prog = M.progressForRun(run);
+      assert.equal(prog.pending, 0, 'nobody is left waiting for a loop that is not there');
+      assert.equal(prog.stopped, 3);
+      assert.equal(M.runDetail(run).status, 'completed');
+    });
+  });
+
+  // Edge case 5, first half.
+  testAsync('Reset mid-campaign closes the run out as "Reset"', async () => {
+    await keep(async () => {
+      const { run } = walkedRun('reset-mid');
+      S.phase = 'running';
+      await callRoute('post', '/reset');
+      assert.equal(S.currentRunId, null);
+      assert.equal(M.progressForRun(run).stopped, 3, 'Reset ends the campaign as surely as Stop does');
+      assert.equal(M.runStopped(run).note, 'Reset', 'and History says which button did it');
+      assert.equal(M.strandedWork().runs.some(r => r.id === run), false,
+        'and nothing is stranded "mid-retry" behind it — the banner was for people still owed a message');
+    });
+  });
+
+  // Edge case 5, second half: the phantom "rakhi" run.
+  testAsync('Reset on a list that was never started leaves no phantom run', async () => {
+    await keep(async () => {
+      const p = phones(3);
+      const run = M.startRun('never-started');
+      M.buildRun(run, p.map(dialStr => ({ dialStr, name: 'Rahul' })));
+      S.phase = 'idle';
+      // What the banner counted while this list was the current one — it is
+      // nobody's leftover yet. After the Reset it must still count the same.
+      const before = M.strandedWork(run).contacts;
+      await callRoute('post', '/reset');
+      assert.equal(M.progressForRun(run).total, 0, 'its queue rows are gone, exactly as re-staging discards them');
+      assert.ok(M.runExists(run), 'the run row stays, so its id is never handed to a different campaign');
+      assert.equal(M.listRuns().some(r => r.id === run), false, 'and it is not in History — it never ran');
+      assert.equal(M.strandedWork(null).contacts, before,
+        'the "never reached" banner must not count people who were never in a campaign');
+      assert.equal(M.runStopped(run), null, 'nothing was stopped, because nothing had started');
+    });
+  });
+
+  // Edge case 6.
+  testAsync('Start after Stop is refused with the stop sentence, and nothing is sent', async () => {
+    await keep(async () => {
+      const savedFetch = global.fetch;
+      let calls = 0;
+      global.fetch = async () => { calls++; throw new Error('nothing may be sent'); };
+      try {
+        walkedRun('start-after-stop');
+        S.phase = 'waiting';
+        await callRoute('post', '/stop');
+        flags.stopFlag = false;
+        const r = await callRoute('post', '/start');
+        assert.equal(r.ok, false);
+        assert.match(r.error, /^This campaign was stopped on \w{3} \d{1,2} \w{3}, \d{1,2}:\d{2} [ap]m — a stopped campaign does not continue\. Upload a list to start a new one\.$/,
+          'Pause is "carry on later"; Start must not be a way round a Stop');
+        assert.equal(calls, 0, 'refused before any call to Meta');
+        assert.equal(flags.running, false);
+      } finally { global.fetch = savedFetch; }
+    });
+  });
+
+  // Edge case 7.
+  testAsync('a restart after Stop stays idle, and the closed rows stay closed', async () => {
+    await keep(async () => {
+      const fs = require('node:fs');
+      const cfile = require('./src/config').FILES.campaign;
+      const prev = fs.existsSync(cfile) ? fs.readFileSync(cfile) : null;
+      try {
+        const { run } = walkedRun('restart-after-stop');
+        S.phase = 'waiting';
+        await callRoute('post', '/stop');
+        flags.stopFlag = false;
+        // The worst case: the Stop's own campaign.json write never landed, and
+        // the file still says the run was parked by the loop.
+        fs.writeFileSync(cfile, JSON.stringify({ phase: 'paused', pauseReason: 'Quiet hours — resumes soon.',
+                                                 currentRunId: run, config: S.config }));
+        M.resumeIfInterrupted({ graceMs: 20 });
+        await new Promise(r => setTimeout(r, 120));
+        assert.equal(flags.running, false, 'a restart never undoes a Stop');
+        assert.equal(S.phase, 'idle');
+        assert.equal(M.progressForRun(run).pending, 0, 'and the closed rows stay closed');
+      } finally { if (prev) fs.writeFileSync(cfile, prev); else fs.rmSync(cfile, { force: true }); }
+    });
+  });
+
+  // Edge cases 9 and 10.
+  test('a stopped run\'s funnel sums to the list, and its list matches its counts', () => {
+    const { run, p } = walkedRun('stopped-funnel', 5);
+    M.recordRecipientSkipped(run, p[2], 'failed', 130472);
+    const before = M.progressForRun(run).attempted;
+    M.closeOutRun(run, { stamp: true });
+    const f = M.funnelForRun(run);
+    assert.equal(f.stopped, 3, 'the retry and the two never tried');
+    assert.equal(sumF(f), f.total, 'every contact in exactly one bucket — stopped included');
+    const counted = {};
+    for (const r of M.recipientsForRun(run)) counted[r.bucket] = (counted[r.bucket] || 0) + 1;
+    for (const k of ['delivered', 'sent', 'pending', 'retrying', 'stopped', 'failed', 'unreachable', 'optedOut']) {
+      assert.equal(counted[k] || 0, f[k], `the "${k}" list has ${counted[k] || 0} contacts but the card says ${f[k]}`);
+    }
+    const after = M.progressForRun(run);
+    assert.equal(after.attempted, before,
+      'Stop must not jump the bar to 100% — the people it closed out without ever trying were never attempted');
+    assert.equal(after.pending, 0, 'and they are resolved, so nothing is pending');
+    assert.equal(M.billableForRun(run), 1, 'only the message that went out is billable');
   });
 }
 

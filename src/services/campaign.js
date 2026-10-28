@@ -7,8 +7,8 @@ const { isDisabled, disable, markMessaged, getRow } = require('./contacts');
 const { effectiveCap, markWarmupDay, capWindow, capCount, warmupDay,
         QUALITY_RATINGS, adoptQuality } = require('./warmup');
 const { recordOutbound, funnelForRun, startRun, buildRun, nextPending,
-        recordRecipientSent, recordRecipientSkipped, recordRecipientRetry,
-        requeueFailedRecipient, recipientFor, runExists, discardUnstartedRun,
+        recordRecipientSent, recordRecipientSkipped, recordRecipientRetry, recordRecipientStopped,
+        requeueFailedRecipient, recipientFor, runExists, discardUnstartedRun, runStopped,
         nextRetryForRun, progressForRun, senderThrottleUntil, slotFreesAt } = require('./messages');
 const { sanitizeParam, renderBody } = require('./templates');
 const { explainError, skipDisposition, haltsCampaign, disableReasonFor,
@@ -294,7 +294,12 @@ function scheduleRetry(contact, row, result, n, runId = S.currentRunId) {
   // the operator, so nudging the deadline anywhere else would leave the queue
   // and the screen disagreeing about when this contact is due.
   const at = deferIfQuiet(Date.now() + ladder[made]);
-  recordRecipientRetry(runId, contact.dialStr, result.errorCode, at);
+  // False only when a Stop closed this row while its send was in flight — the
+  // SQL guard's answer, which the log must not contradict with a retry time.
+  if (!recordRecipientRetry(runId, contact.dialStr, result.errorCode, at)) {
+    log('warn', `${n} ${contact.name} — [${result.errorCode}] not retried: the campaign was stopped.`);
+    return true;
+  }
   log('warn', `${n} ${contact.name} — ${result.hint || result.error} [${result.errorCode}]. Retry ${made + 1} of ${ladder.length} at ${istDateTime(at)}`);
   return true;
 }
@@ -404,6 +409,15 @@ function handleDeliveryFailure({ waId, runId, wamid, code }) {
   // contact, which is the cost the whitelist exists to refuse.
   if (disp !== 'retry') return disp;
 
+  // Stop is final. A run the operator stopped or reset has closed its queue,
+  // and putting a contact back on it here would either promise a retry nothing
+  // will make (the "retrying" for a month the owner found) or, on the current
+  // run, hand the next Start a person the operator chose not to message. Asked
+  // before the queue is touched, exactly like 'stale' below. A Stop still in
+  // flight counts too: the route has closed the queue, the loop has not exited.
+  // The failure itself is already on the message row — applyStatus wrote it.
+  if (runStopped(runId) || (runId === S.currentRunId && flags.stopFlag)) return 'stopped';
+
   // Only the CURRENT run has anything walking its queue. A campaign finishes,
   // the operator uploads a new CSV — which opens a new run and makes it current
   // — and then a late failure webhook arrives for the old one. Requeuing there
@@ -446,6 +460,14 @@ function handleDeliveryFailure({ waId, runId, wamid, code }) {
   }
   broadcast();
   return 'retrying';
+}
+
+// Would the loop have tried this contact again, had nobody pressed Stop? The
+// halt and rate-limit branches retry the same contact in place; the ladder
+// retries later. Everything else is a final answer about this contact.
+function wouldTryAgain(result, row) {
+  if (haltsCampaign(result.errorCode) || result.rateLimit || result.transient) return true;
+  return skipDisposition(result.errorCode) === 'retry' && !ladderPosition(row, result.errorCode).exhausted;
 }
 
 // Waits in slices rather than in one call, so Stop and Pause are answered in a
@@ -792,6 +814,23 @@ async function campaignLoop() {
     if (rateLimited.phone !== contact.dialStr) rateLimited = { phone: null, n: 0 };
     log('info', `${n} ${contact.name} +${contact.dialStr}${attempt > 1 ? ` — attempt ${attempt}` : ''}`);
     const result = await sendTemplate(contact);
+    // ── A Stop that landed while this send was on the wire ────────────────────
+    // /stop and /reset close the queue out synchronously and do not wait for
+    // this await. A success falls through and is recorded as sent — it went out,
+    // and truth beats the close-out. A failure the campaign would have answered
+    // by trying again (the ladder, a halt, a rate limit or network backoff) is
+    // recorded as 'stopped' with Meta's code instead: the try is real and the
+    // report should say what came back, but there is no "again" after a Stop,
+    // and writing 'retry' here is how a stopped person ends up back in the
+    // queue. A failure that is final on its own merits — not on WhatsApp, a
+    // code never retried, a ladder already spent — falls through to its
+    // ordinary branch below, because that is the truth about them whether or
+    // not the operator had stopped.
+    if (!result.ok && flags.stopFlag && wouldTryAgain(result, c)) {
+      recordRecipientStopped(runId, contact.dialStr, result.errorCode);
+      log('warn', `${n} ${contact.name} — [${result.errorCode}] ${result.error}. Not retried: the campaign was stopped.`);
+      continue;
+    }
     // A fault that fails EVERY send the same way — an expired token, a billing
     // hold, a template Meta paused. Walking on would write the identical
     // failure once per remaining contact, burn the whole list into a skip
@@ -936,6 +975,16 @@ function resumeIfInterrupted({ graceMs = RESUME_GRACE_MS } = {}) {
   const saved = loadCampaign();
   if (!saved) return;
   const p = progressForRun(S.currentRunId);
+  // A run the operator stopped has nothing left to resume — its queue was closed
+  // out — but the stamp is asked as well as the count, because a campaign.json
+  // that missed the Stop's own write (a crash in the gap) would otherwise be
+  // the one thing deciding whether people the operator chose not to message get
+  // messaged. A restart never undoes a Stop.
+  if (runStopped(S.currentRunId)) {
+    if (S.phase !== 'idle') { S.phase = 'idle'; S.pauseReason = null; }
+    log('info', `Campaign restored — it was stopped, so nothing resumes`);
+    return;
+  }
   // 'waiting' resumes exactly like 'running': the backoff deadline is a column
   // on the queue row, so the wait carries on across the restart by itself — the
   // loop simply re-derives how long is left.
