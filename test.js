@@ -5305,6 +5305,18 @@ console.log('\nstorage — overview, listing, rename, bulk removal');
     assert.equal(empty.ok, false, 'and a blank name leaves the recipient looking at nothing');
   });
 
+  // The library name is sent to Meta as the document's filename, so it is what
+  // every recipient's phone saves.
+  test('a rename that leaves out the extension keeps the old one', () => {
+    const a = up('rate-card.pdf');
+    const r = renameAsset(a.asset.id, 'Rate card 24.10.2026');
+    assert.equal(r.ok, true, r.error);
+    assert.equal(r.asset.filename, 'Rate card 24.10.2026.pdf',
+      'dropped in a rename, the extension is missing on every customer\'s copy, and nothing opens it');
+    const dotted = renameAsset(a.asset.id, 'Rate card.');
+    assert.equal(dotted.asset.filename, 'Rate card.pdf', 'and a trailing dot is not an extension');
+  });
+
   test('an ordinary name with spaces and dashes still renames', () => {
     const a = up('plain.pdf');
     const r = renameAsset(a.asset.id, 'Price list - August 2026 (final).pdf');
@@ -6463,6 +6475,32 @@ console.log('\nmedia routes');
     } finally { server.close(); }
   });
 
+  // The file can vanish between the route's existence check and the read — the
+  // hourly sweep or a Discard. A read stream's 'error' with nobody listening is
+  // an uncaught exception, and that took the whole server down over one download.
+  testAsync('a file that vanishes mid-download fails that download, not the server', async () => {
+    const server = await startMediaServer();
+    const realCreate = fsx.createReadStream;
+    try {
+      const port = server.address().port;
+      const form = new FormData();
+      form.append('file', new Blob([Buffer.from(`%PDF vanish ${Date.now()}`)], { type: 'application/pdf' }), 'vanish.pdf');
+      const up = await (await fetch(`http://127.0.0.1:${port}/api/media/upload`,
+        { method: 'POST', body: form })).json();
+      assert.equal(up.ok, true, up.error);
+
+      fsx.createReadStream = () => new (require('stream').Readable)({
+        read() { this.destroy(Object.assign(new Error('gone'), { code: 'ENOENT' })); },
+      });
+      await fetch(`http://127.0.0.1:${port}/api/media/asset/${up.asset.id}`)
+        .then(r => r.arrayBuffer()).catch(() => null);
+      fsx.createReadStream = realCreate;
+
+      const again = await fetch(`http://127.0.0.1:${port}/api/media/asset/${up.asset.id}`);
+      assert.equal(again.status, 200, 'the server must still be answering after one download failed');
+    } finally { fsx.createReadStream = realCreate; server.close(); }
+  });
+
   // uploads/ is never served statically. Anyone who could guess a hash would
   // otherwise be able to read customer-facing business documents.
   //
@@ -7415,6 +7453,20 @@ console.log('\ninbound media — save, serve, expire');
       'a blank name is no name');
     assert.equal(downloadName({ type: 'image', mime: 'image/jpeg' }), 'WhatsApp Image.jpg',
       'with no time to name it by, the name says less rather than borrowing another clock');
+  });
+
+  // Dates here are written with dots, so the last dot in a customer's name is
+  // often not an extension at all.
+  test('downloadName — a dotted date is not an extension, and a trailing dot is not a name', () => {
+    const at = PHOTO_AT;
+    assert.equal(downloadName({ type: 'document', mime: 'application/pdf', filename: 'Invoice 24.10.2026', at }),
+      'Invoice 24.10.2026.pdf', '".2026" is not a file type — without .pdf the saved invoice opens in nothing');
+    assert.equal(downloadName({ type: 'document', mime: 'application/pdf', filename: 'Invoice Oct.', at }),
+      'Invoice Oct.pdf', 'a trailing dot must not turn into "Invoice Oct..pdf"');
+    assert.equal(downloadName({ type: 'image', mime: 'image/jpeg', filename: '...', at }),
+      'WhatsApp Image 2026-10-24 at 19.22.55.jpg', 'a name that is only dots is no name');
+    assert.equal(downloadName({ type: 'document', mime: 'application/pdf', filename: 'setup.exe', at }),
+      'setup.exe', 'a real extension is the customer\'s, even a dangerous one — the risk gate decides about that file, and renaming it would hide what it is');
   });
 
   test('every extension downloadName can add is one classify() itself rates safe or ok', () => {

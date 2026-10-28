@@ -1,6 +1,7 @@
 'use strict';
 const express = require('express');
 const fs      = require('fs');
+const { pipeline } = require('stream');
 const multer  = require('multer');
 const { MEDIA_KINDS, saveUpload, listAssets, getAsset, assetPath,
         getInbound, inboundPath, saveInbound, rescanIfNeeded,
@@ -102,6 +103,15 @@ const disposition = (kind, name) => {
   return `${kind}; filename="${ascii}"; filename*=UTF-8''${rfc5987(String(name))}`;
 };
 
+// pipeline(), not .pipe(). The file can vanish between a route's existsSync
+// and this open — the hourly sweep, a Discard — and a read stream's 'error'
+// with nobody listening is an uncaught exception: it took the whole server
+// down, campaign and webhooks included, over one download. A client closing
+// the tab mid-file is routine and not worth a log line.
+const streamFile = (file, res) => pipeline(fs.createReadStream(file), res, err => {
+  if (err && err.code !== 'ERR_STREAM_PREMATURE_CLOSE') log('warn', `A file download failed part-way — ${err.message}`);
+});
+
 // Streamed from disk behind the same auth as everything else, rather than
 // mounted statically: a static mount would make every uploaded file readable by
 // anyone who could guess a hash, and these are customer-facing documents.
@@ -121,7 +131,7 @@ router.get('/media/asset/:id', (req, res) => {
   res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
   // inline, not attachment: the composer previews images in an <img>.
   res.setHeader('Content-Disposition', disposition('inline', asset.filename));
-  fs.createReadStream(file).pipe(res);
+  streamFile(file, res);
 });
 
 // ── Inbound: what a customer sent us ───────────────────────────────────────────
@@ -250,7 +260,7 @@ router.get('/media/inbound/:mediaId', async (req, res) => {
   const name = downloadName({ filename: row.filename, mime: row.mime_type,
                               type: row.message_type, at: row.message_at });
   res.setHeader('Content-Disposition', disposition(inline ? 'inline' : 'attachment', name));
-  fs.createReadStream(file).pipe(res);
+  streamFile(file, res);
 });
 
 module.exports = router;

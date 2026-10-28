@@ -284,19 +284,28 @@ function istStamp(at) {
        + ` at ${pad2(d.getUTCHours())}.${pad2(d.getUTCMinutes())}.${pad2(d.getUTCSeconds())}`;
 }
 
+// An extension this module has a verdict for, or ''. Dates here are written
+// with dots, and "Invoice 24.10.2026" is not a .2026 file: reading the last dot
+// as an extension kept the real one from ever being added.
+const knownExt = filename => { const e = extOf(filename); return EXT_TIER.has(e) ? e : ''; };
+
 // A customer's own name always wins, because it is the one the operator will
-// recognise, and gains an extension only when it has none and its type is on
-// the list above. Anything without a name is named for what the message was
-// and when it arrived. `at` is that message's time; without one the name says
-// less rather than borrowing another clock, since "at 19.22.55" reads as when
-// the customer sent it.
+// recognise, and gains an extension only when it has no known one and its type
+// is on the list above. Anything without a name is named for what the message
+// was and when it arrived. `at` is that message's time; without one the name
+// says less rather than borrowing another clock, since "at 19.22.55" reads as
+// when the customer sent it.
 function downloadName({ filename, mime, type, at } = {}) {
-  const ext  = DOWNLOAD_EXT.get(bareMime(mime)) || '';
   const name = filename == null ? '' : String(filename);
-  if (name.trim()) return extOf(name) ? name : name + ext;
+  if (knownExt(name)) return name;
+  const ext  = DOWNLOAD_EXT.get(bareMime(mime)) || '';
+  // A trailing dot is not part of the name: "Invoice Oct." + .pdf must not
+  // read "Invoice Oct..pdf", and a name of only dots is no name at all.
+  const base = name.replace(/\.+$/, '');
+  if (base.trim()) return base + ext;
   const when = istStamp(at);
   return `WhatsApp ${DOWNLOAD_LABEL.get(type) || 'File'}${when ? ` ${when}` : ''}${ext}`;
 }
 
-module.exports = { TIERS, worst, classify, sniff, extOf, bareMime, effectiveRisk,
+module.exports = { TIERS, worst, classify, sniff, extOf, knownExt, bareMime, effectiveRisk,
                    downloadName, DOWNLOAD_EXT };
