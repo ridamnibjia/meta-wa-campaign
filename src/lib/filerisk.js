@@ -10,8 +10,11 @@
 // The worst verdict wins. That is what catches invoice.pdf whose first two
 // bytes are MZ, and it is why this file exists rather than a longer allowlist.
 //
-// Pure: no I/O, no requires. Everything here is testable without a database, a
-// socket or a temp directory.
+// Pure: no I/O, and the only require is ./schedule's IST offset, which is pure
+// too. Everything here is testable without a database, a socket or a temp
+// directory.
+
+const { IST_OFFSET_MS } = require('./schedule');
 
 const TIERS = ['safe', 'ok', 'warn', 'block'];
 const RANK  = Object.fromEntries(TIERS.map((t, i) => [t, i]));
@@ -234,4 +237,66 @@ const effectiveRisk = (risk, scanStatus) => {
   return scanStatus === 'oversize' ? worst(tier, 'warn') : tier;
 };
 
-module.exports = { TIERS, worst, classify, sniff, extOf, bareMime, effectiveRisk };
+// ── What a download is called ──────────────────────────────────────────────────
+// WhatsApp sends a filename with a document and with nothing else. A photo,
+// video, voice note or sticker used to download named after Meta's numeric
+// media id, with no extension, so the saved file opened in nothing. They are
+// named the way WhatsApp names its own exports instead —
+// "WhatsApp Image 2026-10-24 at 19.22.55.jpg" — at the time the message
+// arrived, in IST, which is the clock the operator reads the inbox by.
+
+// The extension a name may GAIN from its declared mime. An allowlist, drawn
+// only from the `safe` and `ok` rows of MIME_TIER, because the mime is a string
+// the customer chose: an operator's machine decides what to RUN by the
+// extension, not by any header this app sends, so a name ending in .html or
+// .exe is the one thing a hostile file must never be handed. A type that is
+// not listed gains no extension at all. test.js holds every entry to
+// classify()'s own safe/ok verdict.
+const DOWNLOAD_EXT = new Map(Object.entries({
+  'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif',
+  'audio/aac': '.aac', 'audio/mpeg': '.mp3', 'audio/mp4': '.m4a', 'audio/ogg': '.ogg',
+  'audio/amr': '.amr', 'video/mp4': '.mp4', 'video/3gpp': '.3gp',
+  'video/quicktime': '.mov', 'video/webm': '.webm', 'video/x-matroska': '.mkv',
+  'application/pdf': '.pdf', 'text/plain': '.txt',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': '.pptx',
+  'application/vnd.oasis.opendocument.text': '.odt',
+  'application/vnd.oasis.opendocument.spreadsheet': '.ods',
+}));
+
+// Keyed by the WhatsApp message type, not the mime: a sticker is image/webp
+// like any other webp, and only the message knows it was a sticker.
+const DOWNLOAD_LABEL = new Map(Object.entries({
+  image: 'Image', video: 'Video', audio: 'Audio', sticker: 'Sticker', document: 'Document',
+}));
+
+// "2026-10-24 at 19.22.55" in IST, or '' when there is no time to give. Read
+// through the offset and the UTC getters, as lib/schedule does, so the answer
+// does not depend on which zone the server happens to run in.
+const pad2 = n => String(n).padStart(2, '0');
+function istStamp(at) {
+  const ms = Number(at);
+  if (!(ms > 0)) return '';
+  const d = new Date(ms + IST_OFFSET_MS);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`
+       + ` at ${pad2(d.getUTCHours())}.${pad2(d.getUTCMinutes())}.${pad2(d.getUTCSeconds())}`;
+}
+
+// A customer's own name always wins, because it is the one the operator will
+// recognise, and gains an extension only when it has none and its type is on
+// the list above. Anything without a name is named for what the message was
+// and when it arrived. `at` is that message's time; without one the name says
+// less rather than borrowing another clock, since "at 19.22.55" reads as when
+// the customer sent it.
+function downloadName({ filename, mime, type, at } = {}) {
+  const ext  = DOWNLOAD_EXT.get(bareMime(mime)) || '';
+  const name = filename == null ? '' : String(filename);
+  if (name.trim()) return extOf(name) ? name : name + ext;
+  const when = istStamp(at);
+  return `WhatsApp ${DOWNLOAD_LABEL.get(type) || 'File'}${when ? ` ${when}` : ''}${ext}`;
+}
+
+module.exports = { TIERS, worst, classify, sniff, extOf, bareMime, effectiveRisk,
+                   downloadName, DOWNLOAD_EXT };

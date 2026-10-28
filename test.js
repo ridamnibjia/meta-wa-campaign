@@ -6425,6 +6425,44 @@ console.log('\nmedia routes');
     } finally { server.close(); }
   });
 
+  // This route used to percent-encode INSIDE a quoted filename, where some
+  // browsers decode escapes and others keep them: "Price list.pdf" saved as
+  // "Price%20list.pdf". The plain filename= has to read as-is, and RFC 5987's
+  // filename*= is the only portable carrier for a name that is not ASCII.
+  testAsync('an asset named with spaces or non-ASCII gets an RFC 5987 header, never %20 in the plain filename', async () => {
+    const server = await startMediaServer();
+    try {
+      const port = server.address().port;
+      const form = new FormData();
+      form.append('file', new Blob([Buffer.from(`%PDF rfc5987 ${Date.now()}`)], { type: 'application/pdf' }), 'Price list.pdf');
+      const up = await (await fetch(`http://127.0.0.1:${port}/api/media/upload`,
+        { method: 'POST', body: form })).json();
+      assert.equal(up.ok, true, up.error);
+
+      const spaced = await fetch(`http://127.0.0.1:${port}/api/media/asset/${up.asset.id}`);
+      assert.equal(spaced.headers.get('content-disposition'),
+        `inline; filename="Price list.pdf"; filename*=UTF-8''Price%20list.pdf`,
+        'a space must reach the browser as a space, and inline stays: the composer previews images in an <img>');
+
+      // A non-ASCII name arrives through a rename on the Storage page, which
+      // is a real path to one and does not depend on how a browser encoded
+      // the multipart upload.
+      const renamed = renameAsset(up.asset.id, 'Liste de prix — été.pdf');
+      assert.equal(renamed.ok, true, renamed.error);
+      const cd = (await fetch(`http://127.0.0.1:${port}/api/media/asset/${up.asset.id}`))
+        .headers.get('content-disposition');
+      assert.match(cd, /^inline; /);
+      const star = cd.match(/filename\*=UTF-8''([^;]+)$/);
+      assert.ok(star, `filename*= is the only portable carrier for a non-ASCII name — got: ${cd}`);
+      assert.equal(decodeURIComponent(star[1]), 'Liste de prix — été.pdf',
+        'the encoded form must decode back to exactly the name the operator chose');
+      const quoted = cd.match(/filename="([^"]*)"/)[1];
+      assert.doesNotMatch(quoted, /%[0-9A-F]{2}/i,
+        'an escape inside the quoted filename can be saved literally — that was the bug');
+      assert.match(quoted, /^[\x20-\x7e]+$/, 'the plain fallback must be printable ASCII to be a legal header at all');
+    } finally { server.close(); }
+  });
+
   // uploads/ is never served statically. Anyone who could guess a hash would
   // otherwise be able to read customer-facing business documents.
   //
@@ -7322,6 +7360,154 @@ console.log('\ninbound media — save, serve, expire');
         'a voice note must still play in the thread');
     } finally { s.close(); }
   });
+
+  // ── What a download is called ─────────────────────────────────────────────────
+  // WhatsApp sends a filename with a document and with nothing else, and this
+  // route used to fall back to Meta's numeric media id: every photo, video and
+  // voice note saved as a bare number with no extension, which nothing on the
+  // operator's machine would open. In production that was 63 of 63 photos, 42
+  // of 43 videos and 7 of 7 voice notes.
+  //
+  // Two fixed instants. 13:52:55 UTC is 19:22:55 IST on the same day. 20:40:05
+  // UTC is 02:10:05 IST on the NEXT day, so a name built from UTC, or from the
+  // server's own zone anywhere outside India, gets the date wrong as well.
+  const PHOTO_AT = Date.UTC(2026, 9, 24, 13, 52, 55);
+  const NIGHT_AT = Date.UTC(2026, 9, 24, 20, 40, 5);
+  const { downloadName, DOWNLOAD_EXT } = require('./server');
+
+  test('downloadName — nameless media is named like WhatsApp\'s own exports, at the message\'s IST time', () => {
+    // Asked under a zone that is not India's. The owner's laptop IS in India,
+    // so a name built from local-time getters would pass there and be wrong on
+    // every server that is not; this has to fail on both.
+    const tz = process.env.TZ;
+    process.env.TZ = 'America/Los_Angeles';
+    try {
+      const at = PHOTO_AT;
+      assert.equal(downloadName({ type: 'image', mime: 'image/jpeg', at }), 'WhatsApp Image 2026-10-24 at 19.22.55.jpg');
+      assert.equal(downloadName({ type: 'video', mime: 'video/mp4', at }), 'WhatsApp Video 2026-10-24 at 19.22.55.mp4');
+      assert.equal(downloadName({ type: 'audio', mime: 'audio/ogg; codecs=opus', at }), 'WhatsApp Audio 2026-10-24 at 19.22.55.ogg',
+        'a voice note carries codec parameters, and they come off before the lookup');
+      assert.equal(downloadName({ type: 'sticker', mime: 'image/webp', at }), 'WhatsApp Sticker 2026-10-24 at 19.22.55.webp',
+        'a sticker is image/webp like any other webp — only the message type knows it was a sticker');
+      assert.equal(downloadName({ type: 'document', mime: 'application/pdf', at }), 'WhatsApp Document 2026-10-24 at 19.22.55.pdf');
+      assert.equal(downloadName({ type: 'image', mime: 'image/jpeg', at: NIGHT_AT }), 'WhatsApp Image 2026-10-25 at 02.10.05.jpg',
+        'IST is five and a half hours ahead: a UTC clock would name this the 24th');
+    } finally {
+      if (tz === undefined) delete process.env.TZ; else process.env.TZ = tz;
+    }
+  });
+
+  test('downloadName — a customer\'s own name is kept, and only an allowlisted type adds an extension', () => {
+    const at = PHOTO_AT;
+    assert.equal(downloadName({ type: 'document', mime: 'application/pdf', filename: 'Invoice Oct.pdf', at }), 'Invoice Oct.pdf',
+      'the name the customer chose is the one the operator will recognise');
+    assert.equal(downloadName({ type: 'document', mime: 'application/pdf', filename: 'Invoice Oct', at }), 'Invoice Oct.pdf',
+      'a name with no extension opens in nothing, so the declared type supplies one');
+    assert.equal(downloadName({ type: 'document', mime: 'application/pdf', filename: 'scan.jpeg', at }), 'scan.jpeg',
+      'an extension the customer gave is never second-guessed or doubled');
+    assert.equal(downloadName({ type: 'document', mime: 'text/html', filename: 'invoice', at }), 'invoice',
+      'a declared text/html must not turn a bare name into one a browser opens as a page');
+    for (const mime of ['text/html', 'image/svg+xml', 'application/x-msdownload', 'application/javascript', 'application/zip', undefined]) {
+      assert.equal(downloadName({ type: 'document', mime, at }), 'WhatsApp Document 2026-10-24 at 19.22.55',
+        `${mime}: the mime is the customer's word, so a type off the allowlist adds no extension at all`);
+    }
+    assert.equal(downloadName({ type: 'image', mime: 'image/jpeg', filename: '   ', at }), 'WhatsApp Image 2026-10-24 at 19.22.55.jpg',
+      'a blank name is no name');
+    assert.equal(downloadName({ type: 'image', mime: 'image/jpeg' }), 'WhatsApp Image.jpg',
+      'with no time to name it by, the name says less rather than borrowing another clock');
+  });
+
+  test('every extension downloadName can add is one classify() itself rates safe or ok', () => {
+    assert.ok(DOWNLOAD_EXT.size > 0);
+    for (const [mime, ext] of DOWNLOAD_EXT) {
+      assert.equal(extOf(`x${ext}`), ext, `${ext} must survive the extension sanitiser unchanged`);
+      const { tier } = classify({ mime, filename: `x${ext}` });
+      assert.ok(tier === 'safe' || tier === 'ok',
+        `${mime} → ${ext} is rated ${tier}: an extension this module warns on or blocks must never be MADE UP from a customer's declared type`);
+    }
+  });
+
+  // Seeded through the real ingest path and saved through the real route, then
+  // the message's clock is pinned. The pin comes AFTER the save on purpose:
+  // saveInbound refuses a message older than Meta's 30-day media window, so a
+  // literal date seeded up front would turn these red a month after they were
+  // written. The webhook's sha256 is base64, as production sends it.
+  const savedAt = async (base, at, { bytes, ...seed }) => {
+    const id = seedInbound({ bytes, sha256: crypto.createHash('sha256').update(bytes).digest('base64'), ...seed });
+    await withoutScanner(() => withToken(() => withMeta(metaOk(bytes, seed.mime), async () => {
+      const r = await (await fetch(`${base}/api/media/inbound/${id}`, { method: 'POST', ...asOperator })).json();
+      assert.equal(r.ok, true, r.error);
+    })));
+    testDb.prepare('UPDATE messages SET at = ? WHERE wamid = ?').run(at, id);
+    return id;
+  };
+
+  testAsync('a nameless photo downloads as "WhatsApp Image <IST time>.jpg", not as Meta\'s media id', async () => {
+    const bytes = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from(`named-${Date.now()}`)]);
+    const s = await serve();
+    try {
+      const base = `http://127.0.0.1:${s.address().port}`;
+      const id = await savedAt(base, PHOTO_AT, { bytes });
+
+      const att = await fetch(`${base}/api/media/inbound/${id}?download=1`, asOperator);
+      assert.equal(att.headers.get('content-disposition'),
+        `attachment; filename="WhatsApp Image 2026-10-24 at 19.22.55.jpg"; filename*=UTF-8''WhatsApp%20Image%202026-10-24%20at%2019.22.55.jpg`,
+        'both the plain and the RFC 5987 form must carry the name and its extension');
+      assert.match(att.headers.get('content-type'), /application\/octet-stream/,
+        'naming a download must not change what it is served as');
+
+      const inline = await fetch(`${base}/api/media/inbound/${id}`, asOperator);
+      assert.match(inline.headers.get('content-disposition'), /^inline; filename="WhatsApp Image 2026-10-24 at 19\.22\.55\.jpg"/,
+        'a preview saved from the browser gets the same name');
+    } finally { s.close(); }
+  });
+
+  testAsync('a voice note downloads as .ogg, dated by the IST day its message arrived', async () => {
+    const bytes = Buffer.concat([Buffer.from('OggS\x00\x02'), Buffer.from(`ptt-${Date.now()}`)]);
+    const s = await serve();
+    try {
+      const base = `http://127.0.0.1:${s.address().port}`;
+      const id = await savedAt(base, NIGHT_AT, { bytes, mime: 'audio/ogg; codecs=opus', type: 'audio' });
+      const cd = (await fetch(`${base}/api/media/inbound/${id}?download=1`, asOperator)).headers.get('content-disposition');
+      assert.match(cd, /^attachment; filename="WhatsApp Audio 2026-10-25 at 02\.10\.05\.ogg"/,
+        'opus in an ogg container is .ogg, and 20:40 UTC is already the 25th in India');
+    } finally { s.close(); }
+  });
+
+  testAsync('a named document keeps its exact name, and one with no extension gains .pdf', async () => {
+    const s = await serve();
+    try {
+      const base = `http://127.0.0.1:${s.address().port}`;
+      for (const [filename, expected] of [['Invoice Oct.pdf', 'Invoice Oct.pdf'], ['Invoice Oct', 'Invoice Oct.pdf']]) {
+        const bytes = Buffer.from(`%PDF-1.7 ${filename} ${Date.now()}`);
+        const id = await savedAt(base, PHOTO_AT, { bytes, mime: 'application/pdf', type: 'document', filename });
+        const cd = (await fetch(`${base}/api/media/inbound/${id}?download=1`, asOperator)).headers.get('content-disposition');
+        assert.equal(cd, `attachment; filename="${expected}"; filename*=UTF-8''${encodeURIComponent(expected)}`,
+          `"${filename}" must download as "${expected}"`);
+      }
+    } finally { s.close(); }
+  });
+
+  // The mime on these rows is the customer's word. A name this route invents
+  // must not end in .html or .exe because a stranger said so: the operator's
+  // own machine decides what to RUN by the extension, not by the header.
+  for (const [mime, head] of [['text/html', '<html><script>1</script></html>'], ['application/x-msdownload', 'MZ\x90\x00']]) {
+    testAsync(`a nameless ${mime} file gains no extension from the type the customer declared`, async () => {
+      const bytes = Buffer.from(`${head}${Date.now()}`);
+      const s = await serve();
+      try {
+        const base = `http://127.0.0.1:${s.address().port}`;
+        const id = await savedAt(base, PHOTO_AT, { bytes, mime, type: 'document' });
+        const r = await fetch(`${base}/api/media/inbound/${id}?risk=accept`, asOperator);
+        assert.equal(r.status, 200);
+        assert.equal(r.headers.get('content-disposition'),
+          `attachment; filename="WhatsApp Document 2026-10-24 at 19.22.55"; filename*=UTF-8''WhatsApp%20Document%202026-10-24%20at%2019.22.55`);
+        assert.match(r.headers.get('content-type'), /application\/octet-stream/);
+        assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+        assert.match(r.headers.get('content-security-policy'), /sandbox/);
+      } finally { s.close(); }
+    });
+  }
 
   // ── Hardening: what has to be true before customer bytes reach this disk ─────
   console.log('\ninbound media — save hardening');
