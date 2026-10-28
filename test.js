@@ -10872,6 +10872,109 @@ console.log('\ncampaign retries — Stop and Reset close the queue');
   });
 }
 
+// ── Who is it waiting on, and until when ───────────────────────────────────────
+console.log('\ncampaign retries — the finish, the try count, the blocker');
+{
+  const M = require('./server');
+  const { S, flags } = M;
+  const HOUR = 3600000;
+  let seq = 0;
+  const phone = () => `91900005${String(++seq).padStart(4, '0')}`;
+  // Tue 20 Oct 2026, 14:00 IST.
+  const TUE_1400 = Date.UTC(2026, 9, 20, 8, 30);
+
+  // Edge case 11, first half: the ladder is arithmetic.
+  test('the finish estimate walks a 131049 row\'s remaining rungs', () => {
+    // Retried once already (rung 1), next try due Tue 14:00. If Meta refuses it
+    // and the next, the last of its four tries is two rungs — 48 hours — on.
+    const row = { retry_after: TUE_1400, attempts: 1, ladder_code: 131049, ladder_attempts: 1 };
+    assert.equal(M.lastTryIfRefused(row), TUE_1400 + 48 * HOUR,
+      'two more day-spaced rungs after this one — "done by about Thu, 2 pm"');
+    assert.equal(M.lastTryIfRefused({ ...row, ladder_attempts: 3, attempts: 3 }), TUE_1400,
+      'on its last rung, the deadline IS the last try');
+    assert.equal(M.lastTryIfRefused({ ...row, ladder_code: -1, ladder_attempts: 2, attempts: 7 }), TUE_1400 + 3 * HOUR,
+      'the total ceiling binds before a five-rung ladder runs out — only one more rung fits under eight');
+  });
+
+  // Edge case 11, second half.
+  test('a projected rung landing in the night is pushed to 08:00, as the writer would push it', () => {
+    // 23:30 IST tonight. The next rung, 24 h on, is 23:30 tomorrow — quiet
+    // hours — and the scheduler would store 08:00 the morning after.
+    const late = Date.UTC(2026, 9, 20, 18, 0);
+    const row = { retry_after: late, attempts: 2, ladder_code: 131049, ladder_attempts: 2 };
+    assert.equal(M.istDateTime(M.lastTryIfRefused(row, M.deferPastQuietHours)), 'Thu 22 Oct, 8:00 am',
+      'the estimate must land where the deadline writer would, or the screen promises a night send');
+  });
+
+  // D6: try N of M, from the code's own ladder.
+  test('a waiting contact reads "try N of M" on its own ladder, never past the end', () => {
+    assert.deepEqual(M.retryPosition({ ladder_code: 131049, ladder_attempts: 1, attempts: 1 }), { n: 2, of: 4, overall: 2 });
+    assert.deepEqual(M.retryPosition({ ladder_code: 131049, ladder_attempts: 1, attempts: 4 }), { n: 2, of: 4, overall: 5 },
+      'three network blips then 131049 is try 2 of 4 — the overall five rides beside it, and "Try 5 of 4" is never printed');
+    assert.equal(M.retryReason(131049), "Meta's per-person marketing limit");
+    const run = M.startRun('try-n-of-m');
+    const p = phone();
+    M.buildRun(run, [{ dialStr: p, name: 'Asha' }]);
+    M.recordRecipientRetry(run, p, 131049, Date.now() + HOUR);
+    const r = M.recipientsForRun(run)[0];
+    assert.deepEqual(r.retry, { n: 2, of: 4, overall: 2, reason: "Meta's per-person marketing limit" },
+      'each row carries its position from the server, which knows the ladders — the browser does not');
+  });
+
+  test('the finish waits for the first pass, then names the latest last try', () => {
+    const run = M.startRun('finish-first-pass');
+    const [a, b, c] = [phone(), phone(), phone()];
+    M.buildRun(run, [a, b, c].map(dialStr => ({ dialStr, name: 'Rahul' })));
+    M.recordRecipientRetry(run, a, 131049, TUE_1400);
+    assert.equal(M.finishEstimate(run), null,
+      'before everyone has had a first try the finish depends on pacing and caps — no number beats a number that moves every send');
+    M.recordRecipientSent(run, b, 'wamid.finish.b');
+    M.recordRecipientRetry(run, c, -1, TUE_1400 + HOUR);
+    const fin = M.finishEstimate(run);
+    assert.equal(fin.count, 2);
+    assert.equal(fin.at, Math.max(TUE_1400 + 48 * HOUR, TUE_1400 + HOUR + 12 * HOUR),
+      'the latest of the two ladders — 131049\'s day-spaced rungs outlast the network ladder');
+    const plan = M.db.prepare('EXPLAIN QUERY PLAN ' + M.WAITING_ROWS_SQL).all(run).map(x => x.detail).join(' | ');
+    assert.match(plan, /idx_run_recipients_retry/,
+      'asked on every broadcast while a run waits — it must read only the parked rows');
+  });
+
+  // Edge case 13.
+  test('the blocker while waiting names the finish and what Stop costs', () => {
+    const saved = { phase: S.phase, run: S.currentRunId };
+    try {
+      const run = M.startRun('prom_1');
+      const ps = [phone(), phone(), phone()];
+      M.buildRun(run, ps.map(dialStr => ({ dialStr, name: 'Marco' })));
+      M.recordRecipientSent(run, ps[0], 'wamid.blocker.0');
+      M.recordRecipientRetry(run, ps[1], 131049, TUE_1400);
+      M.recordRecipientRetry(run, ps[2], 131049, TUE_1400);
+      S.phase = 'waiting';
+      const msg = M.campaignBlocker();
+      const fin = M.finishEstimate(run);
+      assert.equal(msg, `prom_1 is waiting to retry 2 people until about ${M.istDateTime(fin.at)}. `
+        + 'Stop it to start a new campaign — those 2 will not be messaged.',
+        '"Stop it, or let it finish" with no date is the sentence that had the owner stop a campaign three days from done');
+      assert.doesNotMatch(msg, /today|tomorrow/i, 'it is also what /upload-csv answers with, read at any hour');
+    } finally { S.phase = saved.phase; S.currentRunId = saved.run; }
+  });
+
+  testAsync('the skip report says try N of M, when, and why — with the date', async () => {
+    const saved = { phase: S.phase, run: S.currentRunId };
+    try {
+      const run = M.startRun('skips-detail');
+      const p = phone();
+      M.buildRun(run, [{ dialStr: p, name: 'Sarah' }]);
+      M.recordRecipientRetry(run, p, 131049, TUE_1400);
+      S.phase = 'waiting';
+      const body = await callRoute('get', '/campaign/skips');
+      const row = body.groups.waiting[0];
+      assert.match(row.detail, /^Try 2 of 4 · next Tue 20 Oct, 2:00 pm · Meta's per-person marketing limit\. /,
+        'the skip report is read days later — the next try has to carry its date');
+    } finally { Object.assign(S, { phase: saved.phase, currentRunId: saved.run }); }
+  });
+}
+
 // ── Frontend scripts share one global scope ──────────────────────────────────
 console.log('\nfrontend — global scope');
 test('no top-level name is declared in two frontend scripts', () => {

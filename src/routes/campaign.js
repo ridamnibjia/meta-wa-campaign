@@ -10,7 +10,7 @@ const { recordOutbound, progressForRun, skippedForRun, listRuns, runDetail,
 const { normalizePhone } = require('../lib/phone');
 const { validateTemplate, adoptTemplate, renderBody } = require('../services/templates');
 const { fetchAccountInfo } = require('../services/graph');
-const { skipDisposition, explainError } = require('../lib/errors');
+const { skipDisposition, explainError, retryPosition, retryReason } = require('../lib/errors');
 const { istDateTime } = require('../lib/schedule');
 const {
   sendTemplate, missingParams, startLoop, saveCampaignNow, clearCampaignFile,
@@ -332,8 +332,16 @@ function detailFor(r, active, stop = null) {
   }
   const meaning = explainError(r.error_code)
     || `Meta returned code ${r.error_code ?? 'none'}, which this app has no description for. Look it up in Meta's error reference before deciding what to do.`;
+  // "Try 2 of 4 · next Wed 21 Oct, 1:55 pm · Meta's per-person marketing
+  // limit" for a contact the ladder will reach again. The count is on the
+  // current code's ladder (lib/errors.js:retryPosition), with the overall
+  // total added only when it differs — a code switch must never read "Try 5
+  // of 4".
+  const pos = r.skipped_reason === 'retry' ? retryPosition(r) : null;
   const tried = r.skipped_reason !== 'retry' ? `Tried ${(r.attempts || 0) + 1}×`
-    : active ? `Tried ${r.attempts || 1}× so far, next attempt ${r.retry_after ? istDateTime(r.retry_after) : 'shortly'}`
+    : active ? `Try ${pos.n} of ${pos.of}${pos.overall !== pos.n ? ` (${pos.overall} tries in all)` : ''}`
+        + ` · next ${r.retry_after ? istDateTime(r.retry_after) : 'shortly'}`
+        + ` · ${retryReason(r.ladder_code ?? r.error_code)}`
     : `Tried ${r.attempts || 1}×, then the campaign was stopped before the next attempt`;
   // A full stop, not a third dash: `meaning` already carries a "what — what to
   // do" dash of its own, and three in one line stops being a sentence.

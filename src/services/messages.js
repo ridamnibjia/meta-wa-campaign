@@ -1,7 +1,9 @@
 'use strict';
 const { db } = require('../lib/db');
 const { S, flags, campaignActive, log } = require('../state');
-const { explainError, skipDisposition, SENDER_LEVEL, disableReasonFor } = require('../lib/errors');
+const { explainError, skipDisposition, SENDER_LEVEL, disableReasonFor,
+        retryPosition, retryReason, lastTryIfRefused } = require('../lib/errors');
+const { deferIfQuiet } = require('../lib/schedule');
 
 // An unknown ID is usually a message this server never sent — traffic from
 // another tool on the same number, or a status from before the SQL store. But
@@ -768,7 +770,8 @@ const billableQ = db.prepare(`
 // times and Meta said the same thing each time" is a different sentence to "we
 // tried once", and the operator is the one who has to act on the difference.
 const skippedQ = db.prepare(`
-  SELECT phone, name, skipped_reason, error_code, attempted_at, attempts, retry_after
+  SELECT phone, name, skipped_reason, error_code, attempted_at, attempts, retry_after,
+         ladder_code, ladder_attempts
     FROM run_recipients
    WHERE run_id = ? AND skipped_reason IS NOT NULL
    ORDER BY seq
@@ -786,7 +789,7 @@ const skippedQ = db.prepare(`
 // stop matching the number above it.
 const recipientsQ = db.prepare(
   `SELECT r.phone, r.name, r.seq, r.wamid, r.skipped_reason, r.error_code,
-          r.attempts, r.retry_after, r.attempted_at, m.status,
+          r.attempts, r.retry_after, r.attempted_at, r.ladder_code, r.ladder_attempts, m.status,
           m.at AS sent_at, m.status_at,
           ${BUCKET_CASE} AS raw_bucket,
           COALESCE(r.error_code, m.error_code) AS code,
@@ -921,6 +924,45 @@ function nextRetryForRun(runId) {
   return r && r.n ? { at: r.at, count: r.n } : null;
 }
 
+// ── When will this campaign be done? ───────────────────────────────────────────
+// "756 of 756" over "In progress" for three days, with nothing saying until when,
+// is what made a working ladder look broken. Once the first pass is over —
+// nobody left who has never been tried — the rest of the run is the ladder, and
+// the ladder is arithmetic: each waiting contact's deadline plus the rungs left
+// on its own code's ladder, each pushed past the night where the writers would
+// push it (lib/errors.js:lastTryIfRefused). The latest of those is when the last
+// retry comes due if Meta keeps refusing.
+//
+// null before the first pass is done, deliberately: until everyone has had a
+// first try the finish depends on pacing, the daily cap and quiet hours, and a
+// number that moved every few seconds would be worse than none.
+//
+// "About", never "at the latest" — see lastTryIfRefused for why it is not a
+// bound. Reaching people sooner is the common case; the estimate is the shape.
+//
+// Exactly idx_run_recipients_retry's predicate, so it reads only the rows
+// parked on the ladder; it runs on every broadcast while a run is waiting, so
+// test.js asserts its plan — exported as the string actually prepared.
+const WAITING_ROWS_SQL = `
+  SELECT retry_after, attempts, ladder_code, ladder_attempts, error_code FROM run_recipients
+   WHERE run_id = ? AND skipped_reason = 'retry' AND wamid IS NULL`;
+const waitingRowsQ = db.prepare(WAITING_ROWS_SQL);
+
+function finishEstimate(runId) {
+  if (runId == null || nextUntriedQ.get(runId)) return null;
+  let at = null, count = 0;
+  for (const r of waitingRowsQ.all(runId)) {
+    if (r.retry_after == null) continue;
+    const last = lastTryIfRefused(r, deferIfQuiet);
+    if (at === null || last > at) at = last;
+    count++;
+  }
+  return at === null ? null : { at, count };
+}
+
+// The name a run is known by, for a sentence about it.
+const runLabelOf = id => (id == null ? null : runLabelQ.get(id)?.label ?? null);
+
 // When a throttle on the sending number lifts, or null when none is in force.
 // `now` is a parameter for the same reason nextPending's is.
 const senderThrottleUntil = (runId, now = Date.now()) =>
@@ -979,6 +1021,11 @@ function recipientsForRun(runId) {
     // shown beside it rather than instead of it — an operator who has to look a
     // bare number up in Meta's reference has not been told anything.
     explanation: explainError(r.code),
+    // Where a waiting contact stands — "Try 2 of 4", and why. Computed here, from
+    // the ladder the loop will actually walk (lib/errors.js), rather than in the
+    // browser, which does not know the ladders and must not grow a copy of them.
+    retry: r.skipped_reason === 'retry'
+      ? { ...retryPosition(r), reason: retryReason(r.ladder_code ?? r.error_code) } : null,
     disabledReason: r.disabled_reason,
     at: r.status_at || r.sent_at || r.attempted_at || null,
   }));
@@ -1064,7 +1111,7 @@ function strandedWork(currentRunId = S.currentRunId) {
 // is precisely when an operator asks. Everything in it is derived; there is no
 // stored summary that can disagree with the rows.
 const lastRunQ = db.prepare(
-  'SELECT id, started_at, label, template_lang FROM campaign_runs ORDER BY id DESC LIMIT 1');
+  'SELECT id, started_at, label, template_lang, stopped_at, stop_note FROM campaign_runs ORDER BY id DESC LIMIT 1');
 
 // `already` lets the caller hand in the aggregates it has just computed. Almost
 // every call comes from buildState(), which runs on every broadcast — once per
@@ -1089,6 +1136,8 @@ function lastRunSummary(already = null) {
     counts:    same ? already.counts    : countsForRun(r.id),
     funnel:    same ? already.funnel    : funnelForRun(r.id),
     nextRetry: same ? already.nextRetry : nextRetryForRun(r.id),
+    finish:    same && 'finish' in already ? already.finish : finishEstimate(r.id),
+    stoppedAt: r.stopped_at ?? null, stopNote: r.stop_note ?? null,
     // "Unfinished" is a property of the queue, not of S.phase: a run with rows
     // still pending is unfinished even if the process died and forgot it.
     unfinished: progress.pending > 0,
@@ -1182,7 +1231,7 @@ function runDetail(runId) {
     status: statusForRun(id, progress.pending),
     language: r.template_lang, body: r.template_body, headerAsset: r.header_asset,
     counts: countsForRun(id), progress, funnel: funnelForRun(id),
-    billable: billableForRun(id), nextRetry: nextRetryForRun(id),
+    billable: billableForRun(id), nextRetry: nextRetryForRun(id), finish: finishEstimate(id),
     recipients: recipientsForRun(id),
     // The explanation is attached here rather than in the view, because
     // lib/errors.js is the one table that turns a Meta code into "what happened
@@ -1199,8 +1248,8 @@ module.exports = {
   buildRun, nextPending, recordRecipientSent, recordRecipientSkipped,
   recordRecipientRetry, recordRecipientStopped, requeueFailedRecipient, recipientFor, runExists,
   discardUnstartedRun, runWalked, closeOutRun, runStopped,
-  nextRetryForRun, lastRunSummary, sentSince, slotFreesAt, SLOT_FREES_SQL, sendingDays, strandedWork,
+  nextRetryForRun, finishEstimate, runLabelOf, lastRunSummary, sentSince, slotFreesAt, SLOT_FREES_SQL, sendingDays, strandedWork,
   progressForRun, funnelForRun, bucketOf, skippedForRun, recipientsForRun, billableForRun,
   waIdForWamid, UNPROCESSED_COUNT_SQL, SENT_SINCE_SQL,
-  senderThrottleUntil, SENDER_THROTTLE_SQL, NEXT_UNTRIED_SQL, NEXT_DUE_RETRY_SQL,
+  senderThrottleUntil, SENDER_THROTTLE_SQL, NEXT_UNTRIED_SQL, NEXT_DUE_RETRY_SQL, WAITING_ROWS_SQL,
 };

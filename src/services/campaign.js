@@ -9,7 +9,8 @@ const { effectiveCap, markWarmupDay, capWindow, capCount, warmupDay,
 const { recordOutbound, funnelForRun, startRun, buildRun, nextPending,
         recordRecipientSent, recordRecipientSkipped, recordRecipientRetry, recordRecipientStopped,
         requeueFailedRecipient, recipientFor, runExists, discardUnstartedRun, runStopped,
-        nextRetryForRun, progressForRun, senderThrottleUntil, slotFreesAt } = require('./messages');
+        nextRetryForRun, progressForRun, senderThrottleUntil, slotFreesAt,
+        finishEstimate, runLabelOf } = require('./messages');
 const { sanitizeParam, renderBody } = require('./templates');
 const { explainError, skipDisposition, haltsCampaign, disableReasonFor,
         RETRY_BACKOFF_MS, RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition } = require('../lib/errors');
@@ -559,11 +560,24 @@ function campaignBlocker() {
     return 'The previous campaign is still stopping — try that again in a second.';
   }
   const p = progressForRun(S.currentRunId);
-  const what = S.phase === 'waiting'
-      ? `in progress — retrying ${p.retrying} contact${p.retrying === 1 ? '' : 's'}`
+  // Waiting on the ladder, the honest answer is WHO and UNTIL WHEN, and what
+  // Stop costs. "Stop it, or let it finish" with no date is the sentence that
+  // had the owner stop a campaign three days from done: it did not say the
+  // wait was days, and it did not say Stop meant those people never get it.
+  if (S.phase === 'waiting' && p.retrying > 0) {
+    const name = runLabelOf(S.currentRunId) || S.config.templateName || 'The current campaign';
+    const fin  = finishEstimate(S.currentRunId);
+    const next = nextRetryForRun(S.currentRunId);
+    const people = `${p.retrying} ${p.retrying === 1 ? 'person' : 'people'}`;
+    const until = fin ? `until about ${istDateTime(fin.at)}`
+                : next ? `— the next try is due ${istDateTime(next.at)}` : '';
+    return `${name} is waiting to retry ${people} ${until}. Stop it to start a new campaign — `
+      + `${p.retrying === 1 ? 'that person' : `those ${p.retrying}`} will not be messaged.`;
+  }
+  const what = S.phase === 'waiting' ? 'in progress — retrying'
     : S.phase === 'paused' ? 'paused part-way through'
     : 'still sending';
-  return `A campaign is ${what} — ${p.sent + p.skipped} of ${p.total} done, ${p.pending} left. Stop it, or let it finish, before starting another.`;
+  return `A campaign is ${what} — ${p.attempted} of ${p.total} tried, ${p.pending} left. Stop it, or let it finish, before starting another.`;
 }
 
 // ── Campaign loop ──────────────────────────────────────────────────────────────
@@ -654,7 +668,11 @@ async function campaignLoop() {
         // "In progress", not "Waiting". The ladder runs for up to a day now, and
         // an operator who reads this as stalled presses Stop — which abandons
         // precisely the contacts the ladder exists to recover.
-        S.pauseReason = `In progress — retrying ${retry.count} contact${retry.count === 1 ? '' : 's'}, next attempt ${istDateTime(retry.at)}`;
+        // Dated, and with the end in sight. Stored in campaign.json and read on
+        // the next boot, so absolute — never "tomorrow".
+        const fin = finishEstimate(S.currentRunId);
+        S.pauseReason = `In progress — retrying ${retry.count} contact${retry.count === 1 ? '' : 's'}, next attempt ${istDateTime(retry.at)}`
+          + (fin ? `. If Meta keeps refusing, the last retries are due about ${istDateTime(fin.at)}.` : '');
         log('info', S.pauseReason);
         saveCampaignNow(); broadcast();
         await sleepUntil(retry.at);

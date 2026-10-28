@@ -280,6 +280,65 @@ function ladderPosition(row, code) {
   return { ladder, made, exhausted: made >= ladder.length || (row.attempts || 0) >= MAX_RETRIES_TOTAL };
 }
 
+// ── Where a waiting contact stands, in words an operator reads ─────────────────
+// "Try 2 of 4" for a row parked on the ladder: N is the next try on the CURRENT
+// code's ladder (ladder_attempts retries so far, plus the first send), M is that
+// ladder's whole length plus the first send. Both from the ladder of
+// `ladder_code` — never mixed with the overall total, because a contact who had
+// three network blips and then met 131049 is on try 2 of 131049's 4, and
+// "Try 5 of 4" is what mixing them printed. The overall count rides beside it
+// as `overall`, for the screen to mention only when it differs.
+// MAX_RETRIES_TOTAL is deliberately not in M: on the longest ladder (five rungs)
+// it can never bind, and capping M by it would describe a ceiling nobody hits.
+function retryPosition(row) {
+  const code = row.ladder_code ?? row.error_code;
+  const onThis = row.ladder_code != null ? (row.ladder_attempts || 0) : (row.attempts || 0);
+  return { n: onThis + 1, of: backoffFor(code).length + 1, overall: (row.attempts || 0) + 1 };
+}
+
+// The short "why" beside a waiting contact. META_ERRORS' titles are written for
+// a failure list ("Meta chose not to deliver this one"), which reads oddly as a
+// reason somebody is queued; these are the codes that actually queue people.
+// Anything else falls back to the title, then to the bare code.
+const RETRY_REASON = {
+  '-1':   'a network problem on this server',
+  4:      'the app\'s hourly API limit',
+  80007:  'Meta\'s rate limit for this account',
+  130429: 'Meta\'s throughput limit',
+  131000: 'a fault on Meta\'s side',
+  131016: 'WhatsApp was briefly unavailable',
+  131048: 'Meta\'s spam limit on this number',
+  131049: 'Meta\'s per-person marketing limit',
+  131056: 'too many messages to this person at once',
+  131057: 'Meta maintenance',
+};
+const retryReason = code =>
+  (code == null ? null : RETRY_REASON[code] || META_ERRORS[code]?.[0] || `Meta code ${code}`);
+
+// When the LAST try for a waiting contact comes due if Meta refuses every one
+// of them: its deadline, then each rung still left on its own ladder, each
+// pushed past the night by `defer` exactly as the deadline writers push it —
+// stopping where ladderPosition would declare the ladder exhausted. Pure, and
+// `defer` injected, so test.js can project the quiet-hours shift while the
+// suite runs with quiet hours off (services/messages.js passes deferIfQuiet).
+//
+// "About", never "at the latest": the daily cap, the send-time quiet-hours
+// gate, a 131048 park and webhook latency can each push a real try later than
+// this, and a failure webhook arrives after the try it is about. It is the
+// shape of the ladder, not a promise.
+function lastTryIfRefused(row, defer = t => t) {
+  const ladder = backoffFor(row.ladder_code ?? row.error_code);
+  let at = row.retry_after;
+  let made = row.ladder_code != null ? (row.ladder_attempts || 0) : (row.attempts || 0);
+  let total = row.attempts || 0;
+  while (made < ladder.length && total < MAX_RETRIES_TOTAL) {
+    at = defer(at + ladder[made]);
+    made++; total++;
+  }
+  return at;
+}
+
 module.exports = { META_ERRORS, explainError, skipDisposition, SKIP_DISPOSITIONS, haltsCampaign,
                    SENDER_LEVEL, isSenderLevel, disableReasonFor,
-                   RETRY_BACKOFF_MS, RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition };
+                   RETRY_BACKOFF_MS, RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition,
+                   retryPosition, retryReason, lastTryIfRefused };
