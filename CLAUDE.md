@@ -878,6 +878,11 @@ trying, not a faster lift.
 the webhook entrance (`handleDeliveryFailure`), the finish estimate, the funnel
 rows and the skip report. One builder, so they cannot disagree. Malformed counts
 reaching lib (a hand-edited campaign.json) fall back to the shipped defaults.
+Settings live in campaign.json beside the run state, so `loadCampaign` restores
+`config` before anything about the run (a fresh install, or a file written after
+a Reset, has no `currentRunId`), and Reset rewrites the file keeping `config` —
+it clears the campaign, not the operator's settings. A blank count is refused,
+not skipped; only a JS integer or a string of digits parses.
 Changing a count mid-campaign applies from each contact's NEXT failure; stored
 `retry_after` values are never rewritten, and a contact already past a lowered
 count is exhausted on that failure. "Try N of M" follows the counts in force and
@@ -918,9 +923,12 @@ fix, `CASE WHEN error_code IS ?`, is wrong: `markSent` nulls `error_code` on
 every accept, and a webhook failure (131049's usual route) arrives after that
 accept, so the counter would reset to 1 forever — unbounded paid retries.
 The total ceiling (`maxRetriesTotal(counts)`) stops two alternating codes
-looping. It is DERIVED — the two configurable ladders back to back, floored at
-131048's three — never a fixed number: a fixed 8 would silently cut a ten-rung
-default ladder at its eighth. At the shipped counts it is 8, as it always was.
+looping. It is DERIVED — every ladder back to back (default + 131049 + 131048's
+three), never a fixed number: a fixed 8 cut a ten-rung default ladder at its
+eighth, and leaving 131048 out let three throttle rungs eat a 5/0 contact's
+ordinary retries. 11 at the shipped counts. `retryPosition`'s M applies the same
+ceiling (N + `triesLeftAfterNext`), so "Try N of M" never promises a try the
+decision refuses.
 
 **While the warm-up rung is the cap in force, it counts a rolling 24 hours.**
 Meta's limit is unique recipients per rolling 24h, and a calendar day let two

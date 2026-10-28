@@ -52,10 +52,17 @@ const snapshot = () => ({
 
 const saveCampaign      = () => writer.schedule(snapshot);
 const saveCampaignNow   = () => writer.flush(snapshot);
-const clearCampaignFile = () => writeJSON(FILES.campaign, {});
+// Reset clears the CAMPAIGN, not the operator's settings: S.config (delay, cap,
+// retry counts, the picked template) lives in this same file, and writing {}
+// here put the shipped defaults back at the next boot.
+const clearCampaignFile = () => writeJSON(FILES.campaign, { config: S.config, savedAt: Date.now() });
 
 function loadCampaign() {
   const d = readJSON(FILES.campaign, {});
+  // The operator's settings first, whatever the file says about a run. A fresh
+  // install that changed Settings, or a file written after a Reset, has no
+  // currentRunId — and returning before this line lost every setting at boot.
+  if (d.config) Object.assign(S.config, d.config);
   if (d.currentRunId == null) {
     // A campaign.json written before run_recipients existed carried the queue
     // as an array in this file. There is no queue to rebuild from it — the
@@ -76,9 +83,8 @@ function loadCampaign() {
   // pressed. Same state-file/DB skew reconcileWarmupDays exists for.
   if (d.currentRunId != null && !runExists(d.currentRunId)) {
     log('warn', `campaign.json points at run ${d.currentRunId}, which is not in the database — the state files and wa.db are out of step, so starting idle`);
-    // The operator's own settings are still theirs; only the phantom run and
-    // the phase that depended on it are dropped.
-    if (d.config) Object.assign(S.config, d.config);
+    // The operator's own settings are still theirs (restored above); only the
+    // phantom run and the phase that depended on it are dropped.
     return null;
   }
   // dailyCount / dailyDate are not restored, and a file that still carries them
@@ -89,7 +95,6 @@ function loadCampaign() {
     pauseReason:  d.pauseReason  ?? null,
     currentRunId: d.currentRunId,
   });
-  if (d.config) Object.assign(S.config, d.config);
   return d;
 }
 
@@ -1051,6 +1056,11 @@ function resumeIfInterrupted({ graceMs = RESUME_GRACE_MS } = {}) {
   const graceReason = `Server restarted — resuming ${p.pending} remaining contacts in ${graceMs / 1000}s`;
   S.phase       = 'paused';
   S.pauseReason = graceReason;
+  // A restart during the night: the loop will park until 05:00 the moment the
+  // grace ends, so say so from the first second rather than show a plain
+  // "Paused" with a Resume the server refuses. startLoop clears it.
+  const gate = deferIfQuiet(Date.now());
+  S.nightPauseUntil = gate > Date.now() ? gate : null;
   // Attempted, not sent + skipped: the webhook ladder un-stamps a requeued
   // contact out of `sent`, so that sum read "5/9" on a run where all nine had
   // been tried — the loop seeming to start over.

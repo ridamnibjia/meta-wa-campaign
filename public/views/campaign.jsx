@@ -414,7 +414,10 @@ function CampaignBar({ ss, phase, onPause, onResume, onStop }) {
           {phase !== 'waiting' && retrying > 0 && ` · ${num(retrying)} waiting to retry${nextRetry ? `, next ${whenIST(nextRetry.at)}` : ''}`}
         </span>
         <div className="ml-auto flex gap-2">
-          {paused
+          {/* A night pause ends by itself at 05:00 and the server refuses Resume
+              on it; Pause is what the operator can still do — it holds the run
+              past 05:00 until they resume it. */}
+          {paused && !night
             ? <Button size="sm" onClick={onResume}>Resume</Button>
             : <Button size="sm" variant="outline" onClick={onPause}>Pause</Button>}
           <Button size="sm" variant="destructive" onClick={onStop}>Stop</Button>

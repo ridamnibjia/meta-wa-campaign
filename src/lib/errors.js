@@ -253,6 +253,16 @@ const CAP_STEP_MS   = 24 * HOUR_MS;           // between 131049 retries
 const RETRY_COUNT_MAX = 10;
 const DEFAULT_RETRY_COUNTS = Object.freeze({ retriesDefault: 5, retries131049: 3 });
 const validRetryCount = n => Number.isInteger(n) && n >= 0 && n <= RETRY_COUNT_MAX;
+// What /api/config accepts as a count: a JS integer, or a string of digits.
+// Number() alone took "0x5", "1e1" and [3] as numbers nobody typed.
+const parseRetryCount = raw => {
+  if (typeof raw === 'number') return validRetryCount(raw) ? raw : null;
+  if (typeof raw === 'string' && /^\d{1,2}$/.test(raw.trim())) {
+    const n = Number(raw.trim());
+    return validRetryCount(n) ? n : null;
+  }
+  return null;
+};
 const retryCountsOf = (counts = DEFAULT_RETRY_COUNTS) => ({
   retriesDefault: validRetryCount(counts?.retriesDefault) ? counts.retriesDefault : DEFAULT_RETRY_COUNTS.retriesDefault,
   retries131049:  validRetryCount(counts?.retries131049)  ? counts.retries131049  : DEFAULT_RETRY_COUNTS.retries131049,
@@ -294,13 +304,15 @@ function backoffFor(code, counts) {
 // alternate between a network blip and a 131049 refusal never finishes either
 // ladder — without a cap on the TOTAL they would be retried, and billed,
 // forever. DERIVED from the configured counts, never a fixed number: a fixed 8
-// silently cut a ten-rung default ladder short at eight. The two configurable
-// ladders back to back is enough for a contact to finish either; the 131048
-// ladder is the floor, so it still walks when both counts are 0. At the shipped
-// counts this is 8, which is what the app always had.
+// silently cut a ten-rung default ladder short at eight. It is EVERY ladder
+// back to back — default, 131049 and 131048 — because every rung of every
+// ladder increments `attempts`: leaving 131048 out meant three throttle rungs
+// first ate three of a 5/0 contact's five ordinary retries, while the screen
+// still said "Try 3 of 6". With the sum, no single ladder is ever cut short,
+// whatever order the codes arrive in. 11 at the shipped counts (it was 8).
 const maxRetriesTotal = counts => {
   const c = retryCountsOf(counts);
-  return Math.max(c.retriesDefault + c.retries131049, SENDER_LADDER_MS.length);
+  return c.retriesDefault + c.retries131049 + SENDER_LADDER_MS.length;
 };
 
 // The shipped shapes, for code and tests that want "the default" by name.
@@ -341,11 +353,14 @@ function ladderPosition(row, code, counts) {
 // M follows the counts in force now, and never reads below N: a count lowered
 // under a contact's rung makes the try they are waiting for their LAST one
 // ("Try 4 of 4"), not "Try 4 of 3".
+//
+// M is N plus the tries left after it, counted by the SAME rule ladderPosition
+// decides with (triesLeftAfterNext: the ladder's end AND the total ceiling), so
+// "Try N of M" can never promise a try the decision will refuse.
 function retryPosition(row, counts) {
-  const code = row.ladder_code ?? row.error_code;
   const onThis = row.ladder_code != null ? (row.ladder_attempts || 0) : (row.attempts || 0);
   const n = onThis + 1;
-  return { n, of: Math.max(n, backoffFor(code, counts).length + 1), overall: (row.attempts || 0) + 1 };
+  return { n, of: n + triesLeftAfterNext(row, counts), overall: (row.attempts || 0) + 1 };
 }
 
 // The short "why" beside a waiting contact. META_ERRORS' titles are written for
@@ -418,6 +433,6 @@ function lastTryIfRefused(row, defer = t => t, counts) {
 module.exports = { META_ERRORS, explainError, skipDisposition, SKIP_DISPOSITIONS, haltsCampaign,
                    SENDER_LEVEL, isSenderLevel, disableReasonFor,
                    RETRY_BACKOFF_MS, RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition,
-                   maxRetriesTotal, retryCountsOf, validRetryCount, DEFAULT_RETRY_COUNTS, RETRY_COUNT_MAX,
+                   maxRetriesTotal, retryCountsOf, validRetryCount, parseRetryCount, DEFAULT_RETRY_COUNTS, RETRY_COUNT_MAX,
                    RETRY_STEP_MS, CAP_STEP_MS, SENDER_LADDER_MS,
                    retryPosition, retryReason, retryExplanation, lastTryIfRefused };

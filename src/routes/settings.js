@@ -8,7 +8,7 @@ const { fetchAccountInfo } = require('../services/graph');
 const { CONTACT_FIELDS } = require('../services/campaign');
 const { W, saveWarmup, warmupCap, warmupStep, graduated, adoptQuality } = require('../services/warmup');
 const { missingParams, saveCampaignNow } = require('../services/campaign');
-const { validRetryCount, RETRY_COUNT_MAX } = require('../lib/errors');
+const { parseRetryCount, RETRY_COUNT_MAX } = require('../lib/errors');
 const diagnostics = require('../services/diagnostics');
 const { replayUnprocessed } = require('../services/ingest');
 const { templateLocked } = require('../services/templates');
@@ -46,10 +46,11 @@ router.post('/config', (req, res) => {
   const counts = {};
   for (const [key, what] of [['retriesDefault', 'Retries for ordinary failures'],
                              ['retries131049', 'Retries for Meta\'s per-person marketing limit (131049)']]) {
-    const raw = req.body[key];
-    if (raw === undefined || raw === null || String(raw).trim() === '') continue;
-    const n = Number(String(raw).trim());
-    if (!validRetryCount(n)) {
+    // Absent is "not sent". PRESENT but blank is a mistake, and skipping it
+    // flashed "Retries saved" over an unchanged value — refused like any other.
+    if (!(key in req.body)) continue;
+    const n = parseRetryCount(req.body[key]);
+    if (n === null) {
       return res.json({ ok: false, error: `${what} must be a whole number from 0 to ${RETRY_COUNT_MAX}. Use 0 to never retry them.` });
     }
     counts[key] = n;

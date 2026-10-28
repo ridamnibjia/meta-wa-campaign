@@ -5032,7 +5032,7 @@ console.log('\ndelivery failures that arrive over the webhook');
         if (r !== 'retrying') ended = r;
       }
       assert.ok(ended, 'alternating two retryable codes must end — nothing else stops it');
-      assert.equal(M.MAX_RETRIES_TOTAL, 8, 'the default five plus 131049\'s three');
+      assert.equal(M.MAX_RETRIES_TOTAL, 11, 'every ladder back to back: the default five, 131049\'s three and 131048\'s three');
       assert.equal(M.recipientFor(run, phone).attempts, M.MAX_RETRIES_TOTAL,
         'every retry either ladder grants counts against one ceiling, and the run then closes');
     } finally { S.phase = savedPhase; }
@@ -10893,8 +10893,8 @@ console.log('\ncampaign retries — the finish, the try count, the blocker');
       'two more day-spaced rungs after this one — "done by about Thu, 2 pm"');
     assert.equal(M.lastTryIfRefused({ ...row, ladder_attempts: 3, attempts: 3 }), TUE_1400,
       'on its last rung, the deadline IS the last try');
-    assert.equal(M.lastTryIfRefused({ ...row, ladder_code: -1, ladder_attempts: 2, attempts: 7 }), TUE_1400 + 3 * HOUR,
-      'the total ceiling binds before a five-rung ladder runs out — only one more rung fits under eight');
+    assert.equal(M.lastTryIfRefused({ ...row, ladder_code: -1, ladder_attempts: 2, attempts: 10 }), TUE_1400 + 3 * HOUR,
+      'the total ceiling binds before a five-rung ladder runs out — only one more rung fits under eleven');
   });
 
   // Edge case 11, second half.
@@ -11231,7 +11231,8 @@ console.log('\nretry settings — configurable counts, the 05:00 window');
     require.cache[id] = held;
     assert.equal(fresh.config.retriesDefault, 5, 'five three-hour rungs is how the app always shipped');
     assert.equal(fresh.config.retries131049, 3, 'and three day-spaced rungs for the per-person cap');
-    assert.equal(M.maxRetriesTotal(), 8, 'so the derived total ceiling is the 8 it always was');
+    assert.equal(M.maxRetriesTotal(), 11,
+      'the derived ceiling is every ladder back to back (5 + 3 + 131048\'s 3), so no ladder is cut short whatever order codes arrive in');
   });
 
   testAsync('/api/config validates the retry counts strictly and refuses without writing anything', async () => {
@@ -11248,7 +11249,8 @@ console.log('\nretry settings — configurable counts, the 05:00 window');
         'a refused request mutates nothing at all');
       assert.equal((await settings({ retriesDefault: '0', retries131049: 10 })).ok, true, '0 and 10 are the two ends of the range');
       assert.deepEqual([S.config.retriesDefault, S.config.retries131049], [0, 10]);
-      assert.equal((await settings({ retriesDefault: '' })).ok, true, 'blank is "not sent", like the other fields');
+      assert.equal((await settings({ retriesDefault: '' })).ok, false,
+        'a blank retry field is refused — saving "no change" under a "Retries saved" flash is the app lying');
       assert.equal(S.config.retriesDefault, 0);
     });
   });
@@ -11291,7 +11293,7 @@ console.log('\nretry settings — configurable counts, the 05:00 window');
       'a fixed total of 8 would have stopped this ladder at its ninth rung without saying so');
     assert.equal(M.ladderPosition({ attempts: 10, ladder_code: 131000, ladder_attempts: 10 }, 131000, ten).exhausted, true);
     // Still bounded: two codes taking turns cannot loop past both ladders.
-    assert.equal(M.ladderPosition({ attempts: 13, ladder_code: 131049, ladder_attempts: 1 }, -1, ten).exhausted, true,
+    assert.equal(M.ladderPosition({ attempts: 16, ladder_code: 131049, ladder_attempts: 1 }, -1, ten).exhausted, true,
       'the total is derived from the counts — still a ceiling, so alternating codes end');
   });
 
@@ -11399,6 +11401,134 @@ console.log('\nretry settings — configurable counts, the 05:00 window');
         assert.doesNotMatch(text, stale, `${f} still says ${stale} — the window is 05:00–23:00 and the counts are the operator's`);
       }
     }
+  });
+}
+
+// ── Retry settings: review fixes ────────────────────────────────────────────────
+console.log('\nretry settings — review fixes');
+{
+  const M = require('./server');
+  const { S, flags } = M;
+  const fs = require('node:fs');
+  const cfile = require('./src/config').FILES.campaign;
+  const settings = body => callRoute('post', '/config', body, './src/routes/settings');
+  // A restart, as far as S.config is concerned: the shipped values back, then
+  // whatever campaign.json says.
+  const restart = () => {
+    Object.assign(S.config, { retriesDefault: 5, retries131049: 3, delaySec: 2, dailyCap: 0 });
+    M.loadCampaign();
+  };
+  const keepAll = async fn => {
+    const prev = fs.existsSync(cfile) ? fs.readFileSync(cfile) : null;
+    const saved = { cfg: { ...S.config }, run: S.currentRunId, phase: S.phase, reason: S.pauseReason,
+                    logs: S.logs, failLog: S.failLog, stop: flags.stopFlag };
+    try { await fn(); }
+    finally {
+      if (prev) fs.writeFileSync(cfile, prev); else fs.rmSync(cfile, { force: true });
+      Object.assign(S.config, saved.cfg);
+      Object.assign(S, { currentRunId: saved.run, phase: saved.phase, pauseReason: saved.reason,
+                         logs: saved.logs, failLog: saved.failLog });
+      flags.stopFlag = saved.stop;
+    }
+  };
+  const mine = { retriesDefault: 7, retries131049: 1, delaySec: 4, dailyCap: 300 };
+  const pick = () => ({ retriesDefault: S.config.retriesDefault, retries131049: S.config.retries131049,
+                        delaySec: S.config.delaySec, dailyCap: S.config.dailyCap });
+
+  testAsync('settings survive a restart on a fresh install with no campaign yet', async () => {
+    await keepAll(async () => {
+      S.currentRunId = null; S.phase = 'idle';
+      fs.rmSync(cfile, { force: true });
+      assert.equal((await settings(mine)).ok, true);
+      restart();
+      assert.deepEqual(pick(), mine,
+        'an operator\'s settings are theirs whether or not a run is current — a restart must not put the shipped values back');
+    });
+  });
+
+  testAsync('settings survive Reset, and a restart after it', async () => {
+    await keepAll(async () => {
+      const run = M.startRun('reset-keeps-settings');
+      M.buildRun(run, [{ dialStr: '919000090001', name: 'Asha' }]);
+      S.phase = 'idle';
+      assert.equal((await settings(mine)).ok, true);
+      await callRoute('post', '/reset');
+      flags.stopFlag = false;
+      assert.deepEqual(pick(), mine, 'Reset clears the campaign, not the operator\'s settings');
+      restart();
+      assert.deepEqual(pick(), mine, 'and campaign.json still carries them for the next boot');
+    });
+  });
+
+  test('the total ceiling cuts no ladder short, whatever order the codes arrive in', () => {
+    const counts = { retriesDefault: 5, retries131049: 0 };
+    // Three 131048 rungs used, then an ordinary failure.
+    const row = { attempts: 3, ladder_code: 131000, ladder_attempts: 1 };
+    assert.equal(M.ladderPosition(row, 131000, counts).exhausted, false);
+    const pos = M.retryPosition(row, counts);
+    assert.deepEqual([pos.n, pos.of], [2, 6], 'all five ordinary retries are still owed after the throttle — six tries in all');
+    assert.doesNotMatch(M.retryExplanation(row, counts), /last try/, '"Try 2 of 6" and "this is the last try" cannot both be true');
+    for (let made = 1, total = 3; made <= 5; made++, total++) {
+      assert.equal(M.ladderPosition({ attempts: total, ladder_code: 131000, ladder_attempts: made }, 131000, counts).exhausted,
+        made >= 5, `rung ${made} of 5`);
+    }
+  });
+
+  test('"Try N of M" applies the same total ceiling as the decision', () => {
+    const counts = { retriesDefault: 5, retries131049: 3 };
+    const cap = M.maxRetriesTotal(counts);
+    // A contact that has bounced between codes up to one short of the ceiling.
+    const row = { attempts: cap - 1, ladder_code: 131049, ladder_attempts: 1 };
+    const pos = M.retryPosition(row, counts);
+    assert.equal(pos.of, pos.n + 1, 'one more try is all the ceiling allows, and M must say so');
+    assert.equal(M.ladderPosition({ ...row, attempts: cap }, 131049, counts).exhausted, true);
+    // Alternating codes at 5/3 still end, and at the derived ceiling.
+    let r = { attempts: 0, ladder_code: null, ladder_attempts: 0 }, n = 0;
+    for (const code of Array(40).fill([-1, 131049]).flat()) {
+      if (M.ladderPosition(r, code, counts).exhausted) break;
+      r = { attempts: r.attempts + 1, ladder_code: code,
+            ladder_attempts: r.ladder_code === code ? r.ladder_attempts + 1 : 1 };
+      n++;
+    }
+    assert.ok(n <= cap, 'alternating codes cannot loop past the ceiling');
+  });
+
+  testAsync('a blank or non-digit retry field is refused, not silently skipped', async () => {
+    await keepAll(async () => {
+      for (const bad of ['', '  ', null, '0x5', '1e1', [3], '3.0']) {
+        const r = await settings({ retriesDefault: bad });
+        assert.equal(r.ok, false, `${JSON.stringify(bad)} — "Retries saved" over an unchanged value is the app lying`);
+        assert.match(r.error, /whole number from 0 to 10/);
+      }
+      assert.equal((await settings({ retries131049: '4' })).ok, true, 'a string of digits is fine — the form posts strings');
+      assert.equal((await settings({ delaySec: 3 })).ok, true, 'and a request that does not send the field is not refused over it');
+    });
+  });
+
+  test('a night pause shows Pause, never a Resume the server would refuse', () => {
+    const src = fsx.readFileSync(pathx.join(__dirname, 'public', 'views', 'campaign.jsx'), 'utf8');
+    assert.match(src, /paused && !night\s*\n?\s*\? <Button size="sm" onClick=\{onResume\}>Resume<\/Button>/,
+      'during a night pause the bar must offer Pause (which holds the run past 05:00) instead of Resume');
+  });
+
+  testAsync('the restart grace window during the night is shown as a night pause', async () => {
+    const { QUIET } = require('./src/config');
+    const realNow = Date.now, savedQuiet = QUIET.on;
+    await keepAll(async () => {
+      const run = M.startRun('night-grace');
+      M.buildRun(run, [{ dialStr: '919000090011', name: 'Rahul' }]);
+      Object.assign(S, { phase: 'running', pauseReason: null });
+      M.saveCampaignNow();
+      const ist = new Date(realNow() + 5.5 * 3600000);
+      const tonight = Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate(), 23, 30) - 5.5 * 3600000;
+      try {
+        QUIET.on = true; Date.now = () => tonight;
+        Object.assign(S, { phase: 'idle', currentRunId: null });
+        M.resumeIfInterrupted({ graceMs: 60000 });
+        assert.equal(S.nightPauseUntil, tonight + 5.5 * 3600000, 'the screens can say "resumes 5:00 am" from the first second');
+        Object.assign(S, { phase: 'idle', pauseReason: null });   // the grace timer then sees nothing to resume
+      } finally { Date.now = realNow; QUIET.on = savedQuiet; S.nightPauseUntil = null; }
+    });
   });
 }
 

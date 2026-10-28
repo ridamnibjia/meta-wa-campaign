@@ -53,6 +53,12 @@ function SettingsView() {
     flash(r.ok ? 'Pacing saved' : r.error, r.ok);
   };
   const saveRetries = async () => {
+    // Said here before the round trip, in the server's own words: a blank or
+    // fractional field is refused, never saved as "no change".
+    const bad = Object.entries(retries).find(([, v]) => !/^\d{1,2}$/.test(String(v).trim()) || Number(v) > 10);
+    if (bad) {
+      return flash(`${bad[0] === 'retries131049' ? 'Retries for Meta\'s per-person marketing limit (131049)' : 'Retries for ordinary failures'} must be a whole number from 0 to 10. Use 0 to never retry them.`, false);
+    }
     const r = await api.post('/api/config', retries)
       .catch(() => ({ ok: false, error: 'Network error — nothing was saved' }));
     flash(r.ok ? 'Retries saved' : r.error, r.ok);
