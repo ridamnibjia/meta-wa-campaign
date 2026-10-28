@@ -1,7 +1,8 @@
 'use strict';
 const express = require('express');
 const { CFG, LIMITS, PRICES } = require('../config');
-const { S, log } = require('../state');
+const { S, log, campaignActive } = require('../state');
+const { getAsset } = require('../services/media');
 const { buildState, broadcast } = require('../services/status');
 const { fetchAccountInfo } = require('../services/graph');
 const { CONTACT_FIELDS } = require('../services/campaign');
@@ -26,6 +27,23 @@ router.post('/config', (req, res) => {
   // refused for its template half had already landed its credential half.
   const templateLockMsg = templateLocked(templateName, templateLanguage);
   if (templateLockMsg) return res.json({ ok: false, error: templateLockMsg });
+  // The attachment is locked the same way, for the same reason. sendTemplate
+  // reads S.config.headerAssetId on every send, so changing it mid-campaign
+  // sends the rest of the list a different file — and History, which counts
+  // the files actually sent, would show one campaign as two. Running, waiting
+  // or paused: a paused campaign resumes with whatever is picked. Before
+  // anything is written, like the template check above. Re-sending the same
+  // pick is not a change and passes.
+  if ('headerAssetId' in req.body && campaignActive()) {
+    const next = req.body.headerAssetId ? Number(req.body.headerAssetId) : null;
+    const now  = S.config.headerAssetId ?? null;
+    if (next !== now) {
+      const name = now != null ? getAsset(now)?.filename : null;
+      return res.json({ ok: false, error: name
+        ? `A campaign is sending with “${name}” attached right now — stop it before changing the attachment.`
+        : 'A campaign is sending right now — stop it before changing the attachment.' });
+    }
+  }
   if (phoneNumberId)    CFG.phoneNumberId    = phoneNumberId;
   if (accessToken)      CFG.accessToken      = accessToken;
   if (wabaId)           CFG.wabaId           = wabaId;

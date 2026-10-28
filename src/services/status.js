@@ -5,7 +5,7 @@ const { W, WARMUP_PLAN, warmupStep, warmupCap, effectiveCap, graduated, dailyCou
         capCount, capWindow } = require('./warmup');
 const { counts: contactCounts } = require('./contacts');
 const { countsForRun, progressForRun, funnelForRun, nextPending, billableForRun,
-        nextRetryForRun, lastRunSummary, strandedWork } = require('./messages');
+        nextRetryForRun, finishEstimate, lastRunSummary, strandedWork } = require('./messages');
 const { rateFor, estimateCost, spentCost } = require('../lib/pricing');
 const inbox = require('./inbox');
 
@@ -28,6 +28,11 @@ function buildState() {
   const billable = billableForRun(S.currentRunId);
   const next     = nextPending(S.currentRunId);
   const retry    = nextRetryForRun(S.currentRunId);
+  // Only asked once the first pass is over — every pending row is a retry row —
+  // which is also the only time it can answer (messages.js:finishEstimate).
+  // Skipping it otherwise keeps a running campaign's per-send rebuild as cheap
+  // as it was.
+  const finish   = p.retrying > 0 && p.pending === p.retrying ? finishEstimate(S.currentRunId) : null;
   const today    = dailyCount();
   return {
     phase:          S.phase,
@@ -70,6 +75,9 @@ function buildState() {
     // its own derived object rather than being assembled in the browser.
     funnel:         f,
     nextRetry:      retry,
+    // When the last retry comes due if Meta keeps refusing — "done by about".
+    // null until everyone has had a first try; see finishEstimate for why.
+    finish,
     // Contacts a PREVIOUS run still owes a message to. Nothing walks an old
     // run's queue, so these people are never reached and no other number on this
     // screen counts them — the funnel is scoped to the current run by design.
@@ -84,7 +92,7 @@ function buildState() {
     // current run except in the moments after a Reset, and this function runs on
     // every broadcast — once per message sent — so re-asking was four queries
     // per send, one of them a three-table join, for numbers sitting in scope.
-    lastRun:        lastRunSummary({ runId: S.currentRunId, progress: p, counts: c, funnel: f, nextRetry: retry }),
+    lastRun:        lastRunSummary({ runId: S.currentRunId, progress: p, counts: c, funnel: f, nextRetry: retry, finish }),
     dailyCount:     today,
     // The count the cap IN FORCE is compared against, and the window it counts
     // over (contract C1). While the warm-up rung governs that is the last 24

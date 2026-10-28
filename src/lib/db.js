@@ -155,7 +155,7 @@ CREATE TABLE IF NOT EXISTS run_recipients (
   name           TEXT,
   seq            INTEGER NOT NULL,   -- send order, fixed when the run is built
   wamid          TEXT,               -- set on accept; NULL = not yet attempted
-  skipped_reason TEXT,               -- 'disabled' | 'failed' | 'skipped' | 'retry'
+  skipped_reason TEXT,               -- 'disabled' | 'failed' | 'skipped' | 'retry' | 'stopped'
   error_code     INTEGER,            -- Meta's code, for the skip report
   attempted_at   INTEGER,
   PRIMARY KEY (run_id, phone)
@@ -253,6 +253,17 @@ function openDb(file) {
   addColumn(d, 'campaign_runs', 'template_body', 'TEXT');
   addColumn(d, 'campaign_runs', 'template_lang', 'TEXT');
   addColumn(d, 'campaign_runs', 'header_asset',  'INTEGER REFERENCES media_assets(id)');
+  // When the operator ended this campaign with Stop or Reset, and why. The one
+  // stored fact about a run's ending, and deliberately the only one: status and
+  // ended-at stay derived (services/messages.js:statusForRun). It is here
+  // because "stopped" now DRIVES something — a stopped run never resumes, never
+  // reopens on a webhook, and refuses a second Start — and "nothing is pending"
+  // cannot tell a run the operator ended from one that ran out of work.
+  // Written by /stop and /reset only, and only on the first close-out.
+  // stop_note is free text for the history line: 'Reset', or a note from a
+  // one-off repair naming why people were not retried.
+  addColumn(d, 'campaign_runs', 'stopped_at',    'INTEGER');
+  addColumn(d, 'campaign_runs', 'stop_note',     'TEXT');
   // Outbound media on an inbox message points at the operator's own upload.
   // Deliberately NOT the `media` table: that one holds what customers sent us,
   // lives in MEDIA_DIR and is swept at 90 days by services/retention.js.

@@ -1,7 +1,9 @@
 'use strict';
 // Clock arithmetic for the retry ladder. Pure: no database, no HTTP, no
 // Date.now() — every answer is a function of the timestamp handed in, which is
-// what lets test.js assert on 3am without waiting until 3am.
+// what lets test.js assert on 3am without waiting until 3am. The one setting it
+// reads is QUIET_HOURS, a constant fixed at boot.
+const { QUIET_HOURS } = require('../config');
 
 // IST is UTC+05:30 and has no daylight saving, so the whole zone is this one
 // constant. Offsetting a UTC instant by it produces a Date whose *UTC* fields
@@ -53,4 +55,45 @@ function startOfIstDay(at = Date.now()) {
 // a day is exactly 24 hours here and the arithmetic needs no calendar.
 const nextIstMidnight = (at = Date.now()) => startOfIstDay(at) + 86400000 + 120000;
 
-module.exports = { deferPastQuietHours, IST_OFFSET_MS, startOfIstDay, nextIstMidnight };
+// The one rule for every site that touches the night: the loop's clock gate,
+// both retry-deadline writers, and the finish estimate that has to land each
+// projected rung exactly where those writers would. WA_QUIET_HOURS=0 is the
+// operator's sanctioned opt-out, and it used to apply only to the clock gate — a
+// failure at 23:30 was still deferred to 08:00, so the deployment that
+// explicitly disabled quiet hours parked all night anyway. The arithmetic
+// itself stays callable as deferPastQuietHours, because the suite runs with the
+// flag off and still has to test it.
+const deferIfQuiet = t => (QUIET_HOURS ? deferPastQuietHours(t) : t);
+
+// ── Saying a time to an operator ───────────────────────────────────────────────
+// "Wed 21 Oct, 1:55 pm", always IST, always with the date. Every server string
+// that names a moment goes through here: pause reasons, the Start/upload
+// refusal, log lines, the skip report's sentences.
+//
+// The date is the whole point. These strings used to carry the time alone
+// ("next attempt 01:55 pm"), and a 131049 retry is a day out — so a time that
+// meant TOMORROW read as an attempt already overdue, the campaign looked stuck,
+// and the operator pressed Stop on the people the ladder was about to reach.
+//
+// Never "today"/"tomorrow": these strings are stored (pauseReason is in
+// campaign.json) and logged, and a relative word is wrong the moment the clock
+// crosses midnight. The browser says "today, 1:55 pm" at render time instead
+// (public/ui.jsx:whenIST), where it is computed against the clock it is read
+// by. Built from UTC fields of an IST-shifted instant rather than from
+// toLocaleString, so the answer cannot depend on the host's zone or its ICU
+// build — and so the browser's copy can be the same arithmetic, character for
+// character (test.js holds the two to the same output).
+const IST_DAYS   = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const IST_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const istClock = ist => {
+  const h = ist.getUTCHours();
+  return `${h % 12 || 12}:${String(ist.getUTCMinutes()).padStart(2, '0')} ${h < 12 ? 'am' : 'pm'}`;
+};
+function istDateTime(ms) {
+  if (ms == null || !Number.isFinite(Number(ms))) return 'an unknown time';
+  const ist = new Date(Number(ms) + IST_OFFSET_MS);   // UTC getters, IST values — see above
+  return `${IST_DAYS[ist.getUTCDay()]} ${ist.getUTCDate()} ${IST_MONTHS[ist.getUTCMonth()]}, ${istClock(ist)}`;
+}
+
+module.exports = { deferPastQuietHours, deferIfQuiet, IST_OFFSET_MS, startOfIstDay, nextIstMidnight,
+                   istDateTime };

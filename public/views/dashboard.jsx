@@ -3,7 +3,7 @@
 function Dashboard() {
   const { ss, account, threads, logs, contacts } = useApp();
   const { phase, total, dailyCount, dailyCap, capCount, capWindow,
-          pricing = {}, warmup, retrying = 0, nextRetry, lastRun, currentIdx = 0,
+          pricing = {}, warmup, retrying = 0, nextRetry, finish, lastRun, currentIdx = 0,
           funnel } = ss;
 
   // ONE source for the outcome tiles, and it is the same one the breakdown card
@@ -70,8 +70,9 @@ function Dashboard() {
     idle:    ['outline', 'Idle'],
   }[phase] || ['outline', phase];
 
-  const when = ms => new Date(ms).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
-
+  // Every date on this screen is IST and rendered at read time (ui.jsx:whenIST).
+  // `when` used to be the browser's own zone, so a laptop set elsewhere showed
+  // a retry at a different hour from the server's log.
   return (
     <div className="mx-auto max-w-6xl space-y-6">
       {/* Header */}
@@ -137,7 +138,12 @@ function Dashboard() {
           <CardHeader row>
             <div>
               <CardTitle>Last campaign — {lastRun.label || `run ${lastRun.id}`}</CardTitle>
-              <CardDescription>Started {when(lastRun.startedAt)}</CardDescription>
+              <CardDescription>
+                Started {whenIST(lastRun.startedAt)}
+                {/* Stop is final: say so on the card, with when, rather than
+                    leave "Finished" to stand for a campaign the operator ended. */}
+                {lastRun.stoppedAt ? ` · ${lastRun.stopNote === 'Reset' ? 'reset' : 'stopped by you'} ${whenIST(lastRun.stoppedAt)}` : ''}
+              </CardDescription>
             </div>
             <Badge variant={lastRun.unfinished ? 'warning' : 'secondary'}>
               {lastRun.unfinished ? `${num(lastRun.progress.pending)} still to go` : 'Finished'}
@@ -158,12 +164,16 @@ function Dashboard() {
               <span><strong className="text-foreground tabular-nums">{num(lastRun.funnel.unreachable)}</strong> not on WhatsApp</span>
               <span><strong className="text-foreground tabular-nums">{num(lastRun.funnel.optedOut)}</strong> opted out or switched off</span>
               {lastRun.funnel.retrying > 0 && (
-                <span><strong className="text-warning tabular-nums">{num(lastRun.funnel.retrying)}</strong> retrying</span>
+                <span><strong className="text-warning tabular-nums">{num(lastRun.funnel.retrying)}</strong> waiting to retry</span>
+              )}
+              {lastRun.funnel.stopped > 0 && (
+                <span><strong className="text-foreground tabular-nums">{num(lastRun.funnel.stopped)}</strong> not sent — campaign stopped</span>
               )}
             </div>
             {lastRun.unfinished && (
               <p className="rounded-md bg-muted/60 p-2 text-[11px] text-muted-foreground">
-                This campaign is not done{lastRun.nextRetry ? `, and picks its next contact up at ${when(lastRun.nextRetry.at)}` : ''}.
+                This campaign is not done{lastRun.nextRetry ? `, and picks its next contact up ${whenIST(lastRun.nextRetry.at)}` : ''}.
+                {lastRun.finish ? ` If Meta keeps refusing, the last retries are due about ${whenIST(lastRun.finish.at)}.` : ''}
                 Starting another, or uploading a new list, is blocked until it finishes or you stop it —
                 the queue can only be walked by one campaign at a time.
               </p>
@@ -195,15 +205,18 @@ function Dashboard() {
             row, under a hint about opting out that nobody did. */}
         <Stat label="Skipped"   value={num(f.optedOut || 0)}   hint="opted out or switched off" />
         {retrying > 0 && (
-          <Stat label="Waiting" value={num(retrying)} tone="text-warning"
-                hint={nextRetry ? `next attempt ${new Date(nextRetry.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : 'queued for another try'} />
+          <Stat label="Waiting to retry" value={num(retrying)} tone="text-warning"
+                hint={nextRetry
+                  ? `next ${whenIST(nextRetry.at)}${finish ? ` · done by about ${whenIST(finish.at)}` : ''}`
+                  : 'waiting for another try'} />
         )}
       </div>
 
       {/* live must track the phase: after a Stop the run's funnel is still
           published, and the default live=true promised retries no loop will
           make — while History said the opposite about the same run. */}
-      <Funnel funnel={funnel} live={['running', 'waiting', 'paused'].includes(phase)} />
+      <Funnel funnel={funnel} live={['running', 'waiting', 'paused'].includes(phase)}
+              stop={lastRun?.stoppedAt ? { at: lastRun.stoppedAt, note: lastRun.stopNote } : null} />
 
       <div className="grid gap-4 lg:grid-cols-3">
         {/* Cost */}

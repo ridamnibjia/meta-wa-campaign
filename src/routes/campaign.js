@@ -5,12 +5,15 @@ const { S, flags, log } = require('../state');
 const { broadcast } = require('../services/status');
 const { isDisabled, markMessaged, getRow } = require('../services/contacts');
 const { W, effectiveCap, graduated, markWarmupDay, capWindow, warmupDay, adoptQuality } = require('../services/warmup');
-const { recordOutbound, progressForRun, skippedForRun,
-        listRuns, runDetail } = require('../services/messages');
+const { recordOutbound, progressForRun, skippedForRun, listRuns, runDetail,
+        closeOutRun, runStopped, runWalked, discardUnstartedRun,
+        restampRun, runTemplate } = require('../services/messages');
 const { normalizePhone } = require('../lib/phone');
 const { validateTemplate, adoptTemplate, renderBody } = require('../services/templates');
 const { fetchAccountInfo } = require('../services/graph');
-const { skipDisposition, explainError } = require('../lib/errors');
+const { getAsset } = require('../services/media');
+const { skipDisposition, explainError, retryPosition, retryReason, retryExplanation } = require('../lib/errors');
+const { istDateTime } = require('../lib/schedule');
 const {
   sendTemplate, missingParams, startLoop, saveCampaignNow, clearCampaignFile,
   campaignBlocker, campaignActive, suppressIfPermanent, USER_PAUSE,
@@ -73,7 +76,7 @@ router.post('/test-send', async (req, res) => {
       const early = recordOutbound({ wamid: r.messageId, waId: dialStr, name: contact.name,
                        body: renderBody(S.config.templateBody, r.params)
                              ?? `[template: ${S.config.templateName}]`,
-                       runId: S.currentRunId });
+                       runId: S.currentRunId, assetId: r.assetId });
       if (early) handleDeliveryFailure(early);   // its failure webhook beat this send's response
       log('success', `test send accepted — +${dialStr}`);
     } else {
@@ -108,6 +111,26 @@ router.post('/start', async (req, res) => {
   const runId  = S.currentRunId;
   const staged = progressForRun(runId);
   if (!staged.total) return res.json({ ok: false, error: 'Upload a CSV first' });
+  // Stop is final, and Start is not a way round it. Pause is the "carry on
+  // later" control; a stopped list is history, and the people it left are
+  // named in it. Ahead of the pending check so the sentence says WHY.
+  const stopped = runStopped(runId);
+  if (stopped) {
+    return res.json({ ok: false, error: `This campaign was stopped on ${istDateTime(stopped.at)} — a stopped campaign does not continue. Upload a list to start a new one.` });
+  }
+  // A run that has already sent is history for the template it sent. Carrying
+  // it on with a different one would split one campaign across two messages,
+  // and History could only name one of them. Rare now that Stop is final —
+  // a paused run is resumed, not started — but an idle run with people left on
+  // it can still exist, and it must not change what it is mid-list.
+  if (runWalked(runId)) {
+    const was = runTemplate(runId);
+    const differs = was?.name && (was.name !== S.config.templateName
+      || (was.language && S.config.templateLanguage && was.language !== S.config.templateLanguage));
+    if (differs) {
+      return res.json({ ok: false, error: `This campaign was started with ${was.name}${was.language ? ` (${was.language})` : ''} — switch back to ${was.name} to continue it, or upload the list again to send ${S.config.templateName}.` });
+    }
+  }
   if (!staged.pending) return res.json({ ok: false, error: 'Every contact in this run has already been attempted. Upload a CSV to start a new one.' });
 
   // Re-check with Meta rather than trusting the client. A stale browser tab
@@ -161,6 +184,17 @@ router.post('/start', async (req, res) => {
   if (S.currentRunId !== runId) {
     return res.json({ ok: false, error: 'The staged list changed while starting — check it and press Start again.' });
   }
+  // The header was checked before those awaits, and nothing holds the file
+  // while no campaign is live (media.js:busyNow) — a delete in that window
+  // would be silently nulled by restampRun's pickedHeader(), and a
+  // media-header template would go out headerless and be refused for every
+  // contact. Asked again, here, with the fix named.
+  if (['IMAGE', 'VIDEO', 'DOCUMENT'].includes(S.config.headerFormat)) {
+    const a = S.config.headerAssetId != null ? getAsset(S.config.headerAssetId) : null;
+    if (!a || a.deleted_at) {
+      return res.json({ ok: false, error: 'The file chosen for this template\'s header was deleted while starting — choose a file in step 2, then start again.' });
+    }
+  }
   // The same window lets a second Start through: another tab's Start passed the
   // same blocker and launched the loop — which may already have parked, or been
   // paused by the operator — and carrying on here wiped the log, cleared
@@ -175,6 +209,9 @@ router.post('/start', async (req, res) => {
   // No failure counter to clear — the queue rows are the count now, and a Start
   // must not appear to erase failures that really happened.
   S.failLog = []; S.logs = [];
+  // The first Start is when the campaign's identity is decided, not the upload:
+  // History names what was sent (messages.js:restampRun). A no-op once walked.
+  restampRun(runId);
   // `running` is NOT cleared here. It means "a loop is executing" and only the
   // loop may set it — clearing it from a route was what let startLoop() spawn a
   // second walk over one queue while the first was still inside an await.
@@ -215,15 +252,59 @@ router.post('/resume', (req, res) => {
   if (S.phase === 'paused' && S.pauseReason && S.pauseReason !== USER_PAUSE && !flags.pauseFlag) {
     return res.json({ ok: false, error: S.pauseReason });
   }
+  // Stop is final, and Resume is no more a way round it than Start is.
+  const stopped = runStopped(S.currentRunId);
+  if (stopped) {
+    return res.json({ ok: false, error: `This campaign was stopped on ${istDateTime(stopped.at)} — a stopped campaign does not continue. Upload a list to start a new one.` });
+  }
   flags.pauseFlag = false; S.phase = 'running'; S.pauseReason = null; saveCampaignNow(); broadcast(); log('info', 'Resumed'); if (!flags.running) startLoop(); res.json({ ok: true });
 });
 // stopFlag is a request, not a fact: the loop reads it within a second and then
 // clears `running` itself. Setting `running = false` from here was a lie the loop
 // had not yet caught up with, and campaignBlocker() believed it — long enough for
 // a Start or a CSV upload to slip in beside a loop that was still sending.
-router.post('/stop',   (req, res) => { flags.stopFlag = true; flags.pauseFlag = false; S.phase = 'idle'; S.pauseReason = null; saveCampaignNow(); broadcast(); log('info', 'Stopped'); res.json({ ok: true }); });
+//
+// Stop is FINAL. Everyone the run still owed a message to — never tried, or
+// waiting on the ladder — is closed out here, synchronously, with the run id read
+// before anything else changes, and listed as "Not sent — campaign stopped".
+// It used to leave them as they were, and the screen went on calling 72 people
+// "retrying" for a month about a campaign that had ended. The loop is not waited
+// for: a send already in flight records its own outcome (services/campaign.js,
+// right after sendTemplate). Pause is the control for "carry on later".
+//
+// Only a run that is live, or that the loop has walked, is closed out. A list
+// uploaded and never started is not a campaign yet — Stop has nothing to end,
+// and the operator can still press Start on it.
+router.post('/stop',   (req, res) => {
+  const runId = S.currentRunId;
+  const live  = campaignActive();
+  // Stamped even when nobody is left to close: Stop means "end it", and a
+  // finished run left unstamped is one a late 131049 can requeue after a
+  // restart, onto a queue nothing walks.
+  const { closed } = (live || runWalked(runId)) ? closeOutRun(runId, { stamp: true }) : { closed: 0 };
+  flags.stopFlag = true; flags.pauseFlag = false; S.phase = 'idle'; S.pauseReason = null;
+  saveCampaignNow(); broadcast();
+  log('info', closed ? `Stopped — ${closed} ${closed === 1 ? 'person' : 'people'} not sent, and none will be` : 'Stopped');
+  res.json({ ok: true, closed });
+});
 
 router.post('/reset',  (req, res) => {
+  // Read FIRST: the assign below drops it, and everything about what a Reset
+  // leaves behind is about this run.
+  const runId = S.currentRunId;
+  const live  = campaignActive();
+  // A list staged and never started is not history. Its queue rows go —
+  // exactly what re-staging does (discardUnstartedRun) — or they sit there as
+  // a run nothing points at, all pending, and the Dashboard's "never reached"
+  // banner counts every one of them: the phantom "festival" run, 697 people who
+  // were never in a campaign. Only when nothing is live: a Start pressed a
+  // moment ago has a send in flight whose queue row must still be there to
+  // stamp, and that run is closed out below like any other.
+  //
+  // A run that WAS walked is closed out the way Stop closes one, noted 'Reset'
+  // ("Stopped by Reset" in History), because a Reset ends the campaign just as
+  // surely — and its leftovers used to be stranded as "mid-retry" forever.
+  if (!(!live && discardUnstartedRun(runId))) closeOutRun(runId, { note: 'Reset', stamp: live });
   flags.stopFlag = true; flags.pauseFlag = false;
   // A reset abandons the current run rather than deleting it: campaign_runs and
   // run_recipients are history, and the counters were never the history.
@@ -247,9 +328,6 @@ router.post('/reset',  (req, res) => {
 // guessing on the operator's behalf — a wrong "retry these" is a list of people
 // you message again for no reason, and a wrong "give up on these" is customers
 // you quietly stop talking to.
-const timeIST = ms => new Date(ms).toLocaleTimeString('en-IN',
-  { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' });
-
 // One plain sentence per contact: how many times we tried, what came back, and
 // what it means. Composed here rather than in the browser so the log, the API
 // and the screen cannot end up telling three versions of the same story.
@@ -257,7 +335,28 @@ const timeIST = ms => new Date(ms).toLocaleTimeString('en-IN',
 // a campaign is still walking the queue. After a Stop the same row is a person
 // left un-messaged, and telling the operator "next attempt 01:21" about a
 // campaign that ended an hour ago is the report lying to them.
-function detailFor(r, active) {
+//
+// `stop` is the run's own stamp ({ at, note } or null). A closed-out row says
+// when the campaign was stopped, with its date — the sentence is read days
+// later, and "stopped before the next attempt" with no when is the report
+// leaving out the one fact that explains it.
+function stoppedSentence(stop) {
+  if (!stop) return 'the campaign was stopped';
+  return `the campaign was ${stop.note === 'Reset' ? 'reset' : 'stopped'} on ${istDateTime(stop.at)}`;
+}
+
+function detailFor(r, active, stop = null) {
+  if (r.skipped_reason === 'stopped') {
+    // attempts is the tries actually made, for a stopped row (see
+    // services/messages.js:markStoppedTry), so zero means nobody ever sent to
+    // them — and nothing was billed.
+    const n = r.attempts || 0;
+    const last = n && r.error_code != null
+      ? ` The last try came back: ${explainError(r.error_code) || `code ${r.error_code}`}` : '';
+    return n
+      ? `Tried ${n}×, then ${stoppedSentence(stop)} — not tried again.${last}`
+      : `Never sent — ${stoppedSentence(stop)} before the campaign reached them. Nothing was billed.`;
+  }
   if (r.skipped_reason === 'disabled') {
     // attempts > 0 means the ladder reached this contact BEFORE they were
     // switched off — the loop parks them as 'disabled' when their retry comes
@@ -270,12 +369,22 @@ function detailFor(r, active) {
   }
   const meaning = explainError(r.error_code)
     || `Meta returned code ${r.error_code ?? 'none'}, which this app has no description for. Look it up in Meta's error reference before deciding what to do.`;
+  // "Try 2 of 4 · next Wed 21 Oct, 1:55 pm · Meta's per-person marketing
+  // limit" for a contact the ladder will reach again. The count is on the
+  // current code's ladder (lib/errors.js:retryPosition), with the overall
+  // total added only when it differs — a code switch must never read "Try 5
+  // of 4".
+  const pos = r.skipped_reason === 'retry' ? retryPosition(r) : null;
   const tried = r.skipped_reason !== 'retry' ? `Tried ${(r.attempts || 0) + 1}×`
-    : active ? `Tried ${r.attempts || 1}× so far, next attempt ${r.retry_after ? timeIST(r.retry_after) : 'shortly'}`
+    : active ? `Try ${pos.n} of ${pos.of}${pos.overall !== pos.n ? ` (${pos.overall} tries in all)` : ''}`
+        + ` · next ${r.retry_after ? istDateTime(r.retry_after) : 'shortly'}`
+        + ` · ${retryReason(r.ladder_code ?? r.error_code)}`
     : `Tried ${r.attempts || 1}×, then the campaign was stopped before the next attempt`;
   // A full stop, not a third dash: `meaning` already carries a "what — what to
   // do" dash of its own, and three in one line stops being a sentence.
-  return `${tried}. ${meaning}`;
+  // Beside "Try N of M" the tries left are derived, never META_ERRORS' fixed
+  // "up to three more times", which is false from try 3 on.
+  return `${tried}. ${pos && active ? retryExplanation(r) : meaning}`;
 }
 
 router.get('/campaign/skips', (req, res) => {
@@ -284,6 +393,7 @@ router.get('/campaign/skips', (req, res) => {
   // Only meaningful for the CURRENT run: an old run's rows are never picked up
   // again whatever the loop is doing now.
   const active = campaignActive() && runId === S.currentRunId;
+  const stop   = runStopped(runId);
 
   const groups = {};
   for (const r of rows) {
@@ -291,19 +401,24 @@ router.get('/campaign/skips', (req, res) => {
     // `disabled` — nobody attempted anything, so it belongs in neither "try
     // again" nor "give up"; and `retry` — the contact is still queued, on the
     // backoff ladder, and reporting them as not-messaged would be premature.
+    // And `stopped` — closed out by Stop or Reset. Not a disposition either:
+    // what Meta said (if anything) is not why they went un-messaged; the
+    // operator ending the campaign is.
     const key = r.skipped_reason === 'disabled' ? 'disabled'
               : r.skipped_reason === 'retry'    ? 'waiting'
+              : r.skipped_reason === 'stopped'  ? 'stopped'
               : skipDisposition(r.error_code);
     (groups[key] ||= []).push({
       phone: r.phone, name: r.name,
       reason: r.skipped_reason, code: r.error_code,
       explanation: explainError(r.error_code),
-      detail: detailFor(r, active),
+      detail: detailFor(r, active, stop),
       // A disabled row is usually never sent to — attempt count zero — except
       // one the ladder reached first and the opt-out interrupted, whose count
       // is `attempts` exactly, like a retrying row (see detailFor above).
       attempts: r.skipped_reason === 'disabled' ? (r.attempts || 0)
               : r.skipped_reason === 'retry'    ? (r.attempts || 0)
+              : r.skipped_reason === 'stopped'  ? (r.attempts || 0)
               : (r.attempts || 0) + 1,
       retryAt: r.skipped_reason === 'retry' ? r.retry_after : null,
       at: r.attempted_at,
@@ -313,12 +428,14 @@ router.get('/campaign/skips', (req, res) => {
   res.json({
     runId,
     active,
+    stoppedAt: stop?.at ?? null, stopNote: stop?.note ?? null,
     progress: progressForRun(runId),
     total: rows.length,
     // Named so the UI does not have to know the vocabulary, and so an empty
     // group is still a group the operator can see is empty.
     groups: {
       waiting:      groups.waiting      || [],
+      stopped:      groups.stopped      || [],
       retry:        groups.retry        || [],
       fix:          groups.fix          || [],
       permanent:    groups.permanent    || [],

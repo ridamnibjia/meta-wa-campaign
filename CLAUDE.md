@@ -80,7 +80,7 @@ webhook cannot be re-fetched from Meta's push-only API, which would make the
 | `contacts` | The customer list and the one `enabled` switch. |
 | `suppressed` | The opt-out, kept apart from the contact it is about, so it outlives a deleted row. |
 | `csv_uploads` | Provenance: what each upload did, including rows it could not read. |
-| `campaign_runs` | One per upload/start. Scopes every derived counter. |
+| `campaign_runs` | One per upload/start. Scopes every derived counter. Re-stamped at the first Start; `stopped_at`/`stop_note` when Stop or Reset ended it. |
 | `run_recipients` | The send queue on disk. Resume point is derived from it. |
 
 ## Decisions that look changeable but are not
@@ -95,10 +95,13 @@ derived from what is left pending — `in-progress`, `completed`, `incomplete`. 
 stored `ended_at` would need writing on the normal finish, on Stop, on the ladder
 exhausting and after a crash-and-resume: four places to forget, and a forgotten
 one shows a campaign that never ended. Same rule as the counters, and there is a
-test asserting neither column ever appears. `ponytail:` "incomplete" cannot tell
-a campaign the operator stopped from one a crash abandoned — both leave pending
-rows on a run nothing points at. The label is honest either way; if that
-distinction ever drives a decision, add a `stopped_at` written by `/stop` alone.
+test asserting neither column ever appears. The one stored fact about an ending
+is `stopped_at` (+ `stop_note`), the upgrade this paragraph used to name for the
+day "stopped" drove a decision — it does now (see "Stop is final" below). It is
+written by `/stop` and `/reset` alone, never cleared, and status stays derived: a
+stopped run's queue is closed out, so it reads `completed`, and the history line
+under it says who ended it. `incomplete` now means only pending rows on a run
+nothing walks — a superseded run, or one stopped before Stop closed queues out.
 
 **`runDetail` returns null for an unknown id, never the current run.** A stale
 bookmark that quietly renders a different campaign reads as an answer, and the
@@ -154,8 +157,8 @@ running. Say that instead.
 
 **`funnelForRun` is the one set of numbers on screen that DOES add up.** Every
 row in `run_recipients` lands in exactly one bucket — `delivered`, `sent`,
-`pending`, `retrying`, `failed`, `unreachable`, `optedOut` — and they sum to
-`total`, which is the CSV. It exists because the stat tiles could not answer
+`pending`, `retrying`, `stopped`, `failed`, `unreachable`, `optedOut` — and they
+sum to `total`, which is the CSV. It exists because the stat tiles could not answer
 "what happened to my list": `failed` and `retrying` sat side by side with no way
 to tell whether one contained the other (it does not), and there was nowhere at
 all for the contacts nothing would even attempt. `read` is deliberately shown
@@ -322,7 +325,7 @@ window counted across every business that messages that person**, and Meta's
 own per-user-limits page says wait AT LEAST 24 hours before resending AND that
 repeated resends inside a 24-hour window can extend the block by up to another
 24 hours. Five retries in fifteen hours was hammering the cap it was retrying.
-`backoffFor(code)` in `services/campaign.js` now hands BOTH entrances the
+`backoffFor(code)` in `lib/errors.js` now hands BOTH entrances the
 code's own ladder: 131049 gets three rungs of 24h (the industry norm — WATI
 retries daily for up to 7 days, Gallabox 24/12/12, WANotifier and QuickReply
 3×24h), 131048 (the sender-level spam throttle) gets 4h/12h/24h, and everything
@@ -358,7 +361,8 @@ nothing would ever re-send, so the finished run flipped from `completed` to
 `incomplete`, the contact moved out of `delivered`/`sent` into `retrying`, and
 the breakdown card promised an attempt that had no loop to make it. The failure
 is still recorded on the message row by `applyStatus` — the send really did fail
-— which is the honest outcome for a run that is over.
+— which is the honest outcome for a run that is over. A stopped run is over in the
+same sense, and gets `'stopped'` for the same reason, current or not.
 
 **Both webhook writes are guarded on something that changes.** The requeue is
 `WHERE run_id = ? AND phone = ? AND wamid = ?` and only fires on the transition
@@ -420,7 +424,7 @@ rating does not care which rung woke the recipient up. `QUIET_HOURS` in
 park until morning for anyone running the suite at night — it is opt-OUT, env
 only, and deliberately not in the UI.
 
-**The phase string is `waiting`; every label says "In progress".** State and
+**The phase string is `waiting`; no label says "waiting" alone.** State and
 presentation are allowed to differ. `ACTIVE_PHASES` (in `src/state.js`),
 `campaignBlocker()`, `resumeIfInterrupted()`, `statusForRun()` and the
 delete-while-in-use check all match on the string. Renaming it to match the label
@@ -428,7 +432,10 @@ silently changes what a second Start is refused on, which is how the
 two-loops-on-one-queue double send got in before. The label changed because the
 ladder now runs for up to a day, and an operator who reads "waiting" assumes the
 campaign is stuck and presses Stop — abandoning exactly the contacts it exists to
-recover.
+recover. The labels now say "In progress — retrying" on the badge and, on the
+Campaign bar, "First pass done — N waiting to retry · next … · done by about …"
+— with a date on every time, because a bare "01:55 pm" that meant tomorrow is
+what got Stop pressed in the first place (see "Every time names its date").
 
 **A pause the loop gave itself resumes after a crash; the operator's does not.**
 `resumeIfInterrupted` used to pick up only `running` and `waiting`, which made a
@@ -735,6 +742,110 @@ shown a slightly late number, never a stale one. The window is not fixed: it is
 that one `buildState()` takes hundreds of milliseconds, rebuilding can never eat
 more than about a quarter of the event loop. The first stretch is logged once.
 
+## Campaign retries (2026-10) — decisions that look changeable but are not
+
+The owner read "next attempt 01:55 pm" — a 131049 rung a day out — as overdue,
+pressed Stop to unstick a working campaign, and 72 people then sat on every
+screen as "retrying" for a month. The ladder was right; every screen told it
+badly. Design: `docs/superpowers/specs/2026-10-29-campaign-retries-design.md`
+(gitignored).
+
+**Stop is final (D1).** `/stop` closes the run out synchronously, with the run
+id read before anything else: every row still untried or on the ladder becomes
+`skipped_reason = 'stopped'`, `retry_after = NULL`, in one transaction with the
+`stopped_at` stamp (`messages.js:closeOutRun`). Pause is "carry on later"; a
+stopped run never resumes on boot (`resumeIfInterrupted` asks `runStopped`, not
+only the pending count, so a lost campaign.json write cannot undo it), never
+reopens on a webhook (`handleDeliveryFailure` returns `'stopped'` before the
+queue is touched, like `'stale'`), and `/start` refuses it with the date. The
+loop is not waited for — the send already on the wire settles its own row: a
+success is `markSent` (truth beats the close-out; it is unguarded on purpose), a
+failure the loop would have tried again (`wouldTryAgain`: ladder, halt, rate
+limit, network) is `'stopped'` with its code and `attempts + 1`, and a failure
+final on its own merits (131026, an unclassified code, a spent ladder) is
+recorded as itself. `markRetry` carries `AND skipped_reason IS NOT 'stopped'` so a
+write racing the close-out is a no-op whatever the JS checked. Every Stop on a
+live or walked run stamps `stopped_at`, even when it closes nobody (the run had
+finished, or the Stop landed between the last send and `'done'`): Stop means
+"end it", and an unstamped run is one a late 131049 requeues after a restart has
+forgotten the in-memory `stopFlag` — a "retrying" contact with no loop. History
+words a stamp that closed nobody as "after everyone had been tried — nobody was
+waiting" rather than printing "0 not sent". A second Stop moves no stamp
+(`stopped_at IS NULL` guard). `/resume` refuses a stopped run like `/start`.
+Stop on a list uploaded and never started does nothing to it — there is no
+campaign yet.
+
+**Reset never leaves a phantom (D3).** Read the run id first — Reset nulls it.
+A list staged and never walked, with nothing live, has its queue rows discarded
+exactly as `discardUnstartedRun` does on re-staging (the `campaign_runs` row
+stays, for the id-reuse reason in that function) — otherwise it sat in the
+"never reached" banner as people who were never in a campaign. Anything else is
+closed out like Stop with `stop_note = 'Reset'`. The discard is refused while
+live, because a Start pressed a moment ago has a send in flight whose queue row
+must still be there to stamp. "Walked" (`runWalked`) includes a run with any
+`'stopped'` row or a `stopped_at`: Started then Stopped before its first send
+(Start at 23:30 parks on quiet hours) leaves no wamid and no `attempted_at`, and
+the next upload's `discardUnstartedRun` used to erase it from History.
+
+**`stopped` is its own bucket (D7)**, ahead of the generic give-up line in
+`BUCKET_CASE` — "Meta refused them" and "you ended the campaign first" are
+different facts. It is inside `progress.skipped` (resolved, so `pending` drops
+and the run reads `completed`), excluded from `billable` and `strandedWork` by
+the predicates they already had. `attempted` subtracts stopped rows that were
+never tried (`attempted_at IS NULL`), so Stop cannot jump the bar to 100%, and
+keeps the ones that were, so it cannot go down either.
+
+**Every time names its date, in IST (D4).** Server strings — pause reasons,
+the blocker, log lines, the skip report — use `lib/schedule.js:istDateTime`,
+"Wed 21 Oct, 1:55 pm", absolute and never "today"/"tomorrow": `pauseReason` is
+stored in campaign.json and logged, and a relative word is wrong after
+midnight. The browser renders from timestamps at read time through
+`ui.jsx:whenIST`/`stampIST`, which may say "today"/"tomorrow" because they are
+computed against the clock they are read by. Both are UTC arithmetic on an
+IST-shifted instant, never `toLocaleString`, so neither depends on the host's or
+the browser's zone; the client block sits inside `<ist-dates>` fences and
+test.js evaluates it against the server's output. `clockTime` survives for chat
+bubble times only.
+
+**The finish estimate is the ladder's arithmetic, labelled "about" (D5).**
+`finishEstimate` takes each waiting row's deadline plus the rungs left on its own
+code's ladder (`lib/errors.js:lastTryIfRefused`, the same stop rule as
+`ladderPosition`), each pushed through `deferIfQuiet` exactly as the writers push
+it, and the latest wins. null until the first pass is done — before that the
+finish depends on pacing and caps and would move on every send. It is not an
+upper bound (the cap, the send-time quiet-hours gate, a 131048 park and webhook
+latency all add time), so it is never "at the latest". The ladders, `backoffFor`,
+`MAX_RETRIES_TOTAL` and `ladderPosition` live in `lib/errors.js`, and
+`deferIfQuiet` in `lib/schedule.js`, because `messages.js` needs them and cannot
+import `campaign.js`.
+
+**"Try N of M" is on the current code's ladder (D6).** N = `ladder_attempts + 1`,
+M = that ladder's length + 1 (`lib/errors.js:retryPosition`), computed server-side
+on every row. Never the overall total — a contact with three network blips then a
+131049 is try 2 of 4, and mixing the counts printed "Try 5 of 4"; the overall
+count is shown beside it only when it differs. `MAX_RETRIES_TOTAL` is not in M:
+it cannot bind on a five-rung ladder. A waiting row's explanation is
+`retryExplanation` — the title plus the tries actually left, by
+`ladderPosition`'s stop rule — never META_ERRORS' 131049 action, whose fixed
+"up to three more times" is false from try 3 on.
+
+**History records what was sent, not what was picked at upload (D8).** A run is
+opened at CSV upload, and it used to be named from whatever template was selected
+then: the second campaign is in History as "promo_a". The FIRST Start (`restampRun`, a no-op
+once walked) re-stamps label, body, language, header and `started_at` from the
+template `/start` has just adopted, keeping a " (server list)" suffix; a walked
+run refuses to continue under a different template. `/start` re-checks the header
+file after its awaits: nothing holds it while idle, and `pickedHeader()` would
+silently null a file deleted in that window, sending a media-header template
+headerless to every contact. Every template send writes
+`messages.asset_id`, and run detail counts people per file actually sent (a GROUP
+BY over non-refused outbound rows joined to the run's own recipients, so a test
+send is not "someone on the list"); `header_asset` stays what the run intended.
+A template send with a file therefore shows that file in the inbox thread and
+counts as a reference on the Storage page — both true. The attachment is locked
+while `campaignActive()`, like the template: `/api/config` refuses a changed
+`headerAssetId` before writing anything, and the picker renders locked.
+
 ## Phase 1 hardening (2026-09) — decisions that look changeable but are not
 
 **131048 parks the loop, and the park is derived from the queue.** 131048 is a
@@ -998,7 +1109,10 @@ the only place that knows them.** `attempts + 1` for a contact that was actually
 sent to; **zero** for `skipped_reason = 'disabled'` — switched off before the
 queue reached them, so nothing went out and nothing was billed, and "tried once"
 about someone we never messaged is the report inventing an attempt; and
-`attempts` exactly for a `retrying` row, whose next go has not happened yet.
+`attempts` exactly for a `retrying` row, whose next go has not happened yet —
+and for a `stopped` row, whose next go never will (for those the server keeps
+`attempts` as the tries actually made, the in-flight send at the Stop included,
+so zero reads "Never sent").
 `routes/campaign.js:/campaign/skips` already drew these distinctions and the
 funnel card did not, so the same contact was "never attempted" on one screen and
 "tried once" on the other. The Download-full-report CSV and the on-screen row

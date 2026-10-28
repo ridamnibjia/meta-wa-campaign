@@ -1573,7 +1573,7 @@ console.log('\nthe funnel — every contact in exactly one bucket');
   // Sums to `total` by construction, which is the contract the dashboard renders.
   // `read` is the one deliberate exception: it is a subset of delivered, so it is
   // left out of the sum rather than counted beside it.
-  const sums = f => f.delivered + f.sent + f.pending + f.retrying
+  const sums = f => f.delivered + f.sent + f.pending + f.retrying + f.stopped
                   + f.failed + f.unreachable + f.optedOut;
 
   let seq = 0;
@@ -1651,7 +1651,7 @@ console.log('\nthe funnel — every contact in exactly one bucket');
 
     const counted = {};
     for (const r of rows) counted[r.bucket] = (counted[r.bucket] || 0) + 1;
-    for (const k of ['delivered', 'sent', 'pending', 'retrying', 'failed', 'unreachable', 'optedOut']) {
+    for (const k of ['delivered', 'sent', 'pending', 'retrying', 'stopped', 'failed', 'unreachable', 'optedOut']) {
       assert.equal(counted[k] || 0, f[k],
         `the "${k}" list has ${counted[k] || 0} contacts but the card says ${f[k]}`);
     }
@@ -1705,7 +1705,7 @@ console.log('\nthe funnel — every contact in exactly one bucket');
     assert.equal(sums(f), f.total, 'and the buckets still sum to the list');
     const counted = {};
     for (const r of M.recipientsForRun(run)) counted[r.bucket] = (counted[r.bucket] || 0) + 1;
-    for (const k of ['delivered', 'sent', 'pending', 'retrying', 'failed', 'unreachable', 'optedOut']) {
+    for (const k of ['delivered', 'sent', 'pending', 'retrying', 'stopped', 'failed', 'unreachable', 'optedOut']) {
       assert.equal(counted[k] || 0, f[k], `the "${k}" list has ${counted[k] || 0} contacts but the card says ${f[k]}`);
     }
   });
@@ -3868,7 +3868,7 @@ console.log('\nrun_recipients — the send queue');
     recordRecipientSent(run, p[2].dialStr, 'wamid.c');
     assert.equal(nextPending(run), null, 'an exhausted queue is null, not an index past the end');
     assert.deepEqual(progressForRun(run),
-      { total: 3, sent: 2, skipped: 1, disabled: 0, retrying: 0, pending: 0, attempted: 3 });
+      { total: 3, sent: 2, skipped: 1, disabled: 0, retrying: 0, stopped: 0, pending: 0, attempted: 3 });
   });
 
   // The whole reason this table exists. The old design saved an integer, and an
@@ -3964,7 +3964,7 @@ console.log('\nrun_recipients — the send queue');
 
   test('progress for no run at all is zeroes, never a throw', () => {
     assert.deepEqual(progressForRun(null),
-      { total: 0, sent: 0, skipped: 0, disabled: 0, retrying: 0, pending: 0, attempted: 0 });
+      { total: 0, sent: 0, skipped: 0, disabled: 0, retrying: 0, stopped: 0, pending: 0, attempted: 0 });
     assert.equal(nextPending(null), null);
     assert.deepEqual(skippedForRun(null), []);
   });
@@ -4479,8 +4479,9 @@ console.log('\nrun_recipients — retrying a moment-based failure');
     return { rung: M.WARMUP_PLAN[k], day: k + 1,
              remove: () => wamids.forEach(w => db.prepare('DELETE FROM messages WHERE wamid = ?').run(w)) };
   };
-  const istClock = ms => new Date(ms).toLocaleTimeString('en-IN',
-    { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' });
+  // The server's own formatter: every time it names carries a date now (D4), so
+  // a test that rebuilt the old bare clock would pin the bug, not the sentence.
+  const istClock = ms => M.istDateTime(ms);
 
   testAsync('at the warm-up ceiling the loop parks, and says when a seat leaves the last 24 hours', async () => {
     let sends = 0;
@@ -5119,21 +5120,31 @@ console.log('\ndelivery failures that arrive over the webhook');
     }
   });
 
-  test('a webhook cannot restart a campaign the operator stopped', () => {
+  // Stop is final (the 2026-10 design): the late failure is recorded on the
+  // message row, and the queue is not touched — "the row still waits, for
+  // whenever it is started" is how 72 people sat as "retrying" for a month.
+  testAsync('a webhook cannot restart a campaign the operator stopped', async () => {
     const savedPhase = S.phase, savedRun = S.currentRunId, savedRunning = M.flags.running;
+    const savedFlags = { stop: M.flags.stopFlag, pause: M.flags.pauseFlag };
     const run = newRun();
     const p = people(1);
     try {
       buildRun(run, p);
       accepted(run, p[0], 'w.stopped');
       S.currentRunId = run;
-      S.phase = 'idle';                    // exactly what /stop leaves behind
-      assert.equal(webhook('w.stopped', 131049), 'retrying');
+      S.phase = 'waiting';                 // live — the last send is out, a failure may still come back
+      await callRoute('post', '/stop');
+      M.flags.stopFlag = false;            // no loop here to consume it
+      assert.equal(webhook('w.stopped', 131049), 'stopped');
       assert.equal(M.flags.running, false,
         'only a run that ran out of work by itself ends in "done" — restarting a stopped one '
         + 'would send to people the operator deliberately stopped sending to');
-      assert.equal(progressForRun(run).retrying, 1, 'the row still waits, for whenever it is started');
-    } finally { S.phase = savedPhase; S.currentRunId = savedRun; M.flags.running = savedRunning; }
+      assert.equal(progressForRun(run).retrying, 0, 'and nobody is put back on a ladder nothing will walk');
+      assert.ok(M.runStopped(run), 'a Stop of a live campaign is recorded even when nobody was left to close out');
+    } finally {
+      S.phase = savedPhase; S.currentRunId = savedRun; M.flags.running = savedRunning;
+      M.flags.stopFlag = savedFlags.stop; M.flags.pauseFlag = savedFlags.pause;
+    }
   });
 
   // ── A fault that fails every send, arriving after the accept ────────────────
@@ -9790,7 +9801,8 @@ console.log('\na Reset that lands mid-send');
       assert.equal(S.phase, 'idle', 'a Stop leaves the campaign idle, never "done" — done is what a failure webhook reopens');
       assert.equal(flags.pauseFlag, false, 'and no pause is left behind for the next Start to trip over');
 
-      assert.equal(refused('wamid.stopburst.3', 131049), 'retrying', 'the contact is still owed a message, for whenever the operator starts again');
+      assert.equal(refused('wamid.stopburst.3', 131049), 'stopped',
+        'Stop is final: the failure is on the message row, and nobody is put back on a ladder for a campaign that ended');
       await new Promise(r => setTimeout(r, 200));
       assert.equal(flags.running, false, 'but a webhook must not restart a campaign the operator stopped');
       assert.equal(sends, 3, 'nobody after the Stop is sent to');
@@ -9839,8 +9851,7 @@ console.log('\na Reset that lands mid-send');
         'the operator is told which limit stopped the run');
       const until = h.M.senderThrottleUntil(run);
       assert.ok(until > Date.now(), 'the deadline is the queue\'s own 131048 rung');
-      assert.ok(S.pauseReason.includes(new Date(until).toLocaleTimeString('en-IN',
-        { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' })), 'and until when, in IST');
+      assert.ok(S.pauseReason.includes(h.M.istDateTime(until)), 'and until when, in IST, with its date');
       assert.equal(sends, 1, 'a sender-level throttle fails every send — the next contacts must not be burned');
       assert.equal(h.row(run, p[1]).attempted_at, null, 'the next contact has not been touched');
 
@@ -10355,11 +10366,15 @@ testAsync('Stop, Pause or Reset inside the restart grace window is honoured; lef
   let sends = 0;
   await withLoop(async () => graphOk(`wamid.grace.${++sends}`), async h => {
     const { S, flags } = h.M;
-    const phone = '919000032001';
-    const run = h.stage([{ dialStr: phone, name: 'Asha' }], 'restart-grace');
+    // A fresh run per action: Stop and Reset now close the queue they end
+    // (Stop is final), so the next boot over the same run would find nobody
+    // owed a message and — correctly — announce nothing.
+    let n = 0, phone, run;
     // What a boot finds: campaign.json saying a run was sending, and a queue
     // with someone still owed a message.
     const boot = () => {
+      phone = `91900003200${++n}`;
+      run = h.stage([{ dialStr: phone, name: 'Asha' }], `restart-grace-${n}`);
       Object.assign(S, { currentRunId: run, phase: 'running', pauseReason: null });
       h.M.saveCampaignNow();
       Object.assign(S, { currentRunId: null, phase: 'idle', pauseReason: null });
@@ -10584,6 +10599,618 @@ test('the tracked backup scripts and the README that documents them carry no hos
     'a real hosting username in a public repo is exactly what docs/ is gitignored for');
 });
 
+// ── Campaign retries: honest status, real dates, final Stop ────────────────────
+// docs: the 2026-10 design. The owner read "next attempt 01:55 pm" — which meant
+// TOMORROW — as an overdue retry, pressed Stop to unstick it, and 72 people sat
+// on the screen as "retrying" for a month. Every test below is one of the ways
+// the screen could tell that story badly.
+console.log('\ncampaign retries — dates, Stop, Reset, the finish');
+{
+  const M = require('./server');
+  // A fixed instant: Wed 21 Oct 2026, 13:55 IST = 08:25 UTC.
+  const WED_1355 = Date.UTC(2026, 9, 21, 8, 25);
+
+  test('every server-side time carries an absolute IST date, never a relative word', () => {
+    assert.equal(M.istDateTime(WED_1355), 'Wed 21 Oct, 1:55 pm',
+      'a retry a day out must say WHICH day — a bare "01:55 pm" that meant tomorrow read as overdue, and the owner pressed Stop');
+    assert.equal(M.istDateTime(Date.UTC(2026, 9, 21, 18, 35)), 'Thu 22 Oct, 12:05 am',
+      'IST crosses midnight five and a half hours before UTC does — the date is IST\'s, not the server\'s');
+    assert.equal(M.istDateTime(Date.UTC(2026, 9, 21, 6, 30)), 'Wed 21 Oct, 12:00 pm', 'noon is pm');
+    assert.doesNotMatch(M.istDateTime(Date.now() + 3600000), /today|tomorrow/i,
+      'these strings are stored and logged, and a relative word is wrong the moment the clock crosses midnight');
+  });
+
+  test('the server date does not depend on the host\'s time zone', () => {
+    const saved = process.env.TZ;
+    try {
+      process.env.TZ = 'America/Los_Angeles';
+      assert.equal(M.istDateTime(WED_1355), 'Wed 21 Oct, 1:55 pm',
+        'a host in another zone must still name the IST moment the operator lives in');
+    } finally { if (saved === undefined) delete process.env.TZ; else process.env.TZ = saved; }
+  });
+}
+
+// ── Stop is final; Reset leaves no phantom ────────────────────────────────────
+console.log('\ncampaign retries — Stop and Reset close the queue');
+{
+  const M = require('./server');
+  const { S, flags } = M;
+  let seq = 0;
+  const phones = n => Array.from({ length: n }, () => `91900004${String(++seq).padStart(4, '0')}`);
+  const sumF = f => f.delivered + f.sent + f.pending + f.retrying + f.stopped
+                  + f.failed + f.unreachable + f.optedOut;
+  const rowOf = (run, phone) => M.db.prepare('SELECT * FROM run_recipients WHERE run_id = ? AND phone = ?').get(run, phone);
+  // A run the loop has walked, without the loop: one accepted, one on the
+  // ladder, the rest untried. `phase` is what the process would be saying.
+  const walkedRun = (label, n = 4) => {
+    const p = phones(n);
+    const run = M.startRun(label);
+    M.buildRun(run, p.map(dialStr => ({ dialStr, name: 'Asha' })));
+    M.recordRecipientSent(run, p[0], `wamid.${label}.0`);
+    M.db.prepare("INSERT INTO messages (wamid, wa_id, dir, type, body, at, status, run_id) VALUES (?, ?, 'out', 'template', 'hi', ?, 'accepted', ?)")
+      .run(`wamid.${label}.0`, p[0], Date.now(), run);
+    M.recordRecipientRetry(run, p[1], 131049, Date.now() + 86400000);
+    return { run, p };
+  };
+  // Routes write S, the flags and campaign.json; every test here puts them back.
+  const keep = async fn => {
+    const saved = { phase: S.phase, run: S.currentRunId, reason: S.pauseReason,
+                    stop: flags.stopFlag, pause: flags.pauseFlag, running: flags.running, logs: S.logs };
+    try { await fn(); }
+    finally {
+      Object.assign(S, { phase: saved.phase, currentRunId: saved.run, pauseReason: saved.reason, logs: saved.logs });
+      Object.assign(flags, { stopFlag: saved.stop, pauseFlag: saved.pause, running: saved.running });
+    }
+  };
+
+  // Edge case 1, both halves. The route closes the queue without waiting for
+  // the loop, so the send already on the wire has to settle its own row.
+  testAsync('Stop with a send in flight: a success is recorded as sent, the rest are stopped', async () => {
+    let run, p;
+    await withLoop(async () => { await callRoute('post', '/stop'); return graphOk('wamid.stopfly.ok'); }, async h => {
+      p = phones(2);
+      run = h.stage(p.map(dialStr => ({ dialStr, name: 'Rahul' })), 'stop-in-flight-ok');
+      h.start();
+      await h.until(() => !h.M.flags.running);
+      assert.equal(h.row(run, p[0]).wamid, 'wamid.stopfly.ok', 'a message that went out went out — truth beats the close-out');
+      assert.equal(h.row(run, p[0]).skipped_reason, null, 'and it is a sent row, not a stopped one');
+      assert.equal(h.row(run, p[1]).skipped_reason, 'stopped', 'the contact nobody reached is closed out, not left pending');
+      const f = M.funnelForRun(run);
+      assert.deepEqual([f.sent, f.stopped, f.pending, f.retrying], [1, 1, 0, 0]);
+      assert.equal(sumF(f), f.total, 'and the funnel still sums to the list');
+    });
+  });
+
+  testAsync('Stop with a send in flight: a retryable failure is stopped with its code, never put back on the ladder', async () => {
+    await withLoop(async () => {
+      await callRoute('post', '/stop');
+      return graphErr({ code: 131049, message: 'per-user marketing limit' });
+    }, async h => {
+      const p = phones(2);
+      const run = h.stage(p.map(dialStr => ({ dialStr, name: 'Marco' })), 'stop-in-flight-fail');
+      h.start();
+      await h.until(() => !h.M.flags.running);
+      const r = h.row(run, p[0]);
+      assert.equal(r.skipped_reason, 'stopped', 'a Stop is final — "retry" here is how a stopped person comes back');
+      assert.equal(r.error_code, 131049, 'and the report can still say what Meta answered');
+      assert.equal(r.retry_after, null, 'no deadline nothing will ever act on');
+      assert.equal(r.attempts, 1, 'for a stopped row the count is the tries actually made — one');
+      assert.equal(M.nextRetryForRun(run), null, 'nothing on this run waits for anything');
+    });
+  });
+
+  testAsync('Stop with a send in flight: a final answer about the number is still recorded as itself', async () => {
+    await withLoop(async () => {
+      await callRoute('post', '/stop');
+      return graphErr({ code: 131026, message: 'undeliverable' });
+    }, async h => {
+      const p = phones(1);
+      const run = h.stage(p.map(dialStr => ({ dialStr, name: 'Sarah' })), 'stop-in-flight-dead');
+      h.start();
+      await h.until(() => !h.M.flags.running);
+      assert.equal(M.funnelForRun(run).unreachable, 1,
+        'not on WhatsApp is the truth about them whether or not the operator had stopped');
+    });
+  });
+
+  // Edge case 2.
+  testAsync('a late failure webhook on a stopped run touches nothing and reopens nothing', async () => {
+    await keep(async () => {
+      const { run, p } = walkedRun('late-webhook');
+      S.phase = 'waiting';
+      await callRoute('post', '/stop');
+      flags.stopFlag = false;              // no loop here to consume it
+      const failure = M.applyStatus({ id: 'wamid.late-webhook.0', status: 'failed', errors: [{ code: 131049, title: 'capped' }] });
+      assert.ok(failure, 'the failure is still recorded on the message row');
+      assert.equal(M.handleDeliveryFailure(failure), 'stopped', 'a new outcome, asked before the queue is touched');
+      assert.equal(rowOf(run, p[0]).wamid, 'wamid.late-webhook.0', 'the queue row keeps its stamp');
+      assert.equal(M.runDetail(run).status, 'completed', 'the owner asked for a stopped run to read Completed');
+      await new Promise(r => setTimeout(r, 50));
+      assert.equal(flags.running, false, 'and no webhook restarts a campaign the operator ended');
+    });
+  });
+
+  // Edge case 3.
+  testAsync('a second Stop moves no stamp, and a Stop on a finished run ends it too', async () => {
+    await keep(async () => {
+      const { run } = walkedRun('stop-twice');
+      S.phase = 'waiting';
+      const first = await callRoute('post', '/stop');
+      assert.equal(first.closed, 3, 'the retry and the two untried contacts');
+      const stamp = M.runStopped(run);
+      assert.ok(stamp, 'the first Stop is recorded');
+      flags.stopFlag = false;
+      await new Promise(r => setTimeout(r, 5));
+      const second = await callRoute('post', '/stop');
+      assert.equal(second.closed, 0);
+      assert.deepEqual(M.runStopped(run), stamp, 'the history line names the FIRST Stop, not the last click');
+      flags.stopFlag = false;
+
+      const done = M.startRun('stop-finished');
+      const q = phones(1);
+      M.buildRun(done, [{ dialStr: q[0], name: 'Asha' }]);
+      M.recordRecipientSent(done, q[0], 'wamid.stop-finished');
+      S.phase = 'done';
+      const r = await callRoute('post', '/stop');
+      assert.equal(r.closed, 0, 'nobody was waiting');
+      assert.ok(M.runStopped(done),
+        'Stop means "end it": unstamped, a restart forgets the in-memory stop flag and a late 131049 requeues the contact onto a queue nothing walks');
+      flags.stopFlag = false;              // what a restart leaves
+      M.db.prepare("INSERT INTO messages (wamid, wa_id, dir, type, body, at, status, run_id) VALUES ('wamid.stop-finished', ?, 'out', 'template', 'hi', ?, 'accepted', ?)")
+        .run(q[0], Date.now(), done);
+      const failure = M.applyStatus({ id: 'wamid.stop-finished', status: 'failed', errors: [{ code: 131049, title: 'capped' }] });
+      assert.equal(M.handleDeliveryFailure(failure), 'stopped', 'and the late refusal is not a retry');
+      assert.equal(M.progressForRun(done).retrying, 0);
+    });
+  });
+
+  // Edge case 4.
+  testAsync('Stop while crash-parked closes the run out', async () => {
+    await keep(async () => {
+      const { run } = walkedRun('crash-parked');
+      Object.assign(S, { phase: 'paused', pauseReason: 'The send loop stopped on an error — boom.' });
+      flags.pauseFlag = true; flags.running = false;   // parked, no loop behind it
+      await callRoute('post', '/stop');
+      const prog = M.progressForRun(run);
+      assert.equal(prog.pending, 0, 'nobody is left waiting for a loop that is not there');
+      assert.equal(prog.stopped, 3);
+      assert.equal(M.runDetail(run).status, 'completed');
+    });
+  });
+
+  // Edge case 5, first half.
+  testAsync('Reset mid-campaign closes the run out as "Reset"', async () => {
+    await keep(async () => {
+      const { run } = walkedRun('reset-mid');
+      S.phase = 'running';
+      await callRoute('post', '/reset');
+      assert.equal(S.currentRunId, null);
+      assert.equal(M.progressForRun(run).stopped, 3, 'Reset ends the campaign as surely as Stop does');
+      assert.equal(M.runStopped(run).note, 'Reset', 'and History says which button did it');
+      assert.equal(M.strandedWork().runs.some(r => r.id === run), false,
+        'and nothing is stranded "mid-retry" behind it — the banner was for people still owed a message');
+    });
+  });
+
+  // Edge case 5, second half: the phantom "festival" run.
+  testAsync('Reset on a list that was never started leaves no phantom run', async () => {
+    await keep(async () => {
+      const p = phones(3);
+      const run = M.startRun('never-started');
+      M.buildRun(run, p.map(dialStr => ({ dialStr, name: 'Rahul' })));
+      S.phase = 'idle';
+      // What the banner counted while this list was the current one — it is
+      // nobody's leftover yet. After the Reset it must still count the same.
+      const before = M.strandedWork(run).contacts;
+      await callRoute('post', '/reset');
+      assert.equal(M.progressForRun(run).total, 0, 'its queue rows are gone, exactly as re-staging discards them');
+      assert.ok(M.runExists(run), 'the run row stays, so its id is never handed to a different campaign');
+      assert.equal(M.listRuns().some(r => r.id === run), false, 'and it is not in History — it never ran');
+      assert.equal(M.strandedWork(null).contacts, before,
+        'the "never reached" banner must not count people who were never in a campaign');
+      assert.equal(M.runStopped(run), null, 'nothing was stopped, because nothing had started');
+    });
+  });
+
+  // Edge case 6.
+  testAsync('Start after Stop is refused with the stop sentence, and nothing is sent', async () => {
+    await keep(async () => {
+      const savedFetch = global.fetch;
+      let calls = 0;
+      global.fetch = async () => { calls++; throw new Error('nothing may be sent'); };
+      try {
+        walkedRun('start-after-stop');
+        S.phase = 'waiting';
+        await callRoute('post', '/stop');
+        flags.stopFlag = false;
+        const r = await callRoute('post', '/start');
+        assert.equal(r.ok, false);
+        assert.match(r.error, /^This campaign was stopped on \w{3} \d{1,2} \w{3}, \d{1,2}:\d{2} [ap]m — a stopped campaign does not continue\. Upload a list to start a new one\.$/,
+          'Pause is "carry on later"; Start must not be a way round a Stop');
+        assert.equal(calls, 0, 'refused before any call to Meta');
+        assert.equal(flags.running, false);
+      } finally { global.fetch = savedFetch; }
+    });
+  });
+
+  // Edge case 7.
+  testAsync('a restart after Stop stays idle, and the closed rows stay closed', async () => {
+    await keep(async () => {
+      const fs = require('node:fs');
+      const cfile = require('./src/config').FILES.campaign;
+      const prev = fs.existsSync(cfile) ? fs.readFileSync(cfile) : null;
+      try {
+        const { run } = walkedRun('restart-after-stop');
+        S.phase = 'waiting';
+        await callRoute('post', '/stop');
+        flags.stopFlag = false;
+        // The worst case: the Stop's own campaign.json write never landed, and
+        // the file still says the run was parked by the loop.
+        fs.writeFileSync(cfile, JSON.stringify({ phase: 'paused', pauseReason: 'Quiet hours — resumes soon.',
+                                                 currentRunId: run, config: S.config }));
+        M.resumeIfInterrupted({ graceMs: 20 });
+        await new Promise(r => setTimeout(r, 120));
+        assert.equal(flags.running, false, 'a restart never undoes a Stop');
+        assert.equal(S.phase, 'idle');
+        assert.equal(M.progressForRun(run).pending, 0, 'and the closed rows stay closed');
+      } finally { if (prev) fs.writeFileSync(cfile, prev); else fs.rmSync(cfile, { force: true }); }
+    });
+  });
+
+  // Edge cases 9 and 10.
+  test('a stopped run\'s funnel sums to the list, and its list matches its counts', () => {
+    const { run, p } = walkedRun('stopped-funnel', 5);
+    M.recordRecipientSkipped(run, p[2], 'failed', 130472);
+    const before = M.progressForRun(run).attempted;
+    M.closeOutRun(run, { stamp: true });
+    const f = M.funnelForRun(run);
+    assert.equal(f.stopped, 3, 'the retry and the two never tried');
+    assert.equal(sumF(f), f.total, 'every contact in exactly one bucket — stopped included');
+    const counted = {};
+    for (const r of M.recipientsForRun(run)) counted[r.bucket] = (counted[r.bucket] || 0) + 1;
+    for (const k of ['delivered', 'sent', 'pending', 'retrying', 'stopped', 'failed', 'unreachable', 'optedOut']) {
+      assert.equal(counted[k] || 0, f[k], `the "${k}" list has ${counted[k] || 0} contacts but the card says ${f[k]}`);
+    }
+    const after = M.progressForRun(run);
+    assert.equal(after.attempted, before,
+      'Stop must not jump the bar to 100% — the people it closed out without ever trying were never attempted');
+    assert.equal(after.pending, 0, 'and they are resolved, so nothing is pending');
+    assert.equal(M.billableForRun(run), 1, 'only the message that went out is billable');
+  });
+}
+
+// ── Who is it waiting on, and until when ───────────────────────────────────────
+console.log('\ncampaign retries — the finish, the try count, the blocker');
+{
+  const M = require('./server');
+  const { S, flags } = M;
+  const HOUR = 3600000;
+  let seq = 0;
+  const phone = () => `91900005${String(++seq).padStart(4, '0')}`;
+  // Tue 20 Oct 2026, 14:00 IST.
+  const TUE_1400 = Date.UTC(2026, 9, 20, 8, 30);
+
+  // Edge case 11, first half: the ladder is arithmetic.
+  test('the finish estimate walks a 131049 row\'s remaining rungs', () => {
+    // Retried once already (rung 1), next try due Tue 14:00. If Meta refuses it
+    // and the next, the last of its four tries is two rungs — 48 hours — on.
+    const row = { retry_after: TUE_1400, attempts: 1, ladder_code: 131049, ladder_attempts: 1 };
+    assert.equal(M.lastTryIfRefused(row), TUE_1400 + 48 * HOUR,
+      'two more day-spaced rungs after this one — "done by about Thu, 2 pm"');
+    assert.equal(M.lastTryIfRefused({ ...row, ladder_attempts: 3, attempts: 3 }), TUE_1400,
+      'on its last rung, the deadline IS the last try');
+    assert.equal(M.lastTryIfRefused({ ...row, ladder_code: -1, ladder_attempts: 2, attempts: 7 }), TUE_1400 + 3 * HOUR,
+      'the total ceiling binds before a five-rung ladder runs out — only one more rung fits under eight');
+  });
+
+  // Edge case 11, second half.
+  test('a projected rung landing in the night is pushed to 08:00, as the writer would push it', () => {
+    // 23:30 IST tonight. The next rung, 24 h on, is 23:30 tomorrow — quiet
+    // hours — and the scheduler would store 08:00 the morning after.
+    const late = Date.UTC(2026, 9, 20, 18, 0);
+    const row = { retry_after: late, attempts: 2, ladder_code: 131049, ladder_attempts: 2 };
+    assert.equal(M.istDateTime(M.lastTryIfRefused(row, M.deferPastQuietHours)), 'Thu 22 Oct, 8:00 am',
+      'the estimate must land where the deadline writer would, or the screen promises a night send');
+  });
+
+  // D6: try N of M, from the code's own ladder.
+  test('a waiting contact reads "try N of M" on its own ladder, never past the end', () => {
+    assert.deepEqual(M.retryPosition({ ladder_code: 131049, ladder_attempts: 1, attempts: 1 }), { n: 2, of: 4, overall: 2 });
+    assert.deepEqual(M.retryPosition({ ladder_code: 131049, ladder_attempts: 1, attempts: 4 }), { n: 2, of: 4, overall: 5 },
+      'three network blips then 131049 is try 2 of 4 — the overall five rides beside it, and "Try 5 of 4" is never printed');
+    assert.equal(M.retryReason(131049), "Meta's per-person marketing limit");
+    const run = M.startRun('try-n-of-m');
+    const p = phone();
+    M.buildRun(run, [{ dialStr: p, name: 'Asha' }]);
+    M.recordRecipientRetry(run, p, 131049, Date.now() + HOUR);
+    const r = M.recipientsForRun(run)[0];
+    assert.deepEqual(r.retry, { n: 2, of: 4, overall: 2, reason: "Meta's per-person marketing limit" },
+      'each row carries its position from the server, which knows the ladders — the browser does not');
+  });
+
+  test('the finish waits for the first pass, then names the latest last try', () => {
+    const run = M.startRun('finish-first-pass');
+    const [a, b, c] = [phone(), phone(), phone()];
+    M.buildRun(run, [a, b, c].map(dialStr => ({ dialStr, name: 'Rahul' })));
+    M.recordRecipientRetry(run, a, 131049, TUE_1400);
+    assert.equal(M.finishEstimate(run), null,
+      'before everyone has had a first try the finish depends on pacing and caps — no number beats a number that moves every send');
+    M.recordRecipientSent(run, b, 'wamid.finish.b');
+    M.recordRecipientRetry(run, c, -1, TUE_1400 + HOUR);
+    const fin = M.finishEstimate(run);
+    assert.equal(fin.count, 2);
+    assert.equal(fin.at, Math.max(TUE_1400 + 48 * HOUR, TUE_1400 + HOUR + 12 * HOUR),
+      'the latest of the two ladders — 131049\'s day-spaced rungs outlast the network ladder');
+    const plan = M.db.prepare('EXPLAIN QUERY PLAN ' + M.WAITING_ROWS_SQL).all(run).map(x => x.detail).join(' | ');
+    assert.match(plan, /idx_run_recipients_retry/,
+      'asked on every broadcast while a run waits — it must read only the parked rows');
+  });
+
+  // Edge case 13.
+  test('the blocker while waiting names the finish and what Stop costs', () => {
+    const saved = { phase: S.phase, run: S.currentRunId };
+    try {
+      const run = M.startRun('promo_a');
+      const ps = [phone(), phone(), phone()];
+      M.buildRun(run, ps.map(dialStr => ({ dialStr, name: 'Marco' })));
+      M.recordRecipientSent(run, ps[0], 'wamid.blocker.0');
+      M.recordRecipientRetry(run, ps[1], 131049, TUE_1400);
+      M.recordRecipientRetry(run, ps[2], 131049, TUE_1400);
+      S.phase = 'waiting';
+      const msg = M.campaignBlocker();
+      const fin = M.finishEstimate(run);
+      assert.equal(msg, `promo_a is waiting to retry 2 people until about ${M.istDateTime(fin.at)}. `
+        + 'Stop it to start a new campaign — those 2 will not be messaged.',
+        '"Stop it, or let it finish" with no date is the sentence that had the owner stop a campaign three days from done');
+      assert.doesNotMatch(msg, /today|tomorrow/i, 'it is also what /upload-csv answers with, read at any hour');
+    } finally { S.phase = saved.phase; S.currentRunId = saved.run; }
+  });
+
+  testAsync('the skip report says try N of M, when, and why — with the date', async () => {
+    const saved = { phase: S.phase, run: S.currentRunId };
+    try {
+      const run = M.startRun('skips-detail');
+      const p = phone();
+      M.buildRun(run, [{ dialStr: p, name: 'Sarah' }]);
+      M.recordRecipientRetry(run, p, 131049, TUE_1400);
+      S.phase = 'waiting';
+      const body = await callRoute('get', '/campaign/skips');
+      const row = body.groups.waiting[0];
+      assert.match(row.detail, /^Try 2 of 4 · next Tue 20 Oct, 2:00 pm · Meta's per-person marketing limit\. /,
+        'the skip report is read days later — the next try has to carry its date');
+    } finally { Object.assign(S, { phase: saved.phase, currentRunId: saved.run }); }
+  });
+}
+
+// ── History records what was actually sent ────────────────────────────────────
+console.log('\ncampaign retries — History records what was sent');
+{
+  const M = require('./server');
+  const { S, flags } = M;
+  const { CFG: CFGh } = require('./src/config');
+  let seq = 0;
+  const phone = () => `91900006${String(++seq).padStart(4, '0')}`;
+  const tmpl = (name, text) => ({ ok: true, json: async () => ({ data: [{
+    name, status: 'APPROVED', category: 'MARKETING', language: 'en',
+    components: [{ type: 'BODY', text }] }] }) });
+  const account = () => ({ ok: true, json: async () => ({ quality_rating: 'GREEN', messaging_limit_tier: 'TIER_1K' }) });
+
+  // Edge case 8. The upload is when the queue is staged; the Start is when the
+  // campaign decides what it is — the second campaign was in History as "promo_a".
+  testAsync('the first Start re-stamps the run with the template it actually sends', async () => {
+    await withLoop(async url => {
+      if (String(url).includes('/message_templates')) return tmpl('dussehra', 'Happy Dussehra, {{1}}!');
+      if (String(url).endsWith('/messages')) return graphOk('wamid.restamp.1');
+      return account();
+    }, async h => {
+      CFGh.wabaId = 'test-waba';
+      S.config.templateName = 'template_1';          // selected when the CSV went up
+      S.config.templateBody = 'the wrong body';
+      const run = h.stage([{ dialStr: phone(), name: 'Asha' }], 'template_1');
+      M.db.prepare('UPDATE campaign_runs SET started_at = 1000 WHERE id = ?').run(run);
+      S.config.templateName = 'dussehra';            // then changed, then Start
+      S.config.templateLanguage = 'en';
+      S.config.paramValues = [{ source: 'name', value: '' }];
+      S.phase = 'idle';
+      const before = Date.now();
+      const r = await callRoute('post', '/start');
+      assert.equal(r.ok, true, r.error);
+      const d = M.runDetail(run);
+      assert.equal(d.label, 'dussehra', 'History names the template that was sent, not the one picked at upload');
+      assert.equal(d.body, 'Happy Dussehra, {{1}}!', 'and the body Meta approved for it');
+      assert.equal(d.language, 'en');
+      assert.ok(d.startedAt >= before, '"Started" is when it started, not when the list was uploaded');
+      await h.until(() => h.row(run, M.recipientsForRun(run)[0].phone).wamid);
+      // Once walked, nothing rewrites the record of what went out.
+      S.config.templateName = 'something_else';
+      assert.equal(M.restampRun(run), false);
+      assert.equal(M.runDetail(run).label, 'dussehra');
+    });
+  });
+
+  test('a list staged from the server keeps saying so after the re-stamp', () => {
+    const saved = { name: S.config.templateName, run: S.currentRunId };
+    try {
+      S.config.templateName = 'promo_a';
+      // What /upload-from-contacts stages (stageRun's own label), without its
+      // discard of whatever run is current in the suite at this moment.
+      const run = M.startRun('promo_a (server list)');
+      M.buildRun(run, [{ dialStr: phone(), name: 'Rahul' }]);
+      S.config.templateName = 'catalogue';
+      M.restampRun(run);
+      assert.equal(M.runDetail(run).label, 'catalogue (server list)');
+    } finally { S.config.templateName = saved.name; S.currentRunId = saved.run; }
+  });
+
+  test('every template send records its file, and History counts people per file', () => {
+    const up = M.saveUpload({ buffer: Buffer.from('%PDF-1.4 catalogue ' + Date.now()), originalname: 'Catalogue.pdf', mimetype: 'application/pdf' });
+    assert.equal(up.ok, true, up.error);
+    const run = M.startRun('catalogue');
+    const p = [phone(), phone(), phone()];
+    M.buildRun(run, p.map(dialStr => ({ dialStr, name: 'Marco' })));
+    p.forEach((ph, i) => {
+      M.recordRecipientSent(run, ph, `wamid.files.${i}`);
+      M.recordOutbound({ wamid: `wamid.files.${i}`, waId: ph, name: 'Marco', body: 'x', runId: run, assetId: up.asset.id });
+    });
+    M.applyStatus({ id: 'wamid.files.2', status: 'failed', errors: [{ code: 131026, title: 'x' }] });
+    // A test send on the same run is not someone on the list.
+    M.recordOutbound({ wamid: 'wamid.files.test', waId: phone(), name: 'Me', body: 'x', runId: run, assetId: up.asset.id });
+    const files = M.runDetail(run).files;
+    assert.deepEqual(files.map(f => [f.filename, f.people]), [['Catalogue.pdf', 2]],
+      'two people on the list got it — the refusal and the test send are not "sent"');
+  });
+
+  testAsync('the attachment is locked while a campaign is active, before anything is written', async () => {
+    const saved = { phase: S.phase, header: S.config.headerAssetId, delay: S.config.delaySec };
+    try {
+      const up = M.saveUpload({ buffer: Buffer.from('%PDF-1.4 locked ' + Date.now()), originalname: 'price-list.pdf', mimetype: 'application/pdf' });
+      S.config.headerAssetId = up.asset.id;
+      S.phase = 'paused';                              // a paused campaign resumes with whatever is picked
+      const r = await callRoute('post', '/config', { headerAssetId: null, delaySec: 9 }, './src/routes/settings');
+      assert.deepEqual(r, { ok: false, error: 'A campaign is sending with “price-list.pdf” attached right now — stop it before changing the attachment.' });
+      assert.equal(S.config.headerAssetId, up.asset.id, 'the file is unchanged');
+      assert.equal(S.config.delaySec, saved.delay, 'and a refused request mutates nothing at all');
+      const same = await callRoute('post', '/config', { headerAssetId: up.asset.id }, './src/routes/settings');
+      assert.equal(same.ok, true, 're-sending the same pick is not a change');
+      S.phase = 'idle';
+      const free = await callRoute('post', '/config', { headerAssetId: null }, './src/routes/settings');
+      assert.equal(free.ok, true, 'between campaigns the file is the operator\'s to change');
+    } finally { Object.assign(S, { phase: saved.phase }); S.config.headerAssetId = saved.header; S.config.delaySec = saved.delay; }
+  });
+}
+
+// ── Review fixes (2026-10-29) ───────────────────────────────────────────────────
+console.log('\ncampaign retries — review fixes');
+{
+  const M = require('./server');
+  const { S, flags } = M;
+  let seq = 0;
+  const phone = () => `91900007${String(++seq).padStart(4, '0')}`;
+  const keep = async fn => {
+    const saved = { phase: S.phase, run: S.currentRunId, reason: S.pauseReason, logs: S.logs,
+                    stop: flags.stopFlag, pause: flags.pauseFlag, running: flags.running,
+                    fmt: S.config.headerFormat, asset: S.config.headerAssetId, name: S.config.templateName };
+    try { await fn(); }
+    finally {
+      // A loop a failing assertion left behind must not outlive the test.
+      if (flags.running) {
+        flags.stopFlag = true;
+        const end = Date.now() + 3000;
+        while (flags.running && Date.now() < end) await new Promise(r => setTimeout(r, 20));
+      }
+      Object.assign(S, { phase: saved.phase, currentRunId: saved.run, pauseReason: saved.reason, logs: saved.logs });
+      Object.assign(flags, { stopFlag: saved.stop, pauseFlag: saved.pause, running: saved.running });
+      Object.assign(S.config, { headerFormat: saved.fmt, headerAssetId: saved.asset, templateName: saved.name });
+    }
+  };
+
+  // 1. Started, then Stopped before the first send: every row is 'stopped' and
+  // the run is stamped, but nothing carries a wamid or attempted_at.
+  testAsync('a run stopped before its first send is history, not a staged list to discard', async () => {
+    await keep(async () => {
+      const run = M.startRun('stopped-before-send');
+      M.buildRun(run, [phone(), phone()].map(dialStr => ({ dialStr, name: 'Asha' })));
+      S.phase = 'paused'; S.pauseReason = 'Quiet hours — sending pauses 23:00–07:00 IST.';
+      await callRoute('post', '/stop');
+      flags.stopFlag = false;
+      assert.equal(M.discardUnstartedRun(run), false,
+        'the next upload must not delete the record of a campaign the operator started and stopped');
+      S.phase = 'idle';
+      await callRoute('post', '/reset');
+      flags.stopFlag = false;
+      assert.equal(M.progressForRun(run).stopped, 2, 'nor may a Reset afterwards');
+      assert.ok(M.listRuns().some(r => r.id === run), 'and History still lists it');
+    });
+  });
+
+  // 2. The header file vanishing during /start's awaits.
+  testAsync('/start refuses when the header file is deleted while it is checking with Meta', async () => {
+    const savedFetch = global.fetch;
+    await keep(async () => {
+      const { CFG } = require('./src/config');
+      CFG.wabaId = 'test-waba';
+      const up = M.saveUpload({ buffer: Buffer.from('%PDF-1.4 vanishing ' + Date.now()), originalname: 'vanishing.pdf', mimetype: 'application/pdf' });
+      M.saveTemplateRow({ name: 'doc_header', language: 'en', category: 'MARKETING', headerFormat: 'DOCUMENT',
+                          headerAssetId: up.asset.id, bodyText: 'Hello', status: 'APPROVED' });
+      S.config.templateName = 'doc_header'; S.config.templateLanguage = 'en';
+      S.config.headerAssetId = up.asset.id; S.config.paramValues = [];
+      let sends = 0;
+      global.fetch = async url => {
+        if (String(url).endsWith('/messages')) { sends++; return graphOk('wamid.vanish'); }
+        if (String(url).includes('/message_templates')) return { ok: true, json: async () => ({ data: [{
+          name: 'doc_header', status: 'APPROVED', category: 'MARKETING', language: 'en',
+          components: [{ type: 'HEADER', format: 'DOCUMENT' }, { type: 'BODY', text: 'Hello' }] }] }) };
+        // The account read is the last await: the file goes while it is out.
+        M.deleteAsset(up.asset.id, { force: true });
+        return { ok: true, json: async () => ({ quality_rating: 'GREEN' }) };
+      };
+      const run = M.startRun('vanishing-header');
+      M.buildRun(run, [{ dialStr: phone(), name: 'Rahul' }]);
+      S.phase = 'idle';
+      const r = await callRoute('post', '/start');
+      assert.equal(r.ok, false, 'a media-header template with no file fails at Meta for every contact');
+      assert.match(r.error, /file/i, 'and the refusal names the file as the thing to fix');
+      assert.equal(flags.running, false);
+      assert.equal(sends, 0);
+    });
+    global.fetch = savedFetch;
+  });
+
+  // 3, first half.
+  testAsync('Resume is refused on a stopped run', async () => {
+    await keep(async () => {
+      const run = M.startRun('resume-stopped');
+      M.buildRun(run, [{ dialStr: phone(), name: 'Marco' }]);
+      M.closeOutRun(run, { stamp: true });
+      S.phase = 'paused'; S.pauseReason = M.USER_PAUSE;
+      const r = await callRoute('post', '/resume');
+      assert.equal(r.ok, false, 'Stop is final — Resume must not be a way round it');
+      assert.match(r.error, /stopped on/);
+      assert.equal(flags.running, false);
+    });
+  });
+
+  // 3, second half — History stays honest about a Stop that closed nobody.
+  test('History words a Stop that left nobody waiting as such', () => {
+    const src = fsx.readFileSync(pathx.join(__dirname, 'public', 'views', 'history.jsx'), 'utf8');
+    assert.match(src, /after everyone had been tried — nobody was waiting/,
+      'a stop line on a run Stop closed nobody on must not read as if people were cut off');
+  });
+
+  // 4.
+  test('the restart log counts contacts attempted, not sent + skipped', () => {
+    const src = fsx.readFileSync(pathx.join(__dirname, 'src', 'services', 'campaign.js'), 'utf8');
+    assert.doesNotMatch(src, /p\.sent \+ p\.skipped/,
+      '"5/9 done" about a run where all nine were tried reads as the loop starting over — attempted is the one figure that cannot go down');
+  });
+
+  // 5. The browser's tries wording, evaluated from the fenced block in ui.jsx.
+  test('a retrying row on a finished run says how many times it was tried, once included', () => {
+    const src = fsx.readFileSync(pathx.join(__dirname, 'public', 'ui.jsx'), 'utf8');
+    const block = /\/\/ <funnel-tries>\n([\s\S]*?)\/\/ <\/funnel-tries>/.exec(src);
+    assert.ok(block, 'ui.jsx keeps triesFor and triesLabel inside the <funnel-tries> fence');
+    const { triesLabel } = new Function(`${block[1]}; return { triesLabel };`)();
+    const row = attempts => ({ bucket: 'retrying', skipped_reason: 'retry', attempts });
+    assert.equal(triesLabel(row(1), false), 'tried once', 'the once case dropped its count and read as never tried');
+    assert.equal(triesLabel(row(2), false), 'tried 2×');
+    assert.equal(triesLabel({ bucket: 'failed', attempts: 0 }, false), 'tried once · not retried');
+  });
+
+  // 6. The static 131049 sentence says "up to three more times" whatever rung.
+  test('a waiting contact\'s explanation counts the tries actually left', () => {
+    const run = M.startRun('tries-left');
+    const p = phone();
+    M.buildRun(run, [{ dialStr: p, name: 'Sarah' }]);
+    M.recordRecipientRetry(run, p, 131049, Date.now() + 3600000);
+    M.recordRecipientRetry(run, p, 131049, Date.now() + 3600000);   // now waiting for try 3 of 4
+    const r = M.recipientsForRun(run)[0];
+    assert.deepEqual([r.retry.n, r.retry.of], [3, 4]);
+    assert.doesNotMatch(r.explanation, /three more times/, 'from try 3 on that sentence is false');
+    assert.match(r.explanation, /1 more try/, 'one try is left after the next one');
+    assert.match(M.retryExplanation({ ladder_code: 131049, ladder_attempts: 3, attempts: 3 }), /last try/);
+  });
+}
+
 // ── Frontend scripts share one global scope ──────────────────────────────────
 console.log('\nfrontend — global scope');
 test('no top-level name is declared in two frontend scripts', () => {
@@ -10606,6 +11233,53 @@ test('no top-level name is declared in two frontend scripts', () => {
   const dupes = Object.entries(declaredIn).filter(([, set]) => set.size > 1);
   assert.deepEqual(dupes.map(([n, set]) => `${n} in ${[...set].join(', ')}`), [],
     'a name declared in two files means the later script silently replaces the earlier one');
+});
+
+// The browser's half of D4 (the 2026-10 retries design). ui.jsx is a classic
+// script with JSX in it, so the date block is fenced with <ist-dates> markers
+// and evaluated here as plain JS — the same text the browser runs.
+test('the browser says today / tomorrow / a date, in IST, and agrees with the server', () => {
+  const src = fsx.readFileSync(pathx.join(__dirname, 'public', 'ui.jsx'), 'utf8');
+  const block = /\/\/ <ist-dates>\n([\s\S]*?)\/\/ <\/ist-dates>/.exec(src);
+  assert.ok(block, 'ui.jsx must keep its date helpers inside the <ist-dates> fence this test reads');
+  const { whenIST, stampIST } = new Function(`${block[1]}; return { whenIST, stampIST };`)();
+  const { istDateTime } = require('./server');
+  const at = Date.UTC(2026, 9, 21, 8, 25);                       // Wed 21 Oct, 1:55 pm IST
+  for (const t of [at, Date.UTC(2026, 9, 21, 18, 35), Date.UTC(2027, 0, 1, 6, 30)]) {
+    assert.equal(stampIST(t), istDateTime(t), 'the screen and the server must name a moment the same way');
+  }
+  // 23:50 IST on the 20th is 18:20 UTC — still the 20th in UTC, but in IST the
+  // 21st 13:55 is "tomorrow", and 00:10 IST on the 21st is already "today".
+  assert.equal(whenIST(at, Date.UTC(2026, 9, 20, 18, 20)), 'tomorrow, 1:55 pm',
+    'a 131049 retry a day out has to say tomorrow — a bare time read as overdue, and the owner pressed Stop');
+  assert.equal(whenIST(at, Date.UTC(2026, 9, 20, 18, 40)), 'today, 1:55 pm',
+    'IST midnight is 18:30 UTC: ten minutes past it, the same instant is today');
+  assert.equal(whenIST(at, Date.UTC(2026, 9, 18, 6, 0)), 'Wed 21 Oct, 1:55 pm', 'further out, the date itself');
+  const saved = process.env.TZ;
+  try {
+    process.env.TZ = 'America/New_York';
+    assert.equal(whenIST(at, Date.UTC(2026, 9, 21, 2, 0)), 'today, 1:55 pm',
+      'a browser in another zone still shows IST — the zone the operator, the dealers and the server log live in');
+  } finally { if (saved === undefined) delete process.env.TZ; else process.env.TZ = saved; }
+});
+
+// No build step means a syntax error in one view is found by the operator, as a
+// blank app. The vendored Babel is the one the browser runs; a child process,
+// because it wants a window global this process must not grow.
+test('every frontend script compiles under the vendored Babel', () => {
+  const script = `
+    global.window = global; global.self = global; global.navigator = { userAgent: 'node' };
+    const fs = require('fs'), path = require('path'), root = ${JSON.stringify(__dirname)};
+    const Babel = require(path.join(root, 'public/vendor/babel.min.js'));
+    const html = fs.readFileSync(path.join(root, 'public/index.html'), 'utf8');
+    const bad = [];
+    for (const f of [...html.matchAll(/src="\\/([^"]+\\.jsx)"/g)].map(m => m[1])) {
+      try { Babel.transform(fs.readFileSync(path.join(root, 'public', f), 'utf8'), { presets: ['react'] }); }
+      catch (e) { bad.push(f + ': ' + e.message.split('\\n')[0]); }
+    }
+    process.stdout.write(JSON.stringify(bad));`;
+  const out = require('child_process').execFileSync(process.execPath, ['-e', script], { encoding: 'utf8' });
+  assert.deepEqual(JSON.parse(out), [], 'a script that does not compile blanks the whole dashboard');
 });
 
 Promise.all(pending).then(() => {

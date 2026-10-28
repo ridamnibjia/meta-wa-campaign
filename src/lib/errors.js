@@ -208,5 +208,160 @@ const haltsCampaign = code => HALT.has(Number(code));
 const SENDER_LEVEL = new Set([131048]);
 const isSenderLevel = code => SENDER_LEVEL.has(Number(code));
 
+// ── The retry ladders ──────────────────────────────────────────────────────────
+// Here, beside RETRY, rather than in services/campaign.js where they are walked:
+// they are pure data, and two modules have to read the same rungs — the loop
+// that schedules them and the finish estimate that projects them
+// (services/messages.js), which services/campaign.js imports through status.js
+// and so could not import back.
+//
+// One DNS blip while sending to contact #340 used to drop that person from the
+// run permanently, and the only way to reach them again was re-uploading the CSV
+// — which opens a new run and messages everyone a second time. That is the leak
+// this closes.
+//
+// The DEFAULT ladder: five waits of three hours, so six attempts in total, for
+// failures that really are about the moment — a network blip, a Meta fault, a
+// throughput limit. Any deadline landing in the night is pushed to 08:00 IST by
+// lib/schedule.js:deferIfQuiet.
+//
+// WHICH failures come back here is lib/errors.js:skipDisposition, not a list
+// kept here. A code has to be named 'retry' there to get a second attempt.
+const RETRY_BACKOFF_MS = [3, 3, 3, 3, 3].map(h => h * 3600000);
+
+// Per-code ladders, for the failures whose clock is not ours.
+//
+// 131049 is Meta's per-user marketing cap: a ROLLING per-person window counted
+// across every business that messages that person. It used to walk the default
+// ladder — five retries inside fifteen hours — and Meta's own per-user-limits
+// page says two things that make that actively harmful: wait AT LEAST 24 hours
+// before resending, and repeated resends inside a 24-hour window can extend the
+// block by up to another 24 hours. So these rungs are a day apart, which is
+// also the industry norm (WATI retries every 24h for up to 7 days; Gallabox
+// 24h/12h/12h; WANotifier and QuickReply 3×24h — QuickReply reports recovering
+// about half of initially-refused sends this way).
+//
+// No ladder reaches zero on 131049: the cap belongs to the recipient, not to
+// the attempt. Reaching a capped person reliably means the 24-hour service
+// window — a template that invites a reply, then a free-form send — which is
+// what services/inbox.js sendMedia exists for.
+//
+// 131048 is the sender-level spam throttle: it lifts on its own, on a scale of
+// hours, and hammering it feeds the very signal that raised it. Because it is
+// about the NUMBER, the loop also parks on these rungs (senderThrottleUntil in
+// campaignLoop) — so they are how long the whole run waits, not just one row.
+const RETRY_LADDERS = {
+  131049: [24, 24, 24].map(h => h * 3600000),
+  131048: [4, 12, 24].map(h => h * 3600000),
+};
+
+// One place answers "how long until this code's next go" for BOTH entrances —
+// the send response and the failure webhook — so they cannot walk two ladders.
+const backoffFor = code => RETRY_LADDERS[Number(code)] || RETRY_BACKOFF_MS;
+
+// The ceiling over every ladder a contact climbs in one run: the default five
+// plus 131049's three. Each code's rung count restarts when a different code
+// interrupts it, so a contact whose sends alternate between a network blip and
+// a 131049 refusal never finishes either ladder — without a cap on the TOTAL
+// they would be retried, and billed, forever.
+const MAX_RETRIES_TOTAL = 8;
+
+// A contact's position on the ladder for THIS code, asked by both entrances so
+// they cannot disagree about which rung someone is on. `attempts` is the total —
+// what the report shows as "tried N×" — and never resets; `ladder_attempts` is
+// the rung of `ladder_code`'s ladder, so a contact who burned three network
+// blips still gets all three of 131049's day-spaced rungs. Number() on both
+// sides because a code can come back from SQL or a webhook as text; the null
+// check because Number(null) is 0, and a fresh row must not match code 0.
+function ladderPosition(row, code) {
+  const ladder = backoffFor(code);
+  const made = row.ladder_code != null && Number(row.ladder_code) === Number(code)
+    ? (row.ladder_attempts || 0) : 0;
+  return { ladder, made, exhausted: made >= ladder.length || (row.attempts || 0) >= MAX_RETRIES_TOTAL };
+}
+
+// ── Where a waiting contact stands, in words an operator reads ─────────────────
+// "Try 2 of 4" for a row parked on the ladder: N is the next try on the CURRENT
+// code's ladder (ladder_attempts retries so far, plus the first send), M is that
+// ladder's whole length plus the first send. Both from the ladder of
+// `ladder_code` — never mixed with the overall total, because a contact who had
+// three network blips and then met 131049 is on try 2 of 131049's 4, and
+// "Try 5 of 4" is what mixing them printed. The overall count rides beside it
+// as `overall`, for the screen to mention only when it differs.
+// MAX_RETRIES_TOTAL is deliberately not in M: on the longest ladder (five rungs)
+// it can never bind, and capping M by it would describe a ceiling nobody hits.
+function retryPosition(row) {
+  const code = row.ladder_code ?? row.error_code;
+  const onThis = row.ladder_code != null ? (row.ladder_attempts || 0) : (row.attempts || 0);
+  return { n: onThis + 1, of: backoffFor(code).length + 1, overall: (row.attempts || 0) + 1 };
+}
+
+// The short "why" beside a waiting contact. META_ERRORS' titles are written for
+// a failure list ("Meta chose not to deliver this one"), which reads oddly as a
+// reason somebody is queued; these are the codes that actually queue people.
+// Anything else falls back to the title, then to the bare code.
+const RETRY_REASON = {
+  '-1':   'a network problem on this server',
+  4:      'the app\'s hourly API limit',
+  80007:  'Meta\'s rate limit for this account',
+  130429: 'Meta\'s throughput limit',
+  131000: 'a fault on Meta\'s side',
+  131016: 'WhatsApp was briefly unavailable',
+  131048: 'Meta\'s spam limit on this number',
+  131049: 'Meta\'s per-person marketing limit',
+  131056: 'too many messages to this person at once',
+  131057: 'Meta maintenance',
+};
+const retryReason = code =>
+  (code == null ? null : RETRY_REASON[code] || META_ERRORS[code]?.[0] || `Meta code ${code}`);
+
+// The explanation beside a waiting contact, with the tries LEFT derived from the
+// ladder rather than read from META_ERRORS. That table's 131049 action says "up
+// to three more times", which is true at the first refusal and false from try 3
+// on — printed under "Try 3 of 4" it contradicted the line above it. So a
+// waiting row gets the title (what happened) and a count computed with
+// ladderPosition's own stop rule (what is left). explainError is unchanged for
+// the failure log, where it is read at the first refusal and is true.
+function triesLeftAfterNext(row) {
+  const ladder = backoffFor(row.ladder_code ?? row.error_code);
+  let made = row.ladder_code != null ? (row.ladder_attempts || 0) : (row.attempts || 0);
+  let total = row.attempts || 0, left = 0;
+  while (made < ladder.length && total < MAX_RETRIES_TOTAL) { made++; total++; left++; }
+  return left;
+}
+function retryExplanation(row) {
+  const code = row.ladder_code ?? row.error_code;
+  const what = META_ERRORS[code]?.[0] || retryReason(code) || 'Meta refused the last try';
+  const left = triesLeftAfterNext(row);
+  return left === 0
+    ? `${what} — this is the last try; if Meta refuses it too, the app stops trying.`
+    : `${what} — if Meta refuses the next try too, the app makes ${left} more ${left === 1 ? 'try' : 'tries'}, then stops.`;
+}
+
+// When the LAST try for a waiting contact comes due if Meta refuses every one
+// of them: its deadline, then each rung still left on its own ladder, each
+// pushed past the night by `defer` exactly as the deadline writers push it —
+// stopping where ladderPosition would declare the ladder exhausted. Pure, and
+// `defer` injected, so test.js can project the quiet-hours shift while the
+// suite runs with quiet hours off (services/messages.js passes deferIfQuiet).
+//
+// "About", never "at the latest": the daily cap, the send-time quiet-hours
+// gate, a 131048 park and webhook latency can each push a real try later than
+// this, and a failure webhook arrives after the try it is about. It is the
+// shape of the ladder, not a promise.
+function lastTryIfRefused(row, defer = t => t) {
+  const ladder = backoffFor(row.ladder_code ?? row.error_code);
+  let at = row.retry_after;
+  let made = row.ladder_code != null ? (row.ladder_attempts || 0) : (row.attempts || 0);
+  let total = row.attempts || 0;
+  while (made < ladder.length && total < MAX_RETRIES_TOTAL) {
+    at = defer(at + ladder[made]);
+    made++; total++;
+  }
+  return at;
+}
+
 module.exports = { META_ERRORS, explainError, skipDisposition, SKIP_DISPOSITIONS, haltsCampaign,
-                   SENDER_LEVEL, isSenderLevel, disableReasonFor };
+                   SENDER_LEVEL, isSenderLevel, disableReasonFor,
+                   RETRY_BACKOFF_MS, RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition,
+                   retryPosition, retryReason, retryExplanation, lastTryIfRefused };
