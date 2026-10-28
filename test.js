@@ -10792,7 +10792,7 @@ console.log('\ncampaign retries — Stop and Reset close the queue');
     });
   });
 
-  // Edge case 5, second half: the phantom "rakhi" run.
+  // Edge case 5, second half: the phantom "festival" run.
   testAsync('Reset on a list that was never started leaves no phantom run', async () => {
     await keep(async () => {
       const p = phones(3);
@@ -10950,7 +10950,7 @@ console.log('\ncampaign retries — the finish, the try count, the blocker');
   test('the blocker while waiting names the finish and what Stop costs', () => {
     const saved = { phase: S.phase, run: S.currentRunId };
     try {
-      const run = M.startRun('prom_1');
+      const run = M.startRun('promo_a');
       const ps = [phone(), phone(), phone()];
       M.buildRun(run, ps.map(dialStr => ({ dialStr, name: 'Marco' })));
       M.recordRecipientSent(run, ps[0], 'wamid.blocker.0');
@@ -10959,7 +10959,7 @@ console.log('\ncampaign retries — the finish, the try count, the blocker');
       S.phase = 'waiting';
       const msg = M.campaignBlocker();
       const fin = M.finishEstimate(run);
-      assert.equal(msg, `prom_1 is waiting to retry 2 people until about ${M.istDateTime(fin.at)}. `
+      assert.equal(msg, `promo_a is waiting to retry 2 people until about ${M.istDateTime(fin.at)}. `
         + 'Stop it to start a new campaign — those 2 will not be messaged.',
         '"Stop it, or let it finish" with no date is the sentence that had the owner stop a campaign three days from done');
       assert.doesNotMatch(msg, /today|tomorrow/i, 'it is also what /upload-csv answers with, read at any hour');
@@ -10996,7 +10996,7 @@ console.log('\ncampaign retries — History records what was sent');
   const account = () => ({ ok: true, json: async () => ({ quality_rating: 'GREEN', messaging_limit_tier: 'TIER_1K' }) });
 
   // Edge case 8. The upload is when the queue is staged; the Start is when the
-  // campaign decides what it is — SATVA was in History as "prom_1".
+  // campaign decides what it is — the second campaign was in History as "promo_a".
   testAsync('the first Start re-stamps the run with the template it actually sends', async () => {
     await withLoop(async url => {
       if (String(url).includes('/message_templates')) return tmpl('dussehra', 'Happy Dussehra, {{1}}!');
@@ -11031,21 +11031,21 @@ console.log('\ncampaign retries — History records what was sent');
   test('a list staged from the server keeps saying so after the re-stamp', () => {
     const saved = { name: S.config.templateName, run: S.currentRunId };
     try {
-      S.config.templateName = 'prom_1';
+      S.config.templateName = 'promo_a';
       // What /upload-from-contacts stages (stageRun's own label), without its
       // discard of whatever run is current in the suite at this moment.
-      const run = M.startRun('prom_1 (server list)');
+      const run = M.startRun('promo_a (server list)');
       M.buildRun(run, [{ dialStr: phone(), name: 'Rahul' }]);
-      S.config.templateName = 'satva';
+      S.config.templateName = 'catalogue';
       M.restampRun(run);
-      assert.equal(M.runDetail(run).label, 'satva (server list)');
+      assert.equal(M.runDetail(run).label, 'catalogue (server list)');
     } finally { S.config.templateName = saved.name; S.currentRunId = saved.run; }
   });
 
   test('every template send records its file, and History counts people per file', () => {
-    const up = M.saveUpload({ buffer: Buffer.from('%PDF-1.4 SATVA series ' + Date.now()), originalname: 'SATVA-SERIES.pdf', mimetype: 'application/pdf' });
+    const up = M.saveUpload({ buffer: Buffer.from('%PDF-1.4 catalogue ' + Date.now()), originalname: 'Catalogue.pdf', mimetype: 'application/pdf' });
     assert.equal(up.ok, true, up.error);
-    const run = M.startRun('satva');
+    const run = M.startRun('catalogue');
     const p = [phone(), phone(), phone()];
     M.buildRun(run, p.map(dialStr => ({ dialStr, name: 'Marco' })));
     p.forEach((ph, i) => {
@@ -11056,7 +11056,7 @@ console.log('\ncampaign retries — History records what was sent');
     // A test send on the same run is not someone on the list.
     M.recordOutbound({ wamid: 'wamid.files.test', waId: phone(), name: 'Me', body: 'x', runId: run, assetId: up.asset.id });
     const files = M.runDetail(run).files;
-    assert.deepEqual(files.map(f => [f.filename, f.people]), [['SATVA-SERIES.pdf', 2]],
+    assert.deepEqual(files.map(f => [f.filename, f.people]), [['Catalogue.pdf', 2]],
       'two people on the list got it — the refusal and the test send are not "sent"');
   });
 

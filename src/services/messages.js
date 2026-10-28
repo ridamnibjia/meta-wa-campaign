@@ -385,8 +385,8 @@ function startRun(label) {
 // ── History records what was SENT, not what was picked at upload ────────────────
 // A run is opened when the CSV is uploaded, and it used to be named and
 // described from whatever template was selected at that moment. The operator
-// then picked a different one and pressed Start — so SATVA's campaign is in
-// History as "prom_1", and Dussehra's as "template_1" with the wrong body and
+// then picked a different one and pressed Start — so the second campaign is in
+// History as "promo_a", and Dussehra's as "template_1" with the wrong body and
 // no image. Re-stamped at the FIRST Start, after /start has adopted the
 // template from Meta and passed every check: label, body, language, header and
 // the start time ("Started" otherwise shows the upload time). Only ever before
@@ -423,7 +423,7 @@ function runTemplate(runId) {
 // is why a thread now shows the template that opened the conversation.
 //
 // asset_id is the template's header file, for a campaign or test send that had
-// one: what History counts ("SATVA-SERIES.pdf — 676 people"). Without it the
+// one: what History counts ("Catalogue.pdf — 676 people"). Without it the
 // only record of the file was campaign_runs.header_asset, which is what the run
 // INTENDED — and the one thing the old History could not say was what went out.
 const insertOut = db.prepare(`

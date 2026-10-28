@@ -831,7 +831,7 @@ it cannot bind on a five-rung ladder. A waiting row's explanation is
 
 **History records what was sent, not what was picked at upload (D8).** A run is
 opened at CSV upload, and it used to be named from whatever template was selected
-then: SATVA is in History as "prom_1". The FIRST Start (`restampRun`, a no-op
+then: the second campaign is in History as "promo_a". The FIRST Start (`restampRun`, a no-op
 once walked) re-stamps label, body, language, header and `started_at` from the
 template `/start` has just adopted, keeping a " (server list)" suffix; a walked
 run refuses to continue under a different template. `/start` re-checks the header

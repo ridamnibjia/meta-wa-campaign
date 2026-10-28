@@ -296,7 +296,7 @@ router.post('/reset',  (req, res) => {
   // A list staged and never started is not history. Its queue rows go —
   // exactly what re-staging does (discardUnstartedRun) — or they sit there as
   // a run nothing points at, all pending, and the Dashboard's "never reached"
-  // banner counts every one of them: the phantom "rakhi" run, 697 people who
+  // banner counts every one of them: the phantom "festival" run, 697 people who
   // were never in a campaign. Only when nothing is live: a Start pressed a
   // moment ago has a send in flight whose queue row must still be there to
   // stamp, and that run is closed out below like any other.
