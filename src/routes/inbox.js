@@ -33,6 +33,17 @@ router.get('/inbox/:waId', (req, res) => {
   res.json(t);
 });
 
+// The inverse of the markRead above. The client closes the conversation once
+// this succeeds: the GET above re-reads the newest page on every inbox push,
+// and that would clear the flag the operator has just set.
+router.post('/inbox/:waId/unread', (req, res) => {
+  const waId = normalizePhone(req.params.waId) || req.params.waId;
+  const r = inbox.markUnread(waId);
+  if (!r) return res.status(404).json({ ok: false, error: 'No conversation with that number' });
+  if (r.ok) broadcast();   // the nav badge is part of campaign state
+  res.status(r.ok ? 200 : 400).json(r);
+});
+
 router.post('/inbox/:waId/reply', async (req, res) => {
   const waId = normalizePhone(req.params.waId) || req.params.waId;
   const r = await inbox.sendReply(waId, req.body?.text);

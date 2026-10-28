@@ -231,6 +231,8 @@ module.exports = {
   INBOX_PAGE_SIZE: require('./src/services/inbox').PAGE_SIZE,
   describeInbound: require('./src/services/inbox').describe,
   markRead:    require('./src/services/inbox').markRead,
+  markUnread:  require('./src/services/inbox').markUnread,
+  unreadCount: require('./src/services/inbox').unreadCount,
   inboxThread: require('./src/services/inbox').thread,
   sendReply:   require('./src/services/inbox').sendReply,
   sendMedia:   require('./src/services/inbox').sendMedia,

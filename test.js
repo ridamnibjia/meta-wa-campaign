@@ -2103,6 +2103,42 @@ test('markRead zeroes unread', () => {
 test('markRead on an unknown thread returns null', () => {
   assert.equal(markRead('910000000000'), null);
 });
+
+// "Mark as unread" — the operator read it and wants it back on the pile.
+// Required here rather than in the list at the top so these tests sit beside
+// the markRead ones they mirror, in one block.
+const { markUnread, unreadCount } = require('./server');
+test('markUnread puts a read thread back to one unread', () => {
+  assert.equal(threadRow('919812345678').unread, 0, 'precondition: markRead above left this thread read');
+  const r = markUnread('919812345678');
+  assert.equal(r.ok, true, r.error);
+  assert.equal(threadRow('919812345678').unread, 1,
+    'a read conversation marked unread must count as one, or neither the badge nor the Unread filter shows it');
+  markRead('919812345678');
+});
+test('markUnread never lowers an existing count', () => {
+  testDb.prepare("UPDATE threads SET unread = 3 WHERE wa_id = '919812345678'").run();
+  assert.equal(markUnread('919812345678').ok, true);
+  assert.equal(threadRow('919812345678').unread, 3,
+    'max(unread, 1), not = 1: marking a thread with three unread must not quietly claim two of them were read');
+  markRead('919812345678');
+});
+test('markUnread on an unknown thread returns null, as markRead does, and creates nothing', () => {
+  assert.equal(markUnread('910000000000'), null, 'the route turns null into its 404 — the same contract as markRead');
+  assert.equal(threadRow('910000000000'), undefined,
+    'an UPDATE, never an upsert: a number nobody wrote from must not become a conversation by being marked');
+});
+test('markUnread pushes the thread list once, as markRead does', () => {
+  const { setIO } = require('./src/state');
+  const heard = [];
+  setIO({ emit: (event, payload) => heard.push({ event, payload }) });
+  try { markUnread('919812345678'); } finally { setIO(require('./server').io); }
+  const pushes = heard.filter(h => h.event === 'inbox');
+  assert.equal(pushes.length, 1, 'an open inbox learns about it without a reload — one push, not one per thread');
+  assert.equal(pushes[0].payload.threads.find(t => t.waId === '919812345678')?.unread, 1,
+    'and the list it pushes already carries the raised count, so the Unread filter shows the thread at once');
+  markRead('919812345678');
+});
 test('the raw envelope is stored for later phases', () => {
   const raw = JSON.parse(testDb.prepare("SELECT raw FROM messages WHERE wamid = 'in-1'").get().raw);
   assert.equal(raw.text.body, 'hello');
@@ -2189,6 +2225,97 @@ test('summary unread is the sum across visible threads', () => {
   assert.equal(inboxSummary().unread, 5);
   testDb.prepare("UPDATE threads SET unread = 0 WHERE wa_id IN ('910000000001', '910000000003')").run();
 });
+test('markUnread shows in summary() and in unreadCount(), which the nav badge reads', () => {
+  const before = { list: inboxSummary().unread, badge: unreadCount() };
+  assert.equal(markUnread('910000000001').ok, true);
+  assert.equal(inboxSummary().threads.find(t => t.waId === '910000000001').unread, 1,
+    'the thread list carries it — that is what the Unread filter and its count are made of');
+  assert.equal(inboxSummary().unread, before.list + 1, 'the list total moves by exactly one');
+  assert.equal(unreadCount(), before.badge + 1,
+    'and so does unreadCount(), which buildState publishes as the nav badge instead of rebuilding summary()');
+  markRead('910000000001');
+});
+test('markUnread refuses a thread nobody has written in from, so the badge cannot count one the list hides', () => {
+  // 'BlastOnly' above: a campaign send gave it a thread, but it never replied.
+  const before = unreadCount();
+  const r = markUnread('910000000002');
+  assert.equal(r.ok, false,
+    'the replied-only list never shows this thread, so an unread on it is a badge nobody can find to clear');
+  assert.ok(r.error && r.error.length > 20, 'refused with a sentence the route can hand the operator');
+  assert.equal(threadRow('910000000002').unread, 0, 'and nothing was written');
+  assert.equal(unreadCount(), before, 'the nav badge did not move');
+  assert.equal(unreadCount(), inboxSummary().unread,
+    'unreadCount() sums every thread and the list only replied ones — they agree only while unread stays on replied threads');
+});
+
+// Over real HTTP: the normalised number, the 404 sentence and the badge
+// broadcast are the route's job, not the service's. The fixtures are seeded
+// inside each test because async tests run after every synchronous one.
+{
+  const http = require('http');
+  const { CFG } = require('./src/config');
+  const { setIO } = require('./src/state');
+  const withServer = async fn => {
+    const savedPw = CFG.appPassword;
+    CFG.appPassword = 'test-password';
+    const s = http.createServer(app);
+    await new Promise(r => s.listen(0, '127.0.0.1', r));
+    try { await fn(`http://127.0.0.1:${s.address().port}`, { cookie: `wa_session=${createSession()}` }); }
+    finally { s.close(); CFG.appPassword = savedPw; }
+  };
+
+  testAsync('POST /api/inbox/:waId/unread marks a read conversation unread and tells the nav badge', async () => {
+    seedThread('910000000011', 'Asha', 1600000000000, 1600000000000);
+    const heard = [];
+    try {
+      await withServer(async (base, cookie) => {
+        // Typed the way an operator pastes a number. The route normalises it
+        // exactly as GET /inbox/:waId does, or it marks a thread that is not
+        // the one on screen.
+        const url = `${base}/api/inbox/${encodeURIComponent('+91 00000 00011')}/unread`;
+        assert.equal((await fetch(url, { method: 'POST' })).status, 401,
+          'an anonymous caller must not be able to change what the operator sees as unread');
+
+        const badgeBefore = buildState().inboxUnread;
+        setIO({ emit: (event, payload) => heard.push({ event, payload }) });
+        const r = await fetch(url, { method: 'POST', headers: cookie });
+        assert.equal(r.status, 200);
+        const body = await r.json();
+        assert.equal(body.ok, true, body.error);
+        assert.equal(threadRow('910000000011').unread, 1, 'the formatted number reached the stored thread');
+        assert.equal(buildState().inboxUnread, badgeBefore + 1,
+          'the state the nav badge renders carries the new count');
+        // broadcast() is coalesced, so the push can trail the response by one
+        // window (250 ms, or 4× a slow rebuild). Three seconds out-margins it.
+        const told = () => heard.some(h => h.event === 'state' && h.payload.inboxUnread === badgeBefore + 1);
+        for (let waited = 0; !told() && waited < 3000; waited += 25) await new Promise(r2 => setTimeout(r2, 25));
+        assert.ok(told(), 'the route broadcasts, or the nav badge keeps the old number until something else happens');
+      });
+    } finally { setIO(require('./server').io); markRead('910000000011'); }
+  });
+
+  testAsync('POST /api/inbox/:waId/unread answers 404 for an unknown number and 400 for a campaign-only thread', async () => {
+    seedThread('910000000012', 'Rahul', 0, 1600000000000);   // only ever received a campaign send
+    await withServer(async (base, cookie) => {
+      const post = waId => fetch(`${base}/api/inbox/${waId}/unread`, { method: 'POST', headers: cookie });
+
+      const unknown = await post('910000000019');
+      assert.equal(unknown.status, 404, 'a number with no conversation is not found, as GET /inbox/:waId says');
+      const u = await unknown.json();
+      assert.equal(u.ok, false);
+      assert.match(u.error, /conversation/i,
+        'the route\'s own sentence — the /api catch-all also answers 404, but for a mistyped endpoint');
+      assert.equal(threadRow('910000000019'), undefined, 'and no thread was created for it');
+
+      const blast = await post('910000000012');
+      assert.equal(blast.status, 400, 'refused: the thread exists, but the inbox list never shows it');
+      const b = await blast.json();
+      assert.equal(b.ok, false);
+      assert.ok(b.error && b.error.length > 20, 'with a sentence, not a bare status');
+      assert.equal(threadRow('910000000012').unread, 0, 'and nothing was written');
+    });
+  });
+}
 test('the window is open inside 24h and closed outside it', () => {
   const now = 1700000000000;
   seedThread('910000000004', 'Fresh', now - 1000, now);
