@@ -14,6 +14,49 @@ const REASON_LABEL = {
   failed_hard: 'undeliverable',
 };
 
+// ── Dates, always in IST ───────────────────────────────────────────────────────
+// Every retry time and finish time on every screen goes through these two. The
+// screens used to print a bare clock ("next 01:55 pm") in the BROWSER's zone:
+// a 131049 retry is a day out, so the time meant tomorrow and read as overdue —
+// the campaign looked stuck and the owner pressed Stop on the people the ladder
+// was about to reach. And a laptop set to another zone printed a different
+// hour from the server's log.
+//
+// IST by arithmetic, not by toLocaleString: the zone is +05:30 with no daylight
+// saving, so shifting the instant and reading UTC fields IS India's wall clock,
+// whatever the browser is set to. The same arithmetic as the server's
+// lib/schedule.js:istDateTime, character for character — test.js runs this
+// block and holds the two to the same output.
+//
+// whenIST says "today"/"tomorrow" because it runs at RENDER time, against the
+// clock it is read by. The server never does — its strings are stored and go
+// stale across midnight.
+// <ist-dates>
+const IST_MS = 5.5 * 3600000;
+const IST_DAY_NAMES   = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const IST_MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const istClockOf = ist => {
+  const h = ist.getUTCHours();
+  return `${h % 12 || 12}:${String(ist.getUTCMinutes()).padStart(2, '0')} ${h < 12 ? 'am' : 'pm'}`;
+};
+const istDayNumber = ms => Math.floor((ms + IST_MS) / 86400000);
+// "Wed 21 Oct, 1:55 pm" — absolute, for anything that is a record rather than
+// a countdown.
+const stampIST = ms => {
+  if (ms == null || !Number.isFinite(Number(ms))) return '—';
+  const ist = new Date(Number(ms) + IST_MS);
+  return `${IST_DAY_NAMES[ist.getUTCDay()]} ${ist.getUTCDate()} ${IST_MONTH_NAMES[ist.getUTCMonth()]}, ${istClockOf(ist)}`;
+};
+// "today, 1:55 pm" / "tomorrow, 1:55 pm" / "Wed 21 Oct, 1:55 pm".
+const whenIST = (ms, now = Date.now()) => {
+  if (ms == null || !Number.isFinite(Number(ms))) return '—';
+  const days = istDayNumber(Number(ms)) - istDayNumber(now);
+  if (days === 0) return `today, ${istClockOf(new Date(Number(ms) + IST_MS))}`;
+  if (days === 1) return `tomorrow, ${istClockOf(new Date(Number(ms) + IST_MS))}`;
+  return stampIST(ms);
+};
+// </ist-dates>
+
 // ── Card ───────────────────────────────────────────────────────────────────────
 const Card = ({ className, children, ...p }) => (
   <div className={cn('rounded-lg border border-border bg-card text-card-foreground shadow-sm', className)} {...p}>{children}</div>
@@ -221,9 +264,12 @@ const FUNNEL_ROWS = [
   // done" about a campaign that ended is the report lying to them. The skip
   // report already draws this distinction (routes/campaign.js:detailFor); this
   // is the same fact on the other screen.
-  { key: 'retrying',    label: 'Queued for another try', tone: 'text-warning',
+  // "Waiting to retry", not "Queued for another try": these people are on a
+  // ladder with a date on every rung (each row below names it), and "queued"
+  // read as stuck.
+  { key: 'retrying',    label: 'Waiting to retry', tone: 'text-warning',
     hint: live => (live
-      ? 'Failed for a reason that may pass. Still owed a message — the campaign is not finished until these are done.'
+      ? 'Failed for a reason that may pass. Each one says which try is next, when, and why — the campaign is not finished until these are done.'
       : 'Failed for a reason that may pass, but this campaign is no longer running, so no further attempt will be made. Put them in a later campaign.') },
   { key: 'pending',     label: 'Not attempted yet',
     hint: 'Still in the queue, in CSV order.' },
@@ -275,9 +321,13 @@ const FUNNEL_ROWS = [
 // opt-out landed — the loop parks it as 'disabled' when the retry comes due —
 // so its tries are `attempts` exactly, like a retrying row: the next attempt
 // never happened. Zero only for the common case, switched off before any send.
+//   bucket 'stopped' — closed out by Stop or Reset, so the next try never
+//     happened either. The server keeps `attempts` as the tries actually made
+//     for these rows (the send in flight at the Stop included), so it is read
+//     exactly, like a retrying row: zero means never sent.
 const triesFor = r =>
   (r.skipped_reason === 'disabled' || r.bucket === 'pending') ? (r.attempts || 0)
-  : r.bucket === 'retrying' ? (r.attempts || 0)
+  : (r.bucket === 'retrying' || r.bucket === 'stopped') ? (r.attempts || 0)
   : (r.attempts || 0) + 1;
 
 // The same words in the downloaded report as on the card. Derived from the rows
@@ -290,7 +340,13 @@ const FUNNEL_LABEL = Object.fromEntries(FUNNEL_ROWS.map(r => [r.key, r.label]));
 // reassembled from skipped_reason and status here — the log, the API and this
 // list telling three versions of one story is exactly what the drill-down exists
 // to stop.
-const FunnelContact = ({ r, live }) => (
+// "the campaign was stopped on Tue 22 Sep, 7:36 pm" — or reset. A stopped row
+// is read days later, and without the when it does not explain itself.
+const stoppedPhrase = stop => (stop?.at
+  ? `the campaign was ${stop.note === 'Reset' ? 'reset' : 'stopped'} on ${stampIST(stop.at)}`
+  : 'the campaign was stopped');
+
+const FunnelContact = ({ r, live, stop }) => (
   <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 px-3 py-1.5 text-xs">
     <span className="font-medium">{r.name || r.phone}</span>
     <span className="font-mono text-muted-foreground">+{r.phone}</span>
@@ -316,11 +372,28 @@ const FunnelContact = ({ r, live }) => (
         queue. On a stopped run the column still holds a deadline nothing will
         act on, and printing "next 01:21" beside a campaign that ended an hour
         ago is the one thing this card must not do. */}
+    {/* "Try 2 of 4 · next tomorrow, 1:55 pm · Meta's per-person marketing
+        limit". The position is the server's (it knows the ladders); the date is
+        rendered here, at read time, so "tomorrow" is never stale. */}
     {r.bucket === 'retrying' && r.retry_after
       ? (live
-          ? <Badge variant="warning">next {clockTime(r.retry_after)}</Badge>
+          ? <Badge variant="warning">
+              {r.retry ? `Try ${r.retry.n} of ${r.retry.of} · ` : ''}next {whenIST(r.retry_after)}
+            </Badge>
           : <Badge variant="outline">never tried again</Badge>)
       : null}
+    {r.bucket === 'retrying' && live && r.retry && (
+      <span className="text-muted-foreground">
+        {r.retry.reason}{r.retry.overall !== r.retry.n ? ` · ${r.retry.overall} tries in all` : ''}
+      </span>
+    )}
+    {r.bucket === 'stopped' && (
+      <span className="text-muted-foreground">
+        {triesFor(r) > 0
+          ? `Tried ${triesFor(r)}×, then ${stoppedPhrase(stop)}`
+          : `Never sent — ${stoppedPhrase(stop)}`}
+      </span>
+    )}
     {r.bucket === 'optedOut' && r.disabledReason
       ? <Badge variant="outline">{REASON_LABEL[r.disabledReason] || r.disabledReason}</Badge> : null}
     {r.explanation && (
@@ -343,7 +416,10 @@ const FunnelContact = ({ r, live }) => (
 // numbers: a row parked on the ladder looks identical whether a loop is about to
 // pick it up or the campaign was stopped an hour ago. Defaults true so the live
 // Dashboard — which only ever renders the current run — says nothing new.
-function Funnel({ funnel, recipients, title, live = true }) {
+//
+// `stop` is the run's { at, note } when the operator stopped or reset it, so a
+// stopped row can say when.
+function Funnel({ funnel, recipients, title, live = true, stop = null }) {
   const [open, setOpen] = useState(null);
   const [q, setQ] = useState('');
   if (!funnel || !funnel.total) return null;
@@ -500,7 +576,7 @@ function Funnel({ funnel, recipients, title, live = true }) {
                   <div className="max-h-72 divide-y divide-border overflow-y-auto">
                     {filtered.length === 0
                       ? <p className="px-3 py-4 text-center text-xs text-muted-foreground">Nothing matches that.</p>
-                      : filtered.map(c => <FunnelContact key={c.phone} r={c} live={live} />)}
+                      : filtered.map(c => <FunnelContact key={c.phone} r={c} live={live} stop={stop} />)}
                   </div>
                   {/* The count above the list and the length of the list are the
                       same query. If they ever differ, say so rather than let the

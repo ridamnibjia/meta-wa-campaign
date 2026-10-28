@@ -71,10 +71,22 @@ function RunDetail({ id, onBack }) {
       </div>
 
       {d.status === 'in-progress' && d.progress.retrying > 0 && (
-        <Alert variant="warning" title={`Still retrying ${num(d.progress.retrying)} contact${d.progress.retrying === 1 ? '' : 's'}`}>
-          {d.nextRetry ? `Next attempt around ${runStamp(d.nextRetry.at)}. ` : ''}
+        <Alert variant="warning" title={`${num(d.progress.retrying)} waiting to retry`}>
+          {d.nextRetry ? `Next try ${whenIST(d.nextRetry.at)}. ` : ''}
+          {d.finish ? `If Meta keeps refusing, the last retries are due about ${whenIST(d.finish.at)}. ` : ''}
           These failed for a reason that may pass — Meta's per-person marketing cap, a network
           blip. The campaign stays open until every one of them is sent or has used all its tries.
+        </Alert>
+      )}
+
+      {/* Stop is final, and the status above deliberately reads Completed for a
+          stopped run (the queue is closed). This line is what says it was the
+          operator who ended it, when, and what that left un-sent — with the
+          repair's or the Reset's own note when there is one. */}
+      {d.stoppedAt && (
+        <Alert variant="default" title={`Stopped by ${d.stopNote === 'Reset' ? 'Reset' : 'you'} on ${stampIST(d.stoppedAt)}`
+          + (f.stopped ? ` — ${num(f.stopped)} ${f.stopped === 1 ? 'person' : 'people'} not sent` : '')}>
+          {d.stopNote && d.stopNote !== 'Reset' ? d.stopNote : null}
         </Alert>
       )}
 
@@ -105,7 +117,8 @@ function RunDetail({ id, onBack }) {
           make. Only an in-progress run has a loop walking its queue; a stopped
           one, or one a later CSV upload superseded, keeps its parked rows and its
           retry_after column forever. */}
-      <Funnel funnel={d.funnel} recipients={d.recipients} live={d.status === 'in-progress'} />
+      <Funnel funnel={d.funnel} recipients={d.recipients} live={d.status === 'in-progress'}
+              stop={d.stoppedAt ? { at: d.stoppedAt, note: d.stopNote } : null} />
 
       <Card className="p-4">
         <p className="mb-2 text-xs font-semibold">The message this campaign sent</p>
@@ -114,8 +127,25 @@ function RunDetail({ id, onBack }) {
         <pre className="whitespace-pre-wrap break-words rounded-md border border-border bg-muted p-3 text-xs">
 {d.body || 'Not recorded for this run — it predates the app storing the body per campaign.'}
         </pre>
-        {d.headerAsset ? (
-          <p className="mt-2 text-xs text-muted-foreground">▤ Sent with a header file attached.</p>
+        {/* What was SENT, counted from the message rows — one line per file,
+            with how many people it reached. The run's own header_asset is only
+            what it intended, and is shown as such when no send recorded a file
+            (runs from before sends recorded one). */}
+        {(d.files || []).length > 0 ? (
+          <div className="mt-2 space-y-0.5 text-xs text-muted-foreground">
+            {d.files.map(file => (
+              <p key={file.id}>
+                ▤ Sent with <span className="font-medium text-foreground">{file.filename}</span>
+                {' — '}{num(file.people)} {file.people === 1 ? 'person' : 'people'}
+                {file.deleted ? ' (file since deleted from the library)' : ''}
+              </p>
+            ))}
+          </div>
+        ) : d.headerAsset ? (
+          <p className="mt-2 text-xs text-muted-foreground">
+            ▤ Set to send {d.headerAssetName ? <span className="font-medium text-foreground">{d.headerAssetName}</span> : 'a header file'} —
+            this run predates recording the file on each message, so which file each person got is not on record.
+          </p>
         ) : null}
       </Card>
 
@@ -194,6 +224,7 @@ function History() {
               </div>
               <p className="text-[11px] text-muted-foreground">
                 {runStamp(r.startedAt)} → {runStamp(r.endedAt)}
+                {r.stoppedAt ? ` · ${r.stopNote === 'Reset' ? 'reset' : 'stopped'} ${runStamp(r.stoppedAt)}` : ''}
               </p>
               {/* All from the funnel, so this line and the campaign it opens
                   cannot show different numbers for the same run. */}
@@ -211,7 +242,10 @@ function History() {
                   <span><strong className="tabular-nums">{num(r.funnel.optedOut)}</strong> opted out</span>
                 )}
                 {r.funnel.retrying > 0 && (
-                  <span><strong className="text-warning tabular-nums">{num(r.funnel.retrying)}</strong> retrying</span>
+                  <span><strong className="text-warning tabular-nums">{num(r.funnel.retrying)}</strong> waiting to retry</span>
+                )}
+                {r.funnel.stopped > 0 && (
+                  <span><strong className="tabular-nums">{num(r.funnel.stopped)}</strong> not sent — stopped</span>
                 )}
               </p>
             </button>

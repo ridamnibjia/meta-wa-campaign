@@ -95,7 +95,11 @@ function ContactListDialog({ open, onClose }) {
 const KIND_FOR_FORMAT = { IMAGE: 'image', VIDEO: 'video', DOCUMENT: 'document' };
 
 // Module scope for the same reason Step is — see the note below.
-function MediaPicker({ format, assetId, onPick, disabled, disabledReason }) {
+// `locked` is a campaign in progress: the file it is sending is shown, and
+// nothing here can change it — the server refuses the change anyway
+// (routes/settings.js), and a picker that looked live would invite a click
+// that can only fail.
+function MediaPicker({ format, assetId, onPick, disabled, disabledReason, locked }) {
   const [library, setLibrary] = useState([]);
   const [busy, setBusy] = useState(false);
   const [err, setErr]   = useState(null);
@@ -126,6 +130,24 @@ function MediaPicker({ format, assetId, onPick, disabled, disabledReason }) {
 
   const shown  = library.filter(a => a.kind === kind);
   const picked = library.find(a => a.id === assetId);
+
+  if (locked) {
+    return (
+      <div className="space-y-2">
+        <p className="rounded-md border border-border bg-muted/50 px-3 py-2 text-sm">
+          {picked ? <>▤ <span className="font-medium">{picked.filename}</span></> : 'No file attached'}
+        </p>
+        <p className="text-[11px] text-muted-foreground">
+          Locked while this campaign is running, waiting or paused, so everyone on the list gets the
+          same file. Stop the campaign to change it.
+        </p>
+        {picked && kind === 'image' && (
+          <img src={`/api/media/asset/${picked.id}`} alt={picked.filename}
+               className="max-h-40 rounded-lg border border-border object-contain" />
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-2">
@@ -214,10 +236,17 @@ const SKIP_GROUPS = [
   // The only group whose meaning depends on whether the campaign is still going:
   // the same rows are "queued for another go" during a run and "left un-messaged"
   // after a Stop. Same data, opposite thing for the operator to do about it.
-  { key: 'waiting',   title: 'In progress — retrying',
-    blurb: 'Still in this campaign. A failure that was about the moment put them back in the queue — the run picks them up again at the time shown and does not finish until it has.',
-    stoppedTitle: 'Left un-messaged when you stopped',
-    stoppedBlurb: 'These were queued for another attempt when the campaign was stopped, so it never came. They are still on the queue: pressing Resume picks them up at their scheduled time. Starting a fresh run from a new CSV messages everyone on it, including the people already reached by this one.' },
+  // A run nothing walks any more still shows its old waiting rows this way —
+  // a list a later upload superseded. Stop no longer leaves any: it closes
+  // them out into 'stopped' below.
+  { key: 'waiting',   title: 'Waiting to retry',
+    blurb: 'Still in this campaign. A failure that was about the moment put them back in the queue — each row says which try is next, when, and why, and the run does not finish until they are done.',
+    stoppedTitle: 'Left un-messaged — no campaign is running this list',
+    stoppedBlurb: 'These were waiting for another attempt, but nothing is walking this list any more, so it will not come. Put them in a later CSV if you still want to reach them.' },
+  // Closed out by Stop or Reset. Stop is final, so there is no "resume" to
+  // offer — the honest sentence is who they are and what to do instead.
+  { key: 'stopped',   title: 'Not sent — campaign stopped',
+    blurb: 'The campaign was stopped (or reset) before these people got their first or next try. Nobody will try them now; a stopped campaign does not continue. Put them in a later CSV if you still want to reach them. Nothing was billed for them.' },
   { key: 'retry',     title: 'Worth trying again another day',
     // Deliberately does NOT suggest re-sending this as UTILITY. That category is
     // for transactional messages the customer is expecting; promotional copy
@@ -238,8 +267,6 @@ const SKIP_GROUPS = [
   { key: 'unclassified', title: 'Not yet classified',
     blurb: 'Meta returned a code this app has no entry for, so it is shown raw rather than sorted for you — guessing "retry" costs you re-sends, and guessing "give up" quietly drops a customer. Look the code up in Meta\'s error reference, then add it to META_ERRORS in src/lib/errors.js.' },
 ];
-
-const clockOf = ms => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
 function SkipReport({ phase, retrying = 0 }) {
   const [data, setData] = useState(null);
@@ -292,7 +319,7 @@ function SkipReport({ phase, retrying = 0 }) {
                           {r.code ? <Badge variant="outline">code {r.code}</Badge> : null}
                           {/* Only while a campaign is actually walking the queue.
                               After a Stop there is no next attempt to name. */}
-                          {r.retryAt && data.active ? <Badge variant="secondary">next {clockOf(r.retryAt)}</Badge> : null}
+                          {r.retryAt && data.active ? <Badge variant="secondary">next {whenIST(r.retryAt)}</Badge> : null}
                         </p>
                         {/* The server composes this sentence so the log, the API
                             and this list cannot tell three versions of it. */}
@@ -323,8 +350,15 @@ function SkipReport({ phase, retrying = 0 }) {
 //
 // Module scope, like Step below: a component declared inside another component
 // is a new type on every render, and React remounts new types.
+//
+// While the loop waits on the ladder, "756 of 756" is not the headline. It was,
+// over "In progress", for three days — every contact had been tried once, the
+// bar was full, and nothing said what the campaign was still doing or until
+// when, so it read as hung. The bar stays (it measures first attempts, and it
+// only ever goes up); the words around it say the first pass is done, who is
+// still waiting, the next try and the finish, each with its date.
 function CampaignBar({ ss, phase, onPause, onResume, onStop }) {
-  const { total = 0, currentIdx = 0, retrying = 0, nextRetry, dailyCount = 0, dailyCap,
+  const { total = 0, currentIdx = 0, retrying = 0, nextRetry, finish, dailyCount = 0, dailyCap,
           capCount, capWindow } = ss;
   const done = Math.min(currentIdx, total);
   const pct  = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
@@ -347,7 +381,17 @@ function CampaignBar({ ss, phase, onPause, onResume, onStop }) {
         {ss.config?.templateName && (
           <span className="truncate text-sm text-muted-foreground">“{ss.config.templateName}”</span>
         )}
-        <span className="text-sm font-medium tabular-nums">{num(done)} of {num(total)}</span>
+        {phase === 'waiting' ? (
+          <span className="text-sm">
+            <span className="font-medium">First pass done</span>
+            <span className="text-muted-foreground"> — everyone on the list has been tried once. </span>
+            <span className="font-medium tabular-nums">{num(retrying)} waiting to retry</span>
+            {nextRetry && <span className="text-muted-foreground"> · next {whenIST(nextRetry.at)}</span>}
+            {finish && <span className="text-muted-foreground"> · done by about {whenIST(finish.at)}</span>}
+          </span>
+        ) : (
+          <span className="text-sm font-medium tabular-nums">{num(done)} of {num(total)}</span>
+        )}
         <span className="text-xs text-muted-foreground">
           {num(dailyCount)} sent today
           {/* dailyCap is null when there is no ceiling at all — a finished
@@ -358,7 +402,7 @@ function CampaignBar({ ss, phase, onPause, onResume, onStop }) {
               differ from today's IST-day total, so the caption says which. */}
           {dailyCap == null ? ' · no daily cap'
             : ` · ${num(capCount ?? dailyCount)} / ${num(dailyCap)} ${capWindow === '24h' ? 'in the last 24 hours' : 'today'}`}
-          {retrying > 0 && ` · ${num(retrying)} retrying${nextRetry ? `, next ${clockOf(nextRetry.at)}` : ''}`}
+          {phase !== 'waiting' && retrying > 0 && ` · ${num(retrying)} waiting to retry${nextRetry ? `, next ${whenIST(nextRetry.at)}` : ''}`}
         </span>
         <div className="ml-auto flex gap-2">
           {paused
@@ -494,8 +538,21 @@ function Campaign() {
     // The same rule the server enforces in campaignBlocker(), said earlier. The
     // server is the one that counts: a second tab could otherwise start a
     // parallel walk over one queue and message people twice.
-    isWaiting          ? `In progress — retrying ${num(ss.retrying || 0)} contact${ss.retrying === 1 ? '' : 's'}${ss.nextRetry ? `, next attempt ${clockOf(ss.nextRetry.at)}` : ''}. Stop it, or let it finish, before starting another.` :
+    // Never rendered while a campaign is active (the line below is gated on
+    // !isActive) — the visible blocked state is the Step 1 alert, which says
+    // who the campaign is waiting on and until when.
     isActive           ? 'A campaign is already running — stop it, or let it finish, first' : null;
+
+  // The server's campaignBlocker() sentence, said where the operator meets the
+  // block: what the campaign is waiting on, until about when, and what Stop
+  // costs. Dates rendered here, at read time, in IST.
+  const waitingLabel = ss.lastRun?.label || ss.config?.templateName || 'This campaign';
+  const waitingCount = ss.retrying || 0;
+  const waitingSentence = isWaiting && waitingCount > 0
+    ? `${waitingLabel} is waiting to retry ${num(waitingCount)} ${waitingCount === 1 ? 'person' : 'people'}`
+      + (ss.finish ? ` until about ${whenIST(ss.finish.at)}` : ss.nextRetry ? ` — next try ${whenIST(ss.nextRetry.at)}` : '')
+      + `. Stop it to start a new campaign — ${waitingCount === 1 ? 'that person' : `those ${num(waitingCount)}`} will not be messaged.`
+    : null;
 
   // ── Actions ─────────────────────────────────────────────────────
   const submitTemplate = async () => {
@@ -590,15 +647,24 @@ function Campaign() {
     const r = await api.post('/api/resume').catch(() => ({ ok: false, error: 'Network error — nothing was resumed' }));
     if (!r.ok) alert(r.error);
   };
+  // Stop is final, and the dialog says what it costs before it happens: both
+  // counts, by name. "It stays where it is — Resume picks up" was true once and
+  // is the opposite of what Stop does now; Pause is the "carry on later" button.
   const doStop   = async () => {
-    if (!confirm(isWaiting
-      ? `Stop the campaign? ${num(ss.retrying || 0)} contact(s) are waiting on a retry — stopping leaves them un-messaged, listed in the report below.`
-      : 'Stop the campaign? It stays where it is — Resume picks up from the same contact.')) return;
+    const untried = ss.funnel?.pending || 0, waiting = ss.retrying || 0;
+    const left = [
+      untried && `${num(untried)} ${untried === 1 ? 'person has' : 'people have'} not had their first message yet`,
+      waiting && `${num(waiting)} ${waiting === 1 ? 'is' : 'are'} waiting to retry`,
+    ].filter(Boolean);
+    if (!confirm('Stop this campaign for good?\n\n'
+      + (left.length ? `${left.join(', and ')}. None of them will be messaged — they will be listed as “Not sent — campaign stopped”.\n\n` : '')
+      + 'A stopped campaign cannot be continued. To carry on later, press Pause instead.')) return;
     const r = await api.post('/api/stop').catch(() => ({ ok: false, error: 'Network error — nothing was stopped' }));
     if (!r.ok) alert(r.error);
   };
   const doReset  = async () => {
-    if (!confirm('Clear contacts, stats and logs? This cannot be undone.')) return;
+    if (!confirm('Clear contacts, stats and logs? This cannot be undone.'
+      + (isActive ? '\n\nThe campaign in progress is stopped for good: anyone it has not reached yet will not be messaged, and History lists them as “Not sent — campaign stopped”.' : ''))) return;
     const r = await api.post('/api/reset').catch(() => ({ ok: false, error: 'Network error — nothing was reset' }));
     if (!r.ok) return alert(r.error);
     setContacts({ count: 0, sample: [], file: '' }); setLogs([]); setFailLog([]);
@@ -621,9 +687,11 @@ function Campaign() {
               refused while one is in flight — the server refuses it too. The
               dropzone says so up front rather than letting the click fail. */}
           {isActive && (
-            <Alert variant="warning" title="A campaign is still running">
-              Uploading a list now would abandon the queue it is walking. Let it finish, or stop it first.
-              Writing and submitting a new template is fine meanwhile.
+            <Alert variant="warning" title={waitingSentence ? 'A campaign is waiting to retry' : 'A campaign is still running'}>
+              {waitingSentence
+                ? <>{waitingSentence} Writing and submitting a new template is fine meanwhile.</>
+                : <>Uploading a list now would abandon the queue it is walking. Let it finish, or stop it first.
+                    Writing and submitting a new template is fine meanwhile.</>}
             </Alert>
           )}
           {/* Persistent, not alert(): a modal the operator dismisses is gone by
@@ -850,9 +918,12 @@ function Campaign() {
 
               {['IMAGE', 'VIDEO', 'DOCUMENT'].includes(ss.config?.headerFormat) && (
                 <Field label="Attachment"
-                       hint="This template was approved with a file of this type. Meta approved the SHAPE of the header, not the file — send a different one whenever you like, with no re-approval.">
-                  <MediaPicker format={ss.config.headerFormat} assetId={ss.config.headerAssetId}
-                               onPick={id => api.post('/api/config', { headerAssetId: id })} />
+                       hint="This template was approved with a file of this type. Meta approved the SHAPE of the header, not the file — each new campaign can send a different one, with no re-approval.">
+                  <MediaPicker format={ss.config.headerFormat} assetId={ss.config.headerAssetId} locked={isActive}
+                               onPick={async id => {
+                                 const r = await api.post('/api/config', { headerAssetId: id }).catch(() => ({ ok: false, error: 'Network error — the attachment was not changed' }));
+                                 if (r && r.ok === false) alert(r.error);
+                               }} />
                 </Field>
               )}
 
@@ -990,8 +1061,9 @@ function Campaign() {
             </Button>
           )}
           {isWaiting && (
-            <Alert variant="warning" title={`In progress — retrying ${num(ss.retrying || 0)} contact${ss.retrying === 1 ? '' : 's'}`}>
-              {ss.nextRetry ? `Next attempt at ${clockOf(ss.nextRetry.at)}. ` : ''}
+            <Alert variant="warning" title={`First pass done — ${num(ss.retrying || 0)} waiting to retry`}>
+              {ss.nextRetry ? `Next try ${whenIST(ss.nextRetry.at)}. ` : ''}
+              {ss.finish ? `If Meta keeps refusing, the last retries are due about ${whenIST(ss.finish.at)}. ` : ''}
               These failed for a reason that may pass. Transient faults — a network blip, a rate
               limit, a Meta hiccup — retry three hours apart. The per-person marketing cap
               (131049) retries once a day for up to three days, because Meta itself asks for 24

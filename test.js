@@ -11096,6 +11096,53 @@ test('no top-level name is declared in two frontend scripts', () => {
     'a name declared in two files means the later script silently replaces the earlier one');
 });
 
+// The browser's half of D4 (the 2026-10 retries design). ui.jsx is a classic
+// script with JSX in it, so the date block is fenced with <ist-dates> markers
+// and evaluated here as plain JS — the same text the browser runs.
+test('the browser says today / tomorrow / a date, in IST, and agrees with the server', () => {
+  const src = fsx.readFileSync(pathx.join(__dirname, 'public', 'ui.jsx'), 'utf8');
+  const block = /\/\/ <ist-dates>\n([\s\S]*?)\/\/ <\/ist-dates>/.exec(src);
+  assert.ok(block, 'ui.jsx must keep its date helpers inside the <ist-dates> fence this test reads');
+  const { whenIST, stampIST } = new Function(`${block[1]}; return { whenIST, stampIST };`)();
+  const { istDateTime } = require('./server');
+  const at = Date.UTC(2026, 9, 21, 8, 25);                       // Wed 21 Oct, 1:55 pm IST
+  for (const t of [at, Date.UTC(2026, 9, 21, 18, 35), Date.UTC(2027, 0, 1, 6, 30)]) {
+    assert.equal(stampIST(t), istDateTime(t), 'the screen and the server must name a moment the same way');
+  }
+  // 23:50 IST on the 20th is 18:20 UTC — still the 20th in UTC, but in IST the
+  // 21st 13:55 is "tomorrow", and 00:10 IST on the 21st is already "today".
+  assert.equal(whenIST(at, Date.UTC(2026, 9, 20, 18, 20)), 'tomorrow, 1:55 pm',
+    'a 131049 retry a day out has to say tomorrow — a bare time read as overdue, and the owner pressed Stop');
+  assert.equal(whenIST(at, Date.UTC(2026, 9, 20, 18, 40)), 'today, 1:55 pm',
+    'IST midnight is 18:30 UTC: ten minutes past it, the same instant is today');
+  assert.equal(whenIST(at, Date.UTC(2026, 9, 18, 6, 0)), 'Wed 21 Oct, 1:55 pm', 'further out, the date itself');
+  const saved = process.env.TZ;
+  try {
+    process.env.TZ = 'America/New_York';
+    assert.equal(whenIST(at, Date.UTC(2026, 9, 21, 2, 0)), 'today, 1:55 pm',
+      'a browser in another zone still shows IST — the zone the operator, the dealers and the server log live in');
+  } finally { if (saved === undefined) delete process.env.TZ; else process.env.TZ = saved; }
+});
+
+// No build step means a syntax error in one view is found by the operator, as a
+// blank app. The vendored Babel is the one the browser runs; a child process,
+// because it wants a window global this process must not grow.
+test('every frontend script compiles under the vendored Babel', () => {
+  const script = `
+    global.window = global; global.self = global; global.navigator = { userAgent: 'node' };
+    const fs = require('fs'), path = require('path'), root = ${JSON.stringify(__dirname)};
+    const Babel = require(path.join(root, 'public/vendor/babel.min.js'));
+    const html = fs.readFileSync(path.join(root, 'public/index.html'), 'utf8');
+    const bad = [];
+    for (const f of [...html.matchAll(/src="\\/([^"]+\\.jsx)"/g)].map(m => m[1])) {
+      try { Babel.transform(fs.readFileSync(path.join(root, 'public', f), 'utf8'), { presets: ['react'] }); }
+      catch (e) { bad.push(f + ': ' + e.message.split('\\n')[0]); }
+    }
+    process.stdout.write(JSON.stringify(bad));`;
+  const out = require('child_process').execFileSync(process.execPath, ['-e', script], { encoding: 'utf8' });
+  assert.deepEqual(JSON.parse(out), [], 'a script that does not compile blanks the whole dashboard');
+});
+
 Promise.all(pending).then(() => {
   console.log(`\n${passed} passed${process.exitCode ? ', SOME FAILED' : ''}\n`);
 });
