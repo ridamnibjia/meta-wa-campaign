@@ -545,8 +545,13 @@ async function headerComponent(assetId, { force = false } = {}) {
 // the moment the webhook returns.
 const INBOUND_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
+// message_type rides along with message_at because a download is named for the
+// message it came with (lib/filerisk downloadName): WhatsApp gives only a
+// document a filename, and the mime cannot say "sticker" — a sticker is
+// image/webp like any other webp. Read here, in the one query every caller
+// already makes, rather than as a second query in the route.
 const inboundRow = db.prepare(`
-  SELECT md.*, m.at AS message_at
+  SELECT md.*, m.at AS message_at, m.type AS message_type
     FROM media md JOIN messages m ON m.wamid = md.wamid
    WHERE md.media_id = ?
 `);

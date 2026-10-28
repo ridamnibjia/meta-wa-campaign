@@ -24,6 +24,7 @@ const { FILES, MEDIA_DIR, UPLOAD_DIR, MEDIA_LIMITS } = require('../config');
 const { db }  = require('../lib/db');
 const { log } = require('../state');
 const { getAsset, deleteAsset, assetPath, discardInbound, inboundPath } = require('./media');
+const { knownExt } = require('../lib/filerisk');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -246,8 +247,13 @@ function renameAsset(id, filename) {
     return { ok: false, error: 'A file name cannot contain slashes or control characters.' };
   }
 
-  renameRow.run(name, asset.id);
-  log('info', `Renamed asset ${asset.id}: "${asset.filename}" → "${name}"`);
+  // The same string is the document filename every recipient's phone saves, so
+  // a rename that leaves the extension out keeps the old one. Without it,
+  // "Price list Oct" went to the whole list as a file nothing would open.
+  const named = knownExt(name) ? name : name.replace(/\.+$/, '') + knownExt(asset.filename);
+
+  renameRow.run(named, asset.id);
+  log('info', `Renamed asset ${asset.id}: "${asset.filename}" → "${named}"`);
   return { ok: true, asset: getAsset(asset.id) };
 }
 

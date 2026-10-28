@@ -1,11 +1,12 @@
 'use strict';
 const express = require('express');
 const fs      = require('fs');
+const { pipeline } = require('stream');
 const multer  = require('multer');
 const { MEDIA_KINDS, saveUpload, listAssets, getAsset, assetPath,
         getInbound, inboundPath, saveInbound, rescanIfNeeded,
         keepInbound, discardInbound, deleteAsset } = require('../services/media');
-const { effectiveRisk } = require('../lib/filerisk');
+const { effectiveRisk, downloadName } = require('../lib/filerisk');
 const storage = require('../services/storage');
 const { sweepMedia } = require('../services/retention');
 const { log } = require('../state');
@@ -82,6 +83,35 @@ router.delete('/media/:id', (req, res) => {
 });
 
 
+// Content-Disposition with a non-ASCII filename is only portable through
+// RFC 5987's filename*= form. The plain filename= stays as a fallback for
+// anything that predates it, stripped to ASCII so a quote or a backslash in a
+// customer's filename cannot break out of the header.
+// encodeURIComponent leaves !'()* alone, and none of those are attr-char in
+// RFC 5987's ext-value grammar — an apostrophe in particular is the delimiter,
+// so a filename containing one would split the header. Percent-encode them too.
+//
+// Both file routes below name through this. A percent-escape inside the QUOTED
+// filename= is decoded by some browsers and saved literally by others (RFC 6266
+// calls it non-interoperable): the asset route used to put them there, and
+// "Price list.pdf" saved as "Price%20list.pdf".
+const rfc5987 = s => encodeURIComponent(s).replace(/['()!*]/g,
+  c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+
+const disposition = (kind, name) => {
+  const ascii = String(name).replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+  return `${kind}; filename="${ascii}"; filename*=UTF-8''${rfc5987(String(name))}`;
+};
+
+// pipeline(), not .pipe(). The file can vanish between a route's existsSync
+// and this open — the hourly sweep, a Discard — and a read stream's 'error'
+// with nobody listening is an uncaught exception: it took the whole server
+// down, campaign and webhooks included, over one download. A client closing
+// the tab mid-file is routine and not worth a log line.
+const streamFile = (file, res) => pipeline(fs.createReadStream(file), res, err => {
+  if (err && err.code !== 'ERR_STREAM_PREMATURE_CLOSE') log('warn', `A file download failed part-way — ${err.message}`);
+});
+
 // Streamed from disk behind the same auth as everything else, rather than
 // mounted statically: a static mount would make every uploaded file readable by
 // anyone who could guess a hash, and these are customer-facing documents.
@@ -100,8 +130,8 @@ router.get('/media/asset/:id', (req, res) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
   // inline, not attachment: the composer previews images in an <img>.
-  res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(asset.filename)}"`);
-  fs.createReadStream(file).pipe(res);
+  res.setHeader('Content-Disposition', disposition('inline', asset.filename));
+  streamFile(file, res);
 });
 
 // ── Inbound: what a customer sent us ───────────────────────────────────────────
@@ -161,21 +191,6 @@ router.delete('/media/inbound/:mediaId', (req, res) => {
   const r = discardInbound(req.params.mediaId);
   res.status(r.ok ? 200 : 400).json(r);
 });
-
-// Content-Disposition with a non-ASCII filename is only portable through
-// RFC 5987's filename*= form. The plain filename= stays as a fallback for
-// anything that predates it, stripped to ASCII so a quote or a backslash in a
-// customer's filename cannot break out of the header.
-// encodeURIComponent leaves !'()* alone, and none of those are attr-char in
-// RFC 5987's ext-value grammar — an apostrophe in particular is the delimiter,
-// so a filename containing one would split the header. Percent-encode them too.
-const rfc5987 = s => encodeURIComponent(s).replace(/['()!*]/g,
-  c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
-
-const disposition = (kind, name) => {
-  const ascii = String(name).replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
-  return `${kind}; filename="${ascii}"; filename*=UTF-8''${rfc5987(String(name))}`;
-};
 
 router.get('/media/inbound/:mediaId', async (req, res) => {
   let row = getInbound(req.params.mediaId);
@@ -238,8 +253,14 @@ router.get('/media/inbound/:mediaId', async (req, res) => {
   // The backstop: even if a script-capable type ever reaches this line, a
   // sandboxed response with no permitted sources cannot execute anything.
   res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
-  res.setHeader('Content-Disposition', disposition(inline ? 'inline' : 'attachment', row.filename || row.media_id));
-  fs.createReadStream(file).pipe(res);
+  // Named for the operator's disk. WhatsApp gives only a document a filename,
+  // and the media id this used to fall back to is a bare number with no
+  // extension, which nothing on their machine would open. The name decides
+  // nothing above: the type, nosniff and the sandbox are fixed without it.
+  const name = downloadName({ filename: row.filename, mime: row.mime_type,
+                              type: row.message_type, at: row.message_at });
+  res.setHeader('Content-Disposition', disposition(inline ? 'inline' : 'attachment', name));
+  streamFile(file, res);
 });
 
 module.exports = router;
