@@ -11,6 +11,7 @@ const { normalizePhone } = require('../lib/phone');
 const { validateTemplate, adoptTemplate, renderBody } = require('../services/templates');
 const { fetchAccountInfo } = require('../services/graph');
 const { skipDisposition, explainError } = require('../lib/errors');
+const { istDateTime } = require('../lib/schedule');
 const {
   sendTemplate, missingParams, startLoop, saveCampaignNow, clearCampaignFile,
   campaignBlocker, campaignActive, suppressIfPermanent, USER_PAUSE,
@@ -247,9 +248,6 @@ router.post('/reset',  (req, res) => {
 // guessing on the operator's behalf — a wrong "retry these" is a list of people
 // you message again for no reason, and a wrong "give up on these" is customers
 // you quietly stop talking to.
-const timeIST = ms => new Date(ms).toLocaleTimeString('en-IN',
-  { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' });
-
 // One plain sentence per contact: how many times we tried, what came back, and
 // what it means. Composed here rather than in the browser so the log, the API
 // and the screen cannot end up telling three versions of the same story.
@@ -271,7 +269,7 @@ function detailFor(r, active) {
   const meaning = explainError(r.error_code)
     || `Meta returned code ${r.error_code ?? 'none'}, which this app has no description for. Look it up in Meta's error reference before deciding what to do.`;
   const tried = r.skipped_reason !== 'retry' ? `Tried ${(r.attempts || 0) + 1}×`
-    : active ? `Tried ${r.attempts || 1}× so far, next attempt ${r.retry_after ? timeIST(r.retry_after) : 'shortly'}`
+    : active ? `Tried ${r.attempts || 1}× so far, next attempt ${r.retry_after ? istDateTime(r.retry_after) : 'shortly'}`
     : `Tried ${r.attempts || 1}×, then the campaign was stopped before the next attempt`;
   // A full stop, not a third dash: `meaning` already carries a "what — what to
   // do" dash of its own, and three in one line stops being a sentence.

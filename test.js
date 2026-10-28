@@ -4479,8 +4479,9 @@ console.log('\nrun_recipients — retrying a moment-based failure');
     return { rung: M.WARMUP_PLAN[k], day: k + 1,
              remove: () => wamids.forEach(w => db.prepare('DELETE FROM messages WHERE wamid = ?').run(w)) };
   };
-  const istClock = ms => new Date(ms).toLocaleTimeString('en-IN',
-    { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' });
+  // The server's own formatter: every time it names carries a date now (D4), so
+  // a test that rebuilt the old bare clock would pin the bug, not the sentence.
+  const istClock = ms => M.istDateTime(ms);
 
   testAsync('at the warm-up ceiling the loop parks, and says when a seat leaves the last 24 hours', async () => {
     let sends = 0;
@@ -9839,8 +9840,7 @@ console.log('\na Reset that lands mid-send');
         'the operator is told which limit stopped the run');
       const until = h.M.senderThrottleUntil(run);
       assert.ok(until > Date.now(), 'the deadline is the queue\'s own 131048 rung');
-      assert.ok(S.pauseReason.includes(new Date(until).toLocaleTimeString('en-IN',
-        { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' })), 'and until when, in IST');
+      assert.ok(S.pauseReason.includes(h.M.istDateTime(until)), 'and until when, in IST, with its date');
       assert.equal(sends, 1, 'a sender-level throttle fails every send — the next contacts must not be burned');
       assert.equal(h.row(run, p[1]).attempted_at, null, 'the next contact has not been touched');
 
@@ -10583,6 +10583,37 @@ test('the tracked backup scripts and the README that documents them carry no hos
   assert.doesNotMatch(read('scripts/backup.sh') + read('scripts/wa-backup.service') + read('README.md'), /\/home\/[a-z]/,
     'a real hosting username in a public repo is exactly what docs/ is gitignored for');
 });
+
+// ── Campaign retries: honest status, real dates, final Stop ────────────────────
+// docs: the 2026-10 design. The owner read "next attempt 01:55 pm" — which meant
+// TOMORROW — as an overdue retry, pressed Stop to unstick it, and 72 people sat
+// on the screen as "retrying" for a month. Every test below is one of the ways
+// the screen could tell that story badly.
+console.log('\ncampaign retries — dates, Stop, Reset, the finish');
+{
+  const M = require('./server');
+  // A fixed instant: Wed 21 Oct 2026, 13:55 IST = 08:25 UTC.
+  const WED_1355 = Date.UTC(2026, 9, 21, 8, 25);
+
+  test('every server-side time carries an absolute IST date, never a relative word', () => {
+    assert.equal(M.istDateTime(WED_1355), 'Wed 21 Oct, 1:55 pm',
+      'a retry a day out must say WHICH day — a bare "01:55 pm" that meant tomorrow read as overdue, and the owner pressed Stop');
+    assert.equal(M.istDateTime(Date.UTC(2026, 9, 21, 18, 35)), 'Thu 22 Oct, 12:05 am',
+      'IST crosses midnight five and a half hours before UTC does — the date is IST\'s, not the server\'s');
+    assert.equal(M.istDateTime(Date.UTC(2026, 9, 21, 6, 30)), 'Wed 21 Oct, 12:00 pm', 'noon is pm');
+    assert.doesNotMatch(M.istDateTime(Date.now() + 3600000), /today|tomorrow/i,
+      'these strings are stored and logged, and a relative word is wrong the moment the clock crosses midnight');
+  });
+
+  test('the server date does not depend on the host\'s time zone', () => {
+    const saved = process.env.TZ;
+    try {
+      process.env.TZ = 'America/Los_Angeles';
+      assert.equal(M.istDateTime(WED_1355), 'Wed 21 Oct, 1:55 pm',
+        'a host in another zone must still name the IST moment the operator lives in');
+    } finally { if (saved === undefined) delete process.env.TZ; else process.env.TZ = saved; }
+  });
+}
 
 // ── Frontend scripts share one global scope ──────────────────────────────────
 console.log('\nfrontend — global scope');

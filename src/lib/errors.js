@@ -208,5 +208,78 @@ const haltsCampaign = code => HALT.has(Number(code));
 const SENDER_LEVEL = new Set([131048]);
 const isSenderLevel = code => SENDER_LEVEL.has(Number(code));
 
+// ── The retry ladders ──────────────────────────────────────────────────────────
+// Here, beside RETRY, rather than in services/campaign.js where they are walked:
+// they are pure data, and two modules have to read the same rungs — the loop
+// that schedules them and the finish estimate that projects them
+// (services/messages.js), which services/campaign.js imports through status.js
+// and so could not import back.
+//
+// One DNS blip while sending to contact #340 used to drop that person from the
+// run permanently, and the only way to reach them again was re-uploading the CSV
+// — which opens a new run and messages everyone a second time. That is the leak
+// this closes.
+//
+// The DEFAULT ladder: five waits of three hours, so six attempts in total, for
+// failures that really are about the moment — a network blip, a Meta fault, a
+// throughput limit. Any deadline landing in the night is pushed to 08:00 IST by
+// lib/schedule.js:deferIfQuiet.
+//
+// WHICH failures come back here is lib/errors.js:skipDisposition, not a list
+// kept here. A code has to be named 'retry' there to get a second attempt.
+const RETRY_BACKOFF_MS = [3, 3, 3, 3, 3].map(h => h * 3600000);
+
+// Per-code ladders, for the failures whose clock is not ours.
+//
+// 131049 is Meta's per-user marketing cap: a ROLLING per-person window counted
+// across every business that messages that person. It used to walk the default
+// ladder — five retries inside fifteen hours — and Meta's own per-user-limits
+// page says two things that make that actively harmful: wait AT LEAST 24 hours
+// before resending, and repeated resends inside a 24-hour window can extend the
+// block by up to another 24 hours. So these rungs are a day apart, which is
+// also the industry norm (WATI retries every 24h for up to 7 days; Gallabox
+// 24h/12h/12h; WANotifier and QuickReply 3×24h — QuickReply reports recovering
+// about half of initially-refused sends this way).
+//
+// No ladder reaches zero on 131049: the cap belongs to the recipient, not to
+// the attempt. Reaching a capped person reliably means the 24-hour service
+// window — a template that invites a reply, then a free-form send — which is
+// what services/inbox.js sendMedia exists for.
+//
+// 131048 is the sender-level spam throttle: it lifts on its own, on a scale of
+// hours, and hammering it feeds the very signal that raised it. Because it is
+// about the NUMBER, the loop also parks on these rungs (senderThrottleUntil in
+// campaignLoop) — so they are how long the whole run waits, not just one row.
+const RETRY_LADDERS = {
+  131049: [24, 24, 24].map(h => h * 3600000),
+  131048: [4, 12, 24].map(h => h * 3600000),
+};
+
+// One place answers "how long until this code's next go" for BOTH entrances —
+// the send response and the failure webhook — so they cannot walk two ladders.
+const backoffFor = code => RETRY_LADDERS[Number(code)] || RETRY_BACKOFF_MS;
+
+// The ceiling over every ladder a contact climbs in one run: the default five
+// plus 131049's three. Each code's rung count restarts when a different code
+// interrupts it, so a contact whose sends alternate between a network blip and
+// a 131049 refusal never finishes either ladder — without a cap on the TOTAL
+// they would be retried, and billed, forever.
+const MAX_RETRIES_TOTAL = 8;
+
+// A contact's position on the ladder for THIS code, asked by both entrances so
+// they cannot disagree about which rung someone is on. `attempts` is the total —
+// what the report shows as "tried N×" — and never resets; `ladder_attempts` is
+// the rung of `ladder_code`'s ladder, so a contact who burned three network
+// blips still gets all three of 131049's day-spaced rungs. Number() on both
+// sides because a code can come back from SQL or a webhook as text; the null
+// check because Number(null) is 0, and a fresh row must not match code 0.
+function ladderPosition(row, code) {
+  const ladder = backoffFor(code);
+  const made = row.ladder_code != null && Number(row.ladder_code) === Number(code)
+    ? (row.ladder_attempts || 0) : 0;
+  return { ladder, made, exhausted: made >= ladder.length || (row.attempts || 0) >= MAX_RETRIES_TOTAL };
+}
+
 module.exports = { META_ERRORS, explainError, skipDisposition, SKIP_DISPOSITIONS, haltsCampaign,
-                   SENDER_LEVEL, isSenderLevel, disableReasonFor };
+                   SENDER_LEVEL, isSenderLevel, disableReasonFor,
+                   RETRY_BACKOFF_MS, RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition };
