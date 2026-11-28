@@ -77,6 +77,18 @@ const isStop = code => STOP.has(Number(code));
 // is latched shut until the mirror writes again, or re-sending would loop:
 // accept, refuse, re-queue, accept… for the rest of the window.
 const LATCH = new Set([131047, 131026, 131021]);
+// Arriving by webhook, every OTHER stop code — billing, account, the spam or
+// rate throttle — pauses the whole queue for a while instead. Nothing latches
+// those, so without a pause the next tick would send, Meta would accept and
+// refuse again, and the loop would run all window long (and push real
+// campaign failures out of the 50-entry failure log).
+const RATE = new Set([131056, 130429]);
+const pauseFor = code => (RATE.has(Number(code)) ? 2 : 15) * 60 * 1000;
+
+// Out of tries, the "could not be forwarded" notice gets this many tries of its
+// own before the row is given up on — a Graph outage that outlasted the four
+// tries is likely to fail the first notice too.
+const NOTICE_TRIES = 2;
 
 const insertForward = db.prepare('INSERT OR IGNORE INTO forwards (wamid, queued_at) VALUES (?, ?)');
 // Oldest first, among those not backing off. A row backing off lets the ones
@@ -138,6 +150,12 @@ let refusedWindow = null;      // { to, at }
 // Why the drain last stopped without sending, for the Settings card. Cleared
 // by the next accepted send or a settings change.
 let stopped = null;            // { error, at }
+// A queue-wide pause set by a late refusal that is about the account or a rate
+// limit (see RATE above). Until it passes, nothing is sent.
+let pausedUntil = 0;
+// Audio/sticker forwards whose "From …" header already went: a retry after a
+// STOP sends only the file. In memory — a restart costs one repeated header.
+const headerSent = new Set();
 let reminderError = null;
 // Sends Meta accepted whose markSent failed (disk full). Never re-sent by this
 // process; re-marked on the next pass.
@@ -298,8 +316,14 @@ async function forwardMedia(m, msg, head, lastTry) {
     // Audio and stickers carry no caption, so who sent it goes first as text.
     // ponytail: a failure between the two sends repeats the header on the
     // retry. Worth a two-phase row only if it is ever seen.
-    const h = await sendText(`${head}\n\n${label} ↓`);
-    if (!h.ok) return h;
+    if (!headerSent.has(msg.wamid)) {
+      const h = await sendText(`${head}\n\n${label} ↓`);
+      if (!h.ok) return h;
+      headerSent.add(msg.wamid);
+      // Matches no forward row (only the file's wamid is kept), but a held
+      // 131047 for it must still latch the window.
+      if (h.failure) onDeliveryFailure(h.failure);
+    }
     return sendToMirror({ type, [type]: { id: up.mediaId } }, { type, body: recordBody });
   };
   const r = await send();
@@ -315,7 +339,7 @@ async function forwardOne(row) {
   const head = header(msg);
   const lastTry = row.attempts + 1 >= MAX_ATTEMPTS;
 
-  if (MEDIA_TYPES.includes(msg.type)) return forwardMedia(m, msg, head, lastTry);
+  if (MEDIA_TYPES.includes(msg.type)) return forwardMedia(m, { ...msg, wamid: row.wamid }, head, lastTry);
 
   if (msg.type === 'location' && m.location) {
     const l = m.location;
@@ -386,6 +410,7 @@ const live = () => S.config.forwardEnabled && S.config.forwardTo && CFG.accessTo
 // remembered, so this process never sends it again, and re-marked next pass.
 function recordSent(rowWamid, r) {
   const at = Date.now();
+  headerSent.delete(rowWamid);
   try { markSent.run(at, r.wamid, r.note ?? null, rowWamid); acceptedUnmarked.delete(rowWamid); }
   catch (e) {
     acceptedUnmarked.set(rowWamid, { at, wamid: r.wamid, note: r.note ?? null });
@@ -401,30 +426,44 @@ async function work() {
     try { markSent.run(r.at, r.wamid, r.note, rowWamid); acceptedUnmarked.delete(rowWamid); }
     catch { return; }
   }
+  if (pausedUntil && Date.now() < pausedUntil) return;
+  pausedUntil = 0;
   await maybeRemind();
   for (;;) {
-    // Re-read every row: an operator can switch it off mid-drain.
-    if (!live() || !windowState().open) return;
+    // Re-read every row: an operator can switch it off mid-drain. A late
+    // refusal may have paused the queue while this pass was sending.
+    if (!live() || !windowState().open || pausedUntil) return;
     const row = nextForwardQ.get(Date.now());
     if (!row) return;
 
     // Out of tries. One plain-text notice still goes, so the mirror learns a
     // dealer wrote even when the message itself would not go: a give-up the
     // mirror never hears about is the silent loss this module exists to stop.
+    // The notice has NOTICE_TRIES of its own, charged and backed off like any
+    // other try; a late refusal of it is bounded by the same count.
     if (row.attempts >= MAX_ATTEMPTS) {
       const msg = getMessage.get(row.wamid);
       const who = msg ? senderOf(msg.wa_id) : 'an unknown sender';
-      const n = msg ? await sendText(`${header(msg)}\n\n[${LABEL[msg.type] || 'Message'}] could not be forwarded after `
-        + `${row.attempts} tries. Open the dashboard inbox to read it.`) : { ok: false };
-      if (n.ok) {
-        stopped = null;
-        if (!recordSent(row.wamid, { ...n, note: `Sent as a notice after ${row.attempts} failed tries` })) return;
-        log('warn', `Forwarding: a message from ${who} would not go after ${row.attempts} tries — sent a notice instead`);
+      if (!msg || row.attempts >= MAX_ATTEMPTS + NOTICE_TRIES) {
+        giveUp.run(Date.now(), row.wamid);
+        log('error', `Forwarding gave up on a message from ${who} — open the inbox to read it.`);
         continue;
       }
-      if (n.stop) { stopped = { error: n.error, at: Date.now() }; return; }
-      giveUp.run(Date.now(), row.wamid);
-      log('error', `Forwarding gave up on a message from ${who} after ${row.attempts} tries — open the inbox to read it.`);
+      const n = await sendText(`${header(msg)}\n\n[${LABEL[msg.type] || 'Message'}] could not be forwarded after `
+        + `${MAX_ATTEMPTS} tries. Open the dashboard inbox to read it.`);
+      if (n.ok) {
+        if (!pausedUntil) stopped = null;
+        if (!recordSent(row.wamid, { ...n, note: `Sent as a notice after ${MAX_ATTEMPTS} failed tries` })) return;
+        log('warn', `Forwarding: a message from ${who} would not go after ${MAX_ATTEMPTS} tries — sent a notice instead`);
+        if (n.failure) onDeliveryFailure(n.failure);
+        continue;
+      }
+      if (n.stop) {
+        if (stopped?.error !== n.error) log('warn', `Forwarding paused — ${n.error}. Trying again every minute.`);
+        stopped = { error: n.error, at: Date.now() };
+        return;
+      }
+      chargeAttempt.run(`Notice failed — ${n.error}`, Date.now(), row.wamid);
       continue;
     }
 
@@ -440,7 +479,7 @@ async function work() {
     }
 
     if (r.ok) {
-      stopped = null;
+      if (!pausedUntil) stopped = null;
       if (!recordSent(row.wamid, r)) return;
       if (r.note) log('warn', `Forwarding: ${r.note}`);
       if (r.failure) onDeliveryFailure(r.failure);
@@ -477,12 +516,19 @@ async function work() {
 // Never kicks: re-sending into the fault that just refused it is the loop.
 function onDeliveryFailure({ wamid, waId, code }) {
   const c = Number(code);
-  if (waId && waId === S.config.forwardTo && LATCH.has(c)) latchRefused(sentAtQ.get(wamid)?.at ?? Date.now());
+  const toMirror = waId && waId === S.config.forwardTo;
+  if (toMirror && LATCH.has(c)) latchRefused(sentAtQ.get(wamid)?.at ?? Date.now());
+  // Any other stop code about the mirror pauses the queue, and says so on the
+  // card — the window may be open and still nothing will land.
+  if (toMirror && isStop(c) && !LATCH.has(c)) {
+    pausedUntil = Date.now() + pauseFor(c);
+    stopped = { error: `Meta refused a forward after accepting it [${c}] — pausing until ${istDateTime(pausedUntil)}`, at: Date.now() };
+  }
   if (!wamid || !bySentWamid.get(wamid)) return false;
   const why = `Meta accepted it, then refused delivery [${c}]`;
   if (isStop(c)) {
     if (repend.run(`${why} — waiting to send again`, wamid).changes) {
-      log('warn', `Forwarding: ${why} — it goes again ${LATCH.has(c) ? 'when the forwarding number next messages in' : 'shortly'}`);
+      log('warn', `Forwarding: ${why} — it goes again ${LATCH.has(c) ? 'when the forwarding number next messages in' : `after ${istDateTime(pausedUntil)}`}`);
     }
   } else if (rependCharged.run(`${why} — trying again later`, Date.now(), wamid).changes) {
     log('warn', `Forwarding: ${why} — trying again later`);
@@ -495,6 +541,7 @@ function onDeliveryFailure({ wamid, waId, code }) {
 function settingsChanged() {
   refusedWindow = null;
   stopped = null;
+  pausedUntil = 0;
   reminderError = null;
   return kick();
 }
@@ -517,6 +564,7 @@ function status(now = Date.now()) {
     // Set while the drain is stopped on a fault about the mirror, the account
     // or the network: the window may be open and still nothing is going out.
     blocked: stopped?.error ?? null,
+    pausedUntil: pausedUntil > now ? pausedUntil : null,
     pending: pendingCountQ.get().n,
     headError: headErrorQ.get()?.error ?? null,
     lastSentAt: lastSentQ.get()?.at ?? null,
@@ -536,5 +584,5 @@ function startForwarding() {
 
 module.exports = {
   enqueue, kick, windowState, status, onDeliveryFailure, settingsChanged, startForwarding, parseRemindMins,
-  PACE, MAX_ATTEMPTS, BACKOFF_MS, REMIND_MAX_MINS, SKIP_TYPES,
+  PACE, MAX_ATTEMPTS, NOTICE_TRIES, BACKOFF_MS, REMIND_MAX_MINS, SKIP_TYPES,
 };

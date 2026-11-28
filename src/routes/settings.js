@@ -142,6 +142,11 @@ router.post('/config', (req, res) => {
     // The moment it went from off to on: a redelivered message older than
     // this is history and is not forwarded (services/forward.js:enqueue).
     if (fwd.forwardEnabled && !S.config.forwardEnabled) fwd.forwardEnabledAt = Date.now();
+    // Only a new number or a flipped switch is a fresh start: re-saving the
+    // same settings must not lift a window Meta just refused, which would
+    // spend a probe send to be told the same thing.
+    const fresh = ('forwardTo' in fwd && fwd.forwardTo !== S.config.forwardTo)
+      || ('forwardEnabled' in fwd && fwd.forwardEnabled !== S.config.forwardEnabled);
     Object.assign(S.config, fwd);
     log('info', S.config.forwardEnabled
       ? `Forwarding ON — every new inbound message is copied to +${S.config.forwardTo}`
@@ -149,7 +154,7 @@ router.post('/config', (req, res) => {
       : 'Forwarding OFF — new inbound messages are not copied');
     // A number or a switch just changed: a fresh start for the window latch
     // and the stop reason, and anything waiting may now be sendable.
-    forward.settingsChanged();
+    if (fresh) forward.settingsChanged(); else forward.kick();
   }
 
   // Boolean, checked by type: a checkbox posts true or false and nothing else

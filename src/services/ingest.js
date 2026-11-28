@@ -161,7 +161,14 @@ function processEnvelope(body) {
         // Both sides are idempotent — the transition guard here, the wamid
         // guard in the UPDATE — which is what keeps Replay safe to press twice.
         const failure = applyStatus(status);
-        if (failure) { handleDeliveryFailure(failure); forward.onDeliveryFailure(failure); failedTransition = true; }
+        if (failure) {
+          // A refused FORWARD is not a campaign fact: handleDeliveryFailure
+          // would switch the forwarding number off as a contact on a 131026 —
+          // the owner's own phone, silently "unreachable" in every campaign.
+          if (!(failure.runId == null && failure.waId === S.config.forwardTo)) handleDeliveryFailure(failure);
+          forward.onDeliveryFailure(failure);
+          failedTransition = true;
+        }
         changed = true;
       }
     }

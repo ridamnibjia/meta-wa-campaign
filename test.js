@@ -11758,8 +11758,13 @@ console.log('\nforwarding');
     try {
       const a = txt(DEALER, 'anything');
       processEnvelope(envOf([a]));
-      for (let i = 0; i <= F.MAX_ATTEMPTS; i++) { dueNow(); await F.kick(); }
-      assert.ok(rowOf(a.id).gave_up_at, 'given up');
+      for (let i = 0; i < F.MAX_ATTEMPTS + F.NOTICE_TRIES; i++) { dueNow(); await F.kick(); }
+      assert.equal(rowOf(a.id).gave_up_at, null, 'the notice gets tries of its own — an outage that beat four tries likely fails the first notice too');
+      dueNow(); await F.kick();
+      assert.ok(rowOf(a.id).gave_up_at, 'given up once the notice is out of tries too');
+      const sends = g.sent.length;
+      dueNow(); await F.kick();
+      assert.equal(g.sent.length, sends, 'a given-up row is never sent again');
       const gu = F.status().gaveUp;
       assert.equal(gu.length, 1);
       assert.equal(gu[0].waId, DEALER, 'the card names who wrote, so the operator can find it');
@@ -11797,13 +11802,49 @@ console.log('\nforwarding');
       assert.equal(g.sent.length, 1, 're-sending into the limit that just refused it is a loop, not a retry');
       assert.equal(rowOf(a.id).attempts, 0, 'a rate limit is not the message\'s fault');
       await F.kick();
-      assert.equal(g.sent.length, 2, 'the next tick sends it');
+      assert.equal(g.sent.length, 1, 'the queue is paused for a while — the next tick must not walk back into it');
+      assert.match(F.status().blocked, /131056/, 'and the card says why nothing is going out');
+      assert.ok(F.status().pausedUntil > Date.now());
+      F.settingsChanged();   // (stands in for the pause running out)
+      await F.kick();
+      assert.equal(g.sent.length, 2, 'after the pause it goes');
 
       processEnvelope(statusEnv([{ id: rowOf(a.id).sent_wamid, status: 'failed', timestamp: tsOf(Date.now()), recipient_id: MIRROR,
         errors: [{ code: 131026, title: 'Message undeliverable' }] }]));
       await F.kick();
       assert.equal(g.sent.length, 2, '131026 by webhook latches like 131047 — no accept-refuse loop');
       assert.equal(F.status().window.refused, true);
+    } finally { g.restore(); off(); }
+  });
+
+  testAsync('a late billing refusal pauses the whole queue and shows it, instead of re-sending every minute', async () => {
+    fresh(); openWindow();
+    const g = graph();
+    try {
+      const a = txt(DEALER, 'one'), b = txt(DEALER, 'two');
+      processEnvelope(envOf([a]));
+      await F.kick();
+      processEnvelope(statusEnv([{ id: rowOf(a.id).sent_wamid, status: 'failed', timestamp: tsOf(Date.now()), recipient_id: MIRROR,
+        errors: [{ code: 131042, title: 'Business eligibility payment issue' }] }]));
+      processEnvelope(envOf([b]));
+      await F.kick(); await F.kick();
+      assert.equal(g.sent.length, 1, 'neither the refused forward nor the next one is sent into a billing fault');
+      assert.equal(rowOf(a.id).attempts, 0, 'billing is not the message\'s fault');
+      assert.match(F.status().blocked, /131042/);
+    } finally { g.restore(); off(); }
+  });
+
+  testAsync('a refused forward never switches the forwarding number off as a campaign contact', async () => {
+    fresh(); openWindow();
+    const g = graph();
+    try {
+      const a = txt(DEALER, 'x');
+      processEnvelope(envOf([a]));
+      await F.kick();
+      processEnvelope(statusEnv([{ id: rowOf(a.id).sent_wamid, status: 'failed', timestamp: tsOf(Date.now()), recipient_id: MIRROR,
+        errors: [{ code: 131026, title: 'Message undeliverable' }] }]));
+      assert.equal(contacts.isDisabled(MIRROR), false,
+        'the owner\'s own phone must not turn up "unreachable" in every future campaign because a forward bounced');
     } finally { g.restore(); off(); }
   });
 

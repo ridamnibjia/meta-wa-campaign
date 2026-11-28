@@ -960,8 +960,9 @@ Everything else, 131000 and HTTP 5xx included, is about the message: charged in
 SQL and backed off 2/10/30 minutes (`next_try_at`), and a row backing off lets
 the rows behind it go — one payload Meta always refuses must not hold every
 enquiry behind it. At `MAX_ATTEMPTS` (4) one plain-text notice still goes
-("could not be forwarded … open the inbox"); only if THAT cannot go is the row
-given up on, and the card lists who wrote. A throw inside one forward is
+("could not be forwarded … open the inbox"), with `NOTICE_TRIES` (2) of its own
+— an outage that beat four tries usually fails the first notice too; only then
+is the row given up on, and the card lists who wrote. A throw inside one forward is
 charged the same way, never left to poison the head of the queue.
 
 **A late refusal never leaves a forward "sent".** `onDeliveryFailure` (fed by
@@ -971,8 +972,22 @@ re-pends the row, guarded on `sent_wamid` so redeliveries do nothing: STOP
 codes uncharged, anything else charged. It never kicks — re-sending into the
 fault that just refused it is an accept-refuse loop. `LATCH` codes (131047,
 131026, 131021) additionally latch the window shut until a NEWER message from
-the mirror (or a settings change); a refusal about a send made before the
-mirror's latest message is about a replaced window and latches nothing.
+the mirror (or a new number / flipped switch — re-saving the same settings
+lifts nothing); a refusal about a send made before the mirror's latest message
+is about a replaced window and latches nothing. Every OTHER stop code arriving
+late (billing, account, throttles) pauses the whole queue — 2 min for a rate
+limit, 15 otherwise — and sets the card's "not forwarding" line; nothing
+latches those, so without the pause each tick re-sent into the fault.
+
+**A refused forward is not a campaign fact.** `ingest.js` skips
+`handleDeliveryFailure` for a failure with `run_id` NULL addressed to the
+forwarding number: its `permanent` branch would `disable()` the owner's own
+phone on a 131026, and it would then read "unreachable" in every campaign.
+
+**Switching off keeps the queue.** Rows queued while forwarding was on are
+enquiries nobody has seen yet; switching back on sends them (each carries the
+time it was written). `forwardEnabledAt` only keeps out messages that arrived
+while it was off.
 
 **The worker is single-flight.** `kick()` while a pass runs asks for one more
 pass rather than starting a second worker, which would read the same head row
