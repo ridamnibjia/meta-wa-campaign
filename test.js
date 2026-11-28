@@ -11971,7 +11971,10 @@ console.log('\nforwarding');
       assert.match(last.image.id, /^up-/, 'sent with the NEW media id');
       assert.match(last.image.caption, /^From Asha \(\+919000000001\)/);
       assert.match(last.image.caption, /is this in stock\?/, 'the dealer\'s own caption survives');
-      assert.equal(getInbound(mid).provisional, 1, 'a forward fetch is a preview, never a Keep — it falls under the preview sweep');
+      assert.equal(getInbound(mid).path, null,
+        'the bytes existed only to be passed on — discarded at once, not left 24 h for the sweep on a small shared disk');
+      assert.equal(require('fs').readdirSync(process.env.WA_MEDIA_DIR).filter(f => f.startsWith(fcrypto.createHash('sha256').update(jpeg).digest('hex'))).length, 0,
+        'and the file is gone from MEDIA_DIR');
     } finally { g.restore(); }
 
     const ogg = Buffer.from(`OggS-${Date.now()}`);
@@ -11985,6 +11988,24 @@ console.log('\nforwarding');
       assert.deepEqual(mine.map(s => s.type), ['text', 'audio'], 'audio carries no caption, so who sent it goes first');
       assert.match(mine[0].text.body, /Voice note ↓/);
       assert.equal(g.uploads[0].type, 'audio/ogg', 'the upload carries the bare mime, not the codecs parameter');
+    } finally { g.restore(); off(); }
+  });
+
+  testAsync('a file an operator already kept is forwarded but never deleted by the forward', async () => {
+    fresh(); openWindow();
+    const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10]), Buffer.from(`KEEP-${Date.now()}`)]);
+    const g = graph({ bytes: jpeg, mime: 'image/jpeg' });
+    try {
+      const mid = uid('media'), wid = uid('in');
+      const m = { id: wid, from: DEALER, timestamp: tsOf(Date.now()), type: 'image',
+        image: { id: mid, mime_type: 'image/jpeg', sha256: sha64(jpeg) } };
+      recordInbound(m, 'Asha');
+      const saved = await saveInbound(mid);          // the operator pressed Save
+      assert.equal(saved.ok, true, saved.error);
+      processEnvelope(envOf([m]));                   // queued via the redelivery path
+      await F.kick();
+      assert.equal(g.sent.at(-1).type, 'image');
+      assert.ok(getInbound(mid).path, 'a kept file stays — the forward only removes bytes it fetched itself');
     } finally { g.restore(); off(); }
   });
 

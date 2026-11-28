@@ -949,7 +949,11 @@ uploaded; the mirror gets a text note naming sender and file. saveInbound
 answers in sentences, so only `FILE_GONE` (malware, expired at Meta, over the
 size limit) becomes a note at once; anything else — a 5xx, a scanner
 restarting, a full disk — is backed off and retried, and only the last try
-becomes a note.
+becomes a note. Bytes the forward itself downloaded are discarded the moment the
+forward is settled (`releaseBytes`), not left the preview sweep's 24 hours —
+this server is shared and small, and a burst of videos would otherwise sit on
+disk for a day. Bytes an operator's Preview or Save put there are never
+touched; the sweep remains the fallback after a restart or a give-up.
 
 **Three outcomes for a failure, and none of them is silence.** `STOP` codes —
 network, the window (131047), rate limits (131056/130429), the mirror cannot

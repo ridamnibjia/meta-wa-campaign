@@ -22,7 +22,7 @@ const { S, log, sleep } = require('../state');
 const { graphSend } = require('./graph');
 const { recordOutbound } = require('./messages');
 const { WINDOW_MS, CAPTION_LIMIT, describe } = require('./inbox');
-const { saveInbound, inboundPath, uploadMedia, insideDir } = require('./media');
+const { saveInbound, inboundPath, uploadMedia, insideDir, discardInbound } = require('./media');
 const { effectiveRisk, bareMime } = require('../lib/filerisk');
 const { istDateTime } = require('../lib/schedule');
 
@@ -156,6 +156,21 @@ let pausedUntil = 0;
 // Audio/sticker forwards whose "From …" header already went: a retry after a
 // STOP sends only the file. In memory — a restart costs one repeated header.
 const headerSent = new Set();
+// Inbound files THIS module downloaded. Their bytes exist only to be passed on,
+// so they are discarded the moment the forward is settled — not left for the
+// preview sweep's 24 hours, which a burst of videos would turn into gigabytes
+// on a small shared server. Kept while a retry may still need them. A restart
+// forgets the set, and the preview sweep is the fallback.
+const fetchedHere = new Set();
+
+// Settled = sent, or sent as a note: the bytes are no longer needed.
+// discardInbound refuses a file an operator chose to Keep, and keeps shared
+// bytes another message points at (dropBytes' sibling guard).
+function releaseBytes(mediaId) {
+  if (!mediaId || !fetchedHere.delete(mediaId)) return;
+  const r = discardInbound(mediaId);
+  if (!r.ok && !/kept on purpose/.test(r.error || '')) log('warn', `Forwarding: could not remove a forwarded file — ${r.error}`);
+}
 let reminderError = null;
 // Sends Meta accepted whose markSent failed (disk full). Never re-sent by this
 // process; re-marked on the next pass.
@@ -271,6 +286,13 @@ const FILE_GONE = /malware|no longer has this file|over this server|carried no m
 // a PROVISIONAL fetch, so the bytes fall under the preview sweep rather than
 // the 90-day retention — then uploaded to this number's /media and sent.
 async function forwardMedia(m, msg, head, lastTry) {
+  const r = await forwardMediaNow(m, msg, head, lastTry);
+  // A stop or a charged failure will be retried and can reuse the bytes.
+  if (r.ok) releaseBytes(m[msg.type]?.id);
+  return r;
+}
+
+async function forwardMediaNow(m, msg, head, lastTry) {
   const type = msg.type;
   const desc = m[type] || {};
   const label = type === 'audio' && desc.voice ? 'Voice note' : LABEL[type];
@@ -284,6 +306,8 @@ async function forwardMedia(m, msg, head, lastTry) {
   if (!desc.id) return note('WhatsApp sent no file with it');
 
   const got = await saveInbound(desc.id, { provisional: true });
+  // Not `already`: bytes an operator's Preview or Save put on disk are theirs.
+  if (got.ok && !got.already && !got.promoted) fetchedHere.add(desc.id);
   if (!got.ok) {
     if (/not configured/i.test(got.error || '')) return { ok: false, stop: true, error: got.error };
     if (FILE_GONE.test(got.error || '') || lastTry) return note(String(got.error).replace(/\.$/, ''));
