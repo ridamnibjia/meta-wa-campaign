@@ -2611,14 +2611,14 @@ test('nodeVersionOk — 22.5 and above accepted, anything below rejected', () =>
 test('the schema creates every table', () => {
   const d = openDb(':memory:');
   const names = d.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map(r => r.name);
-  assert.deepEqual(names, ['campaign_runs', 'contacts', 'csv_uploads', 'media', 'media_assets',
+  assert.deepEqual(names, ['campaign_runs', 'contacts', 'csv_uploads', 'forward_reminders', 'forwards', 'media', 'media_assets',
                            'messages', 'run_recipients', 'suppressed', 'templates', 'threads',
                            'webhook_events']);
 });
 test('the schema creates the thread and run indexes', () => {
   const d = openDb(':memory:');
   const names = d.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'idx_%' ORDER BY name").all().map(r => r.name);
-  assert.deepEqual(names, ['idx_contacts_enabled', 'idx_messages_asset', 'idx_messages_cap',
+  assert.deepEqual(names, ['idx_contacts_enabled', 'idx_forwards_pending', 'idx_forwards_sent', 'idx_messages_asset', 'idx_messages_cap',
                            'idx_messages_run', 'idx_messages_thread',
                            'idx_run_recipients_pending', 'idx_run_recipients_retry',
                            'idx_run_recipients_seq', 'idx_webhook_unprocessed']);
@@ -11583,6 +11583,446 @@ test('the browser says today / tomorrow / a date, in IST, and agrees with the se
       'a browser in another zone still shows IST — the zone the operator, the dealers and the server log live in');
   } finally { if (saved === undefined) delete process.env.TZ; else process.env.TZ = saved; }
 });
+
+// ── Forwarding to the mirror number ───────────────────────────────────────────
+// Every inbound message is copied to one person's own WhatsApp, free, inside
+// that person's 24-hour window. Driven through the real ingest path
+// (processEnvelope), the real worker and a fake Graph, so the wiring is tested
+// and not just the helpers.
+console.log('\nforwarding');
+{
+  const F = require('./src/services/forward');
+  const { processEnvelope } = require('./src/services/ingest');
+  const fcrypto = require('crypto');
+  const MIRROR = '919000000099', DEALER = '919000000001';
+  let fseq = 0;
+  const uid = p => `wamid.fwd.${p}.${Date.now()}.${++fseq}`;
+  const tsOf = at => String(Math.floor(at / 1000));
+  const envOf = (messages, name = 'Asha') => ({ object: 'whatsapp_business_account', entry: [{ changes: [{
+    field: 'messages', value: { messages, contacts: messages.map(m => ({ wa_id: m.from, profile: { name } })) } }] }] });
+  const statusEnv = statuses => ({ object: 'whatsapp_business_account', entry: [{ changes: [{
+    field: 'messages', value: { statuses } }] }] });
+  const txt = (from, body, at = Date.now()) => ({ id: uid('in'), from, timestamp: tsOf(at), type: 'text', text: { body } });
+  const fresh = (cfg = {}) => {
+    db.exec('DELETE FROM forwards; DELETE FROM forward_reminders;');
+    db.prepare('DELETE FROM threads WHERE wa_id = ?').run(MIRROR);
+    Object.assign(S.config, { forwardEnabled: true, forwardTo: MIRROR, forwardRemindMins: 120, forwardEnabledAt: 0 }, cfg);
+    F.settingsChanged();
+    F.PACE.gapMs = 0;
+  };
+  const off = () => Object.assign(S.config, { forwardEnabled: false, forwardTo: '', forwardRemindMins: 120 });
+  // The mirror's window, set directly: opened `agoMs` ago.
+  const openWindow = (agoMs = 60 * 1000) => {
+    const at = Date.now() - agoMs;
+    db.prepare(`INSERT INTO threads (wa_id, name, unread, last_inbound_at, last_at) VALUES (?, 'Naresh', 0, ?, ?)
+      ON CONFLICT(wa_id) DO UPDATE SET last_inbound_at = excluded.last_inbound_at`).run(MIRROR, at, at);
+  };
+  const rowOf = wamid => db.prepare('SELECT * FROM forwards WHERE wamid = ?').get(wamid);
+  const sha64 = b => fcrypto.createHash('sha256').update(b).digest('base64');
+
+  // A fake Graph: /messages answers a fresh wamid unless onSend says otherwise,
+  // /media answers an upload id, and the media GET + CDN hop serve `bytes`.
+  const graph = (opts = {}) => {
+    const sent = [], uploads = [];
+    const real = global.fetch;
+    global.fetch = async (url, o) => {
+      url = String(url);
+      if (url.startsWith('http://127.0.0.1')) return real(url, o);
+      if (url.endsWith('/messages')) {
+        const body = JSON.parse(o.body);
+        sent.push(body);
+        const r = opts.onSend?.(body, sent.length);
+        if (r) return { ok: false, status: r.status ?? 400, json: async () => r.json };
+        return { ok: true, status: 200, json: async () => ({ messages: [{ id: uid('out') }] }) };
+      }
+      if (url.endsWith('/media')) {
+        uploads.push({ type: o.body.get('type') });
+        return { ok: true, status: 200, json: async () => ({ id: `up-${++fseq}` }) };
+      }
+      if (url.includes('lookaside')) return { ok: true, status: 200, arrayBuffer: async () => opts.bytes, headers: new Headers() };
+      return { ok: true, status: 200, headers: new Headers(), json: async () => ({
+        url: 'https://lookaside.fbsbx.com/whatsapp/f', mime_type: opts.mime, file_size: opts.bytes.length }) };
+    };
+    return { sent, uploads, restore: () => { global.fetch = real; } };
+  };
+  const bodyText = s => s.text?.body || s.image?.caption || s.document?.caption || s.video?.caption || '';
+
+  testAsync('forwarding queues a new inbound message once — never unsupported, never the mirror\'s own, never while off', async () => {
+    fresh();
+    const g = graph();
+    try {
+      const a = txt(DEALER, 'price of the 2HP pump?');
+      processEnvelope(envOf([a]));
+      processEnvelope(envOf([a]));   // Meta redelivers
+      processEnvelope(envOf([{ id: uid('in'), from: DEALER, timestamp: tsOf(Date.now()), type: 'unsupported',
+        errors: [{ code: 131051, title: 'Message type unknown' }] }]));
+      await F.kick();
+      assert.equal(db.prepare('SELECT count(*) AS n FROM forwards').get().n, 1,
+        'one row for the text: a redelivery must not queue it twice, and an Unsupported message is skipped by owner decision');
+      assert.equal(F.enqueue(a, DEALER), false, 'a Diagnostics replay of the same message queues nothing');
+      assert.equal(g.sent.length, 0, 'nothing goes out while the mirror has never opened a window');
+
+      processEnvelope(envOf([txt(MIRROR, 'ok')], 'Naresh'));
+      await F.kick();
+      assert.equal(g.sent.length, 1, 'the mirror writing in opens the window and releases the waiting forward — and only that');
+      assert.equal(g.sent[0].to, MIRROR);
+      assert.equal(g.sent[0].type, 'text', 'a free-form text, never a template');
+      assert.match(bodyText(g.sent[0]), /^From Asha \(\+919000000001\) · /, 'the mirror must see who wrote and when');
+      assert.match(bodyText(g.sent[0]), /price of the 2HP pump\?/);
+
+      S.config.forwardEnabled = false;
+      processEnvelope(envOf([txt(DEALER, 'are you open sunday?')]));
+      assert.equal(db.prepare('SELECT count(*) AS n FROM forwards').get().n, 1,
+        'while forwarding is off nothing is queued — turning it on must not flood the mirror with the past');
+    } finally { g.restore(); off(); }
+  });
+
+  testAsync('a closed window holds forwards; the mirror writing in sends them all, oldest first, as non-template rows', async () => {
+    fresh();
+    const g = graph();
+    try {
+      const capBefore = dailyCount();
+      for (const t of ['first', 'second', 'third']) processEnvelope(envOf([txt(DEALER, t)]));
+      await F.kick();
+      assert.equal(g.sent.length, 0, 'the window is closed: Meta would refuse, and a template would cost money');
+      assert.equal(F.status().pending, 3);
+      assert.equal(F.status().window.open, false);
+
+      processEnvelope(envOf([txt(MIRROR, 'ok')], 'Naresh'));
+      await F.kick();
+      assert.deepEqual(g.sent.map(s => bodyText(s).split('\n\n')[1]), ['first', 'second', 'third'],
+        'held enquiries go out in the order the dealers wrote them');
+      assert.equal(F.status().pending, 0);
+      assert.equal(db.prepare("SELECT count(*) AS n FROM messages WHERE wa_id = ? AND dir = 'out' AND type = 'template'").get(MIRROR).n, 0,
+        'a forward is never recorded as a template');
+      assert.equal(dailyCount(), capBefore, 'forwards must not spend the campaign\'s daily cap');
+    } finally { g.restore(); off(); }
+  });
+
+  testAsync('131047 at send leaves the forward waiting and uncharged, and the window latched until the mirror writes again', async () => {
+    fresh(); openWindow();
+    let refuse = true;
+    const g = graph({ onSend: () => refuse && { json: { error: { code: 131047, message: 'Re-engagement message' } } } });
+    try {
+      const a = txt(DEALER, 'need 40 units');
+      processEnvelope(envOf([a]));
+      await F.kick();
+      assert.equal(g.sent.length, 1);
+      const r = rowOf(a.id);
+      assert.equal(r.sent_at, null, 'refused by the window: still waiting');
+      assert.equal(r.attempts, 0, 'the window is not the message\'s fault — no attempt charged, or it would be given up');
+      assert.match(r.error, /131047/);
+      assert.equal(F.status().window.open, false, 'Meta said closed; we believe Meta over our arithmetic');
+      await F.kick();
+      assert.equal(g.sent.length, 1, 'no send loop while latched');
+
+      refuse = false;
+      processEnvelope(envOf([txt(MIRROR, 'ok', Date.now() + 2000)], 'Naresh'));
+      await F.kick();
+      assert.equal(g.sent.length, 2, 'a newer message from the mirror lifts the latch');
+      assert.ok(rowOf(a.id).sent_at, 'and the waiting forward goes out');
+    } finally { g.restore(); off(); }
+  });
+
+  const dueNow = () => db.exec('UPDATE forwards SET next_try_at = 0 WHERE next_try_at IS NOT NULL');
+
+  testAsync('a refusal about the message backs off without holding the queue, and its last try still tells the mirror', async () => {
+    fresh(); openWindow();
+    const g = graph({ onSend: b => /BAD/.test(bodyText(b)) && { json: { error: { code: 100, message: 'Invalid parameter' } } } });
+    try {
+      const bad = txt(DEALER, 'BAD'), good = txt(DEALER, 'GOOD');
+      processEnvelope(envOf([bad])); processEnvelope(envOf([good]));
+      await F.kick();
+      assert.ok(rowOf(good.id).sent_at, 'one bad message must not hold every enquiry behind it');
+      const b1 = rowOf(bad.id);
+      assert.equal(b1.attempts, 1);
+      assert.ok(b1.next_try_at > Date.now() + F.BACKOFF_MS[0] - 5000, 'backed off, not hammered every minute');
+      const before = g.sent.length;
+      await F.kick();
+      assert.equal(g.sent.length, before, 'nothing is retried before its back-off is up');
+      for (let i = 2; i <= F.MAX_ATTEMPTS; i++) { dueNow(); await F.kick(); }
+      assert.equal(rowOf(bad.id).attempts, F.MAX_ATTEMPTS);
+      dueNow(); await F.kick();
+      const last = g.sent.at(-1);
+      assert.match(bodyText(last), /^From Asha \(\+919000000001\)[\s\S]*could not be forwarded after 4 tries/,
+        'out of tries, the mirror still hears that a dealer wrote — a silent give-up is a lost enquiry');
+      const done = rowOf(bad.id);
+      assert.ok(done.sent_at, 'the notice counts as forwarded');
+      assert.match(done.error, /notice/, 'and the row says it went as a notice, not as itself');
+    } finally { g.restore(); off(); }
+  });
+
+  testAsync('when even the notice cannot go, the give-up is named on the Settings card', async () => {
+    fresh(); openWindow();
+    const g = graph({ onSend: () => ({ json: { error: { code: 100, message: 'Invalid parameter' } } }) });
+    try {
+      const a = txt(DEALER, 'anything');
+      processEnvelope(envOf([a]));
+      for (let i = 0; i <= F.MAX_ATTEMPTS; i++) { dueNow(); await F.kick(); }
+      assert.ok(rowOf(a.id).gave_up_at, 'given up');
+      const gu = F.status().gaveUp;
+      assert.equal(gu.length, 1);
+      assert.equal(gu[0].waId, DEALER, 'the card names who wrote, so the operator can find it');
+      assert.equal(gu[0].name, 'Asha');
+    } finally { g.restore(); off(); }
+  });
+
+  testAsync('a late refusal about the message itself puts the forward back, charged — never left "sent"', async () => {
+    fresh(); openWindow();
+    const g = graph();
+    try {
+      const a = txt(DEALER, 'see attached');
+      processEnvelope(envOf([a]));
+      await F.kick();
+      const sw = rowOf(a.id).sent_wamid;
+      processEnvelope(statusEnv([{ id: sw, status: 'failed', timestamp: tsOf(Date.now()), recipient_id: MIRROR,
+        errors: [{ code: 131053, title: 'Media upload error' }] }]));
+      const r = rowOf(a.id);
+      assert.equal(r.sent_at, null, 'it reached nobody, so it is not forwarded');
+      assert.equal(r.attempts, 1, 'charged: a payload Meta keeps refusing must eventually stop being re-sent');
+      assert.ok(r.next_try_at > Date.now(), 'and backed off');
+    } finally { g.restore(); off(); }
+  });
+
+  testAsync('a late rate-limit refusal is re-queued uncharged and NOT re-sent at once; a late 131026 latches', async () => {
+    fresh(); openWindow();
+    const g = graph();
+    try {
+      const a = txt(DEALER, 'rate');
+      processEnvelope(envOf([a]));
+      await F.kick();
+      processEnvelope(statusEnv([{ id: rowOf(a.id).sent_wamid, status: 'failed', timestamp: tsOf(Date.now()), recipient_id: MIRROR,
+        errors: [{ code: 131056, title: 'Pair rate limit hit' }] }]));
+      await new Promise(r => setImmediate(r));
+      assert.equal(g.sent.length, 1, 're-sending into the limit that just refused it is a loop, not a retry');
+      assert.equal(rowOf(a.id).attempts, 0, 'a rate limit is not the message\'s fault');
+      await F.kick();
+      assert.equal(g.sent.length, 2, 'the next tick sends it');
+
+      processEnvelope(statusEnv([{ id: rowOf(a.id).sent_wamid, status: 'failed', timestamp: tsOf(Date.now()), recipient_id: MIRROR,
+        errors: [{ code: 131026, title: 'Message undeliverable' }] }]));
+      await F.kick();
+      assert.equal(g.sent.length, 2, '131026 by webhook latches like 131047 — no accept-refuse loop');
+      assert.equal(F.status().window.refused, true);
+    } finally { g.restore(); off(); }
+  });
+
+  testAsync('a failure status that beats the send\'s own bookkeeping is not lost', async () => {
+    fresh(); openWindow();
+    const g = graph({ onSend: () => false });
+    const real = global.fetch;
+    global.fetch = async (url, o) => {
+      const res = await real(url, o);
+      if (String(url).endsWith('/messages')) {
+        const data = await res.json();
+        // Meta's failure webhook lands before recordOutbound has run.
+        applyStatus({ id: data.messages[0].id, status: 'failed', timestamp: tsOf(Date.now()), recipient_id: MIRROR,
+          errors: [{ code: 131053, title: 'Media upload error' }] });
+        return { ok: true, status: 200, json: async () => data };
+      }
+      return res;
+    };
+    try {
+      const a = txt(DEALER, 'early');
+      processEnvelope(envOf([a]));
+      await F.kick();
+      const r = rowOf(a.id);
+      assert.equal(r.sent_at, null, 'the held refusal is applied once the forward carries its wamid');
+      assert.equal(r.attempts, 1);
+    } finally { global.fetch = real; g.restore(); off(); }
+  });
+
+  testAsync('a message recorded but never queued (a crash between the two) is queued by its replay — history before switch-on is not', async () => {
+    fresh();
+    const g = graph();
+    try {
+      const a = txt(DEALER, 'crash window');
+      recordInbound(a, 'Asha');                      // committed; the enqueue never ran
+      processEnvelope(envOf([a]));                   // Diagnostics replay / Meta redelivery
+      assert.ok(rowOf(a.id), 'queued on the replay');
+
+      S.config.forwardEnabledAt = Date.now() + 60 * 1000;
+      const old = txt(DEALER, 'from before forwarding was on');
+      recordInbound(old, 'Asha');
+      processEnvelope(envOf([old]));
+      assert.equal(rowOf(old.id), undefined, 'a redelivered message from before switch-on is history, not an enquiry to forward');
+    } finally { g.restore(); off(); }
+  });
+
+  testAsync('a dead token stops the drain uncharged and the card says "not forwarding", not "forwarding until"', async () => {
+    fresh(); openWindow();
+    const g = graph({ onSend: () => ({ status: 401, json: { error: { code: 190, message: 'Error validating access token' } } }) });
+    try {
+      const a = txt(DEALER, 'hello');
+      processEnvelope(envOf([a]));
+      await F.kick(); await F.kick();
+      assert.equal(rowOf(a.id).attempts, 0, 'the token is not the message\'s fault — it must still be there when the token is fixed');
+      const st = F.status();
+      assert.equal(st.window.open, true);
+      assert.match(st.blocked, /access token/, 'an open window with nothing going out is reported as blocked');
+    } finally { g.restore(); off(); }
+  });
+
+  testAsync('the reminder goes once per window at the configured lead, never before it, never when 0, and retries after a failed send', async () => {
+    const H = 60 * 60 * 1000;
+    fresh({ forwardRemindMins: 120 });
+    let fail = false;
+    const g = graph({ onSend: () => fail && { status: 500, json: { error: { code: 131000, message: 'Something went wrong' } } } });
+    try {
+      openWindow(21 * H + 55 * 60 * 1000);           // closes in 2h05m
+      await F.kick();
+      assert.equal(g.sent.length, 0, 'not before the lead');
+
+      openWindow(22 * H + 5 * 60 * 1000);            // closes in 1h55m — a NEW window
+      fail = true;
+      await F.kick();
+      assert.equal(g.sent.length, 1);
+      fail = false;
+      await F.kick();
+      assert.equal(g.sent.length, 2, 'a failed reminder releases its claim, so the next tick tries again');
+      assert.match(bodyText(g.sent[1]), /pauses at .*\nReply anything/s);
+      await F.kick();
+      assert.equal(g.sent.length, 2, 'one reminder per window, however many ticks');
+
+      fresh({ forwardRemindMins: 0 });
+      openWindow(23 * H + 30 * 60 * 1000);
+      await F.kick();
+      assert.equal(g.sent.length, 2, '0 minutes means no reminder at all');
+    } finally { g.restore(); off(); }
+  });
+
+  testAsync('a forward Meta accepts and then refuses for the window is queued again, once, and goes with the next window', async () => {
+    fresh(); openWindow();
+    const g = graph();
+    try {
+      const a = txt(DEALER, 'quote please');
+      processEnvelope(envOf([a]));
+      await F.kick();
+      const sentWamid = rowOf(a.id).sent_wamid;
+      assert.ok(sentWamid);
+      const refusal = statusEnv([{ id: sentWamid, status: 'failed', timestamp: tsOf(Date.now()), recipient_id: MIRROR,
+        errors: [{ code: 131047, title: 'Re-engagement message' }] }]);
+      processEnvelope(refusal);
+      processEnvelope(refusal);   // redelivered
+      await F.kick();
+      assert.equal(rowOf(a.id).sent_at, null, 'back in the queue rather than lost to an accept that meant nothing');
+      assert.equal(g.sent.length, 1, 'and latched: not re-sent into the same closed window');
+
+      processEnvelope(envOf([txt(MIRROR, 'ok', Date.now() + 2000)], 'Naresh'));
+      await F.kick();
+      assert.equal(g.sent.length, 2, 'sent once more when the mirror reopens the window — not once per redelivery');
+      assert.ok(rowOf(a.id).sent_at);
+    } finally { g.restore(); off(); }
+  });
+
+  testAsync('a photo is fetched, scanned, uploaded again and captioned with the sender; a voice note gets its header first', async () => {
+    fresh(); openWindow();
+    const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10]), Buffer.from(`JFIF-${Date.now()}`)]);
+    let g = graph({ bytes: jpeg, mime: 'image/jpeg' });
+    try {
+      const mid = uid('media');
+      processEnvelope(envOf([{ id: uid('in'), from: DEALER, timestamp: tsOf(Date.now()), type: 'image',
+        image: { id: mid, mime_type: 'image/jpeg', sha256: sha64(jpeg), caption: 'is this in stock?' } }]));
+      await F.kick();
+      assert.equal(g.uploads.length, 1, 'Meta documents no way to send an inbound media id onward, so it is uploaded again');
+      const last = g.sent.at(-1);
+      assert.equal(last.type, 'image');
+      assert.match(last.image.id, /^up-/, 'sent with the NEW media id');
+      assert.match(last.image.caption, /^From Asha \(\+919000000001\)/);
+      assert.match(last.image.caption, /is this in stock\?/, 'the dealer\'s own caption survives');
+      assert.equal(getInbound(mid).provisional, 1, 'a forward fetch is a preview, never a Keep — it falls under the preview sweep');
+    } finally { g.restore(); }
+
+    const ogg = Buffer.from(`OggS-${Date.now()}`);
+    g = graph({ bytes: ogg, mime: 'audio/ogg' });
+    try {
+      const before = g.sent.length;
+      processEnvelope(envOf([{ id: uid('in'), from: DEALER, timestamp: tsOf(Date.now()), type: 'audio',
+        audio: { id: uid('media'), mime_type: 'audio/ogg; codecs=opus', sha256: sha64(ogg), voice: true } }]));
+      await F.kick();
+      const mine = g.sent.slice(before);
+      assert.deepEqual(mine.map(s => s.type), ['text', 'audio'], 'audio carries no caption, so who sent it goes first');
+      assert.match(mine[0].text.body, /Voice note ↓/);
+      assert.equal(g.uploads[0].type, 'audio/ogg', 'the upload carries the bare mime, not the codecs parameter');
+    } finally { g.restore(); off(); }
+  });
+
+  testAsync('a file this app blocks is never uploaded — the mirror gets a note naming the sender and the file', async () => {
+    fresh(); openWindow();
+    const exe = Buffer.concat([Buffer.from('MZ'), Buffer.alloc(64, 1)]);
+    const g = graph({ bytes: exe, mime: 'application/x-msdownload' });
+    try {
+      processEnvelope(envOf([{ id: uid('in'), from: DEALER, timestamp: tsOf(Date.now()), type: 'document',
+        document: { id: uid('media'), mime_type: 'application/x-msdownload', filename: 'invoice.exe', sha256: sha64(exe) } }]));
+      await F.kick();
+      assert.equal(g.uploads.length, 0, 'a blocked file must not be passed on to anyone\'s phone');
+      assert.equal(g.sent.length, 1);
+      assert.match(g.sent[0].text.body, /^From Asha/);
+      assert.match(g.sent[0].text.body, /invoice\.exe\] not forwarded — /, 'the enquiry still arrives, with the reason');
+    } finally { g.restore(); off(); }
+  });
+
+  testAsync('every send to the mirror is spaced by the pair-rate gap — a released backlog does not burst', async () => {
+    fresh(); openWindow();
+    const at = [];
+    const g = graph({ onSend: () => { at.push(Date.now()); return false; } });
+    try {
+      for (const t of ['a', 'b', 'c']) processEnvelope(envOf([txt(DEALER, t)]));
+      F.PACE.gapMs = 120;
+      await F.kick();
+      assert.equal(at.length, 3);
+      for (let i = 1; i < at.length; i++) {
+        assert.ok(at[i] - at[i - 1] >= 110, `Meta allows ~1 message per 6 s to one person (131056); gap was ${at[i] - at[i - 1]} ms`);
+      }
+    } finally { g.restore(); off(); F.PACE.gapMs = 0; }
+  });
+
+  test('the forward queue head is an index seek on idx_forwards_pending, not a scan', () => {
+    const plan = db.prepare(`EXPLAIN QUERY PLAN SELECT wamid, attempts FROM forwards
+      WHERE sent_at IS NULL AND gave_up_at IS NULL AND (next_try_at IS NULL OR next_try_at <= ?)
+      ORDER BY queued_at, rowid LIMIT 1`).all(Date.now()).map(r => r.detail).join(' | ');
+    assert.match(plan, /idx_forwards_pending/, `the partial index must be chosen — plan: ${plan}`);
+  });
+
+  testAsync('POST /api/config validates forwarding up front and writes nothing on a refusal', async () => {
+    const saved = { ...S.config };
+    const s = await (async () => {
+      const a = express(); a.use(express.json()); a.use('/api', require('./src/routes/settings'));
+      const srv = http.createServer(a); await new Promise(r => srv.listen(0, r)); return srv;
+    })();
+    const post = async body => (await fetch(`http://127.0.0.1:${s.address().port}/api/config`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).json();
+    try {
+      off();
+      for (const [body, why] of [
+        [{ forwardTo: 'abc' }, 'a number that is not one'],
+        [{ forwardEnabled: true }, 'on with nowhere to send'],
+        [{ forwardTo: '9000000009', forwardRemindMins: 721 }, 'a lead of 12h+ reminds on every reply'],
+        [{ forwardTo: '9000000009', forwardRemindMins: -1 }, 'negative'],
+        [{ forwardTo: '9000000009', forwardRemindMins: 1.5 }, 'not whole'],
+        [{ forwardTo: '9000000009', forwardRemindMins: '' }, 'blank is a mistake, not 0'],
+        [{ forwardTo: '9000000009', forwardEnabled: 'yes' }, 'the switch is a boolean'],
+        [{ forwardTo: '9000000009', retriesDefault: 99 }, 'a refusal elsewhere in the same request'],
+      ]) {
+        const r = await post(body);
+        assert.equal(r.ok, false, `refused: ${why}`);
+        assert.equal(S.config.forwardTo, '', `nothing written when refused: ${why}`);
+      }
+      const ok = await post({ forwardEnabled: true, forwardTo: '+91 90000 00009', forwardRemindMins: '30' });
+      assert.equal(ok.ok, true, ok.error);
+      assert.equal(S.config.forwardTo, '919000000009', 'stored normalised, the shape threads.wa_id is keyed on');
+      assert.equal(S.config.forwardRemindMins, 30);
+      assert.equal(S.config.forwardEnabled, true);
+
+      S.config.forwardTo = 'scratch';
+      loadCampaign();
+      assert.equal(S.config.forwardTo, '919000000009', 'saved to campaign.json at once and restored on boot');
+      const st = await (await fetch(`http://127.0.0.1:${s.address().port}/api/forwarding`)).json();
+      assert.equal(st.to, '919000000009');
+      assert.equal(st.remindMins, 30);
+    } finally { s.close(); Object.assign(S.config, saved); saveCampaignNow(); off(); }
+  });
+}
 
 // No build step means a syntax error in one view is found by the operator, as a
 // blank app. The vendored Babel is the one the browser runs; a child process,

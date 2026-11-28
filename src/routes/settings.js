@@ -12,6 +12,9 @@ const { parseRetryCount, RETRY_COUNT_MAX } = require('../lib/errors');
 const diagnostics = require('../services/diagnostics');
 const { replayUnprocessed } = require('../services/ingest');
 const { templateLocked } = require('../services/templates');
+const { normalizePhone } = require('../lib/phone');
+const forward = require('../services/forward');
+const { parseRemindMins, REMIND_MAX_MINS } = forward;
 
 const router = express.Router();
 
@@ -55,6 +58,35 @@ router.post('/config', (req, res) => {
     }
     counts[key] = n;
   }
+
+  // Forwarding (Settings › Forwarding). Validated up front with the retries, so
+  // a refusal writes nothing. The number is normalised exactly as a CSV number
+  // is, because the window check reads threads.wa_id, which inbound messages
+  // key on normalizePhone(from) — a number stored in any other shape would
+  // never find its own window. Enabling with no number is refused rather than
+  // quietly ignored: "on" with nowhere to send is a switch that lies.
+  const fwd = {};
+  if ('forwardTo' in req.body) {
+    const raw = String(req.body.forwardTo ?? '').trim();
+    if (raw === '') fwd.forwardTo = '';
+    else {
+      const n = normalizePhone(raw);
+      if (!n) return res.json({ ok: false, error: 'Forwarding number is not a phone number WhatsApp can reach. Type it with its country code, e.g. +91 98xxx xxxxx.' });
+      fwd.forwardTo = n;
+    }
+  }
+  if ('forwardRemindMins' in req.body) {
+    const n = parseRemindMins(req.body.forwardRemindMins);
+    if (n === null) return res.json({ ok: false, error: `Reminder must be a whole number of minutes from 0 to ${REMIND_MAX_MINS}. Use 0 for no reminder.` });
+    fwd.forwardRemindMins = n;
+  }
+  if ('forwardEnabled' in req.body) {
+    if (typeof req.body.forwardEnabled !== 'boolean') return res.json({ ok: false, error: 'Forwarding on/off must be true or false.' });
+    fwd.forwardEnabled = req.body.forwardEnabled;
+  }
+  const nextTo = 'forwardTo' in fwd ? fwd.forwardTo : S.config.forwardTo;
+  const nextOn = 'forwardEnabled' in fwd ? fwd.forwardEnabled : S.config.forwardEnabled;
+  if (nextOn && !nextTo) return res.json({ ok: false, error: 'Add the number to forward to before turning forwarding on.' });
 
   if ('headerAssetId' in req.body && campaignActive()) {
     const next = req.body.headerAssetId ? Number(req.body.headerAssetId) : null;
@@ -106,6 +138,19 @@ router.post('/config', (req, res) => {
   // After every refusal above, so a request refused for its delay or its cap
   // has not already changed the retries.
   Object.assign(S.config, counts);
+  if (Object.keys(fwd).length) {
+    // The moment it went from off to on: a redelivered message older than
+    // this is history and is not forwarded (services/forward.js:enqueue).
+    if (fwd.forwardEnabled && !S.config.forwardEnabled) fwd.forwardEnabledAt = Date.now();
+    Object.assign(S.config, fwd);
+    log('info', S.config.forwardEnabled
+      ? `Forwarding ON — every new inbound message is copied to +${S.config.forwardTo}`
+        + (S.config.forwardRemindMins ? `, reminder ${S.config.forwardRemindMins} min before the window closes` : ', no reminder')
+      : 'Forwarding OFF — new inbound messages are not copied');
+    // A number or a switch just changed: a fresh start for the window latch
+    // and the stop reason, and anything waiting may now be sendable.
+    forward.settingsChanged();
+  }
 
   // Boolean, checked by type: a checkbox posts true or false and nothing else
   // may flip where marketing sends are routed.
@@ -195,6 +240,12 @@ router.post('/diagnostics/replay', (req, res) => {
   broadcast();
   res.json({ ok: true, ...r });
 });
+
+// The Settings › Forwarding card's live line: is the mirror's window open, until
+// when, and how much is waiting. Its own endpoint rather than a field on
+// buildState(), which runs once per message sent and has no business counting
+// a queue only one card reads.
+router.get('/forwarding', (req, res) => res.json(forward.status()));
 
 router.get('/state',   (req, res) => res.json(buildState()));
 router.get('/logs',    (req, res) => res.json(S.logs));

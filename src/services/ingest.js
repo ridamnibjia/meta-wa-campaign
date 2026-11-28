@@ -8,7 +8,7 @@
 // recovering from something.
 const { CFG, OPT_OUT_LABEL } = require('../config');
 const { db } = require('../lib/db');
-const { log, emit } = require('../state');
+const { S, log, emit } = require('../state');
 const { broadcast } = require('./status');
 const { disable } = require('./contacts');
 const { applyStatus, markEnvelopeProcessed, waIdForWamid } = require('./messages');
@@ -16,6 +16,8 @@ const { handleDeliveryFailure } = require('./campaign');
 const { fetchAccountInfo } = require('./graph');
 const { QUALITY_RATINGS, adoptQuality } = require('./warmup');
 const inbox = require('./inbox');
+const forward = require('./forward');
+const { normalizePhone } = require('../lib/phone');
 
 // One broadcast per envelope, not one per message and one per status.
 // broadcast() rebuilds the whole state snapshot — several SQL aggregates,
@@ -26,7 +28,7 @@ const inbox = require('./inbox');
 // list follows the same rule, for the same reason (see `inbound` below).
 function processEnvelope(body) {
   if (body.object !== 'whatsapp_business_account') return;
-  let changed = false, inbound = 0, failedTransition = false;
+  let changed = false, inbound = 0, failedTransition = false, forwardWork = false;
   for (const entry of (body.entry || [])) {
     // Meta stamps every webhook with the WABA ID that produced it. A System User
     // token without business_management cannot look that ID up from the Business
@@ -101,6 +103,14 @@ function processEnvelope(body) {
         // Counted only when something new landed: a redelivery returns null,
         // and re-announcing an unchanged thread list is work nobody sees.
         if (inbox.recordInbound(m, profileName)) inbound++;
+        // Forwarding (Settings › Forwarding). Asked for EVERY message, new or
+        // redelivered: the queue is OR IGNORE on the wamid, so a redelivery or
+        // a replay cannot forward twice, and a message whose enqueue a crash
+        // interrupted after recordInbound committed is queued by its replay —
+        // asking only for new messages lost that one for good. A message FROM
+        // the mirror reopens its window, which is work for the worker too.
+        const fwdFrom = normalizePhone(m.from) || m.from;
+        if (forward.enqueue(m, fwdFrom) || fwdFrom === S.config.forwardTo) forwardWork = true;
 
         const label = m.button?.text || m.interactive?.button_reply?.title;
         if (label && label.trim().toLowerCase() === OPT_OUT_LABEL.toLowerCase()) {
@@ -151,7 +161,7 @@ function processEnvelope(body) {
         // Both sides are idempotent — the transition guard here, the wamid
         // guard in the UPDATE — which is what keeps Replay safe to press twice.
         const failure = applyStatus(status);
-        if (failure) { handleDeliveryFailure(failure); failedTransition = true; }
+        if (failure) { handleDeliveryFailure(failure); forward.onDeliveryFailure(failure); failedTransition = true; }
         changed = true;
       }
     }
@@ -167,6 +177,9 @@ function processEnvelope(body) {
   // an already-failed row), so a redelivered or replayed status still emits
   // nothing new, same as inbound.
   if (inbound || failedTransition) emit('inbox', inbox.summary());
+  // Not awaited: this function stays synchronous (replay calls it in a loop),
+  // and the worker serialises itself.
+  if (forwardWork) forward.kick();
   if (changed) broadcast();
 }
 

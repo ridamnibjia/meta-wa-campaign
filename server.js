@@ -193,6 +193,10 @@ if (require.main === module) {
   require('./src/services/warmup').reconcileWarmupDays();
   resumeIfInterrupted();
   startRetention();
+  // Forwarding to the mirror number: a minute timer for the pre-close
+  // reminder and for retrying a drain a fault stopped, plus one pass now so a
+  // backlog held across the restart goes out if the window is still open.
+  require('./src/services/forward').startForwarding();
   // Loopback (CFG.bindHost) unless BIND_HOST says otherwise: a caller who can
   // connect to the port directly — rather than through cloudflared — can put
   // anything in X-Forwarded-For, which `trust proxy 1` above would then trust,
@@ -224,6 +228,9 @@ module.exports = {
   ...require('./src/lib/clamav'),
   ...require('./src/services/retention'),
   ...require('./src/services/storage'),
+  // Namespaced: its status/kick/enqueue would shadow nothing today, but
+  // spreading a module of short verbs into this object is how they would.
+  forward: require('./src/services/forward'),
   isWindowOpen:   require('./src/services/inbox').isWindowOpen,
   recordInbound:  require('./src/services/inbox').recordInbound,
   inboxSummary:   require('./src/services/inbox').summary,

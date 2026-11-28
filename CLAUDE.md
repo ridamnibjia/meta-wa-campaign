@@ -82,6 +82,8 @@ webhook cannot be re-fetched from Meta's push-only API, which would make the
 | `csv_uploads` | Provenance: what each upload did, including rows it could not read. |
 | `campaign_runs` | One per upload/start. Scopes every derived counter. Re-stamped at the first Start; `stopped_at`/`stop_note` when Stop or Reset ended it. |
 | `run_recipients` | The send queue on disk. Resume point is derived from it. |
+| `forwards` | Forwarding queue to the mirror number, one row per inbound wamid. Pending = `sent_at IS NULL AND gave_up_at IS NULL`. |
+| `forward_reminders` | One claim row per mirror window, so the pre-close reminder goes once. |
 
 ## Decisions that look changeable but are not
 
@@ -895,6 +897,89 @@ no grace hour, first pass and retries alike. `WA_QUIET_HOURS=0` remains the
 opt-out. The night park is announced with its time (above, "Quiet hours are
 asked TWICE"), and the Resume button is hidden for it because the server refuses
 a loop-owned pause anyway.
+
+## Forwarding to a mirror number (2026-11) — owner decisions
+
+Dealers write to the business number and nobody watches the dashboard inbox, so
+every inbound message is copied to one person's own WhatsApp (Settings ›
+Forwarding: `forwardEnabled`, `forwardTo`, `forwardRemindMins`).
+Design: `docs/superpowers/specs/2026-11-29-forward-to-mirror-design.md`.
+
+**Free only, never a template.** A forward is a free-form service message, which
+Meta accepts only inside the MIRROR's 24-hour window — opened by the mirror
+messaging the business number. The owner chose free over a paid template ping.
+While the window is closed, forwards wait in `forwards` and go out oldest first
+the moment the mirror writes in. Do not add a template fallback "to make it
+reliable": it is the cost the owner refused.
+
+**The reminder is free because it is sent INSIDE the window.**
+`forwardRemindMins` (0–720, default 120, 0 = off) before the window closes, one
+text asks the mirror to reply. Once per window: `forward_reminders` is claimed
+BEFORE the send and released on failure. The 720 ceiling exists because a lead
+≥ 24 h would remind on every reply to the reminder.
+
+**Every message is OFFERED to the queue, keyed on the inbound wamid.**
+`ingest.js` calls `forward.enqueue` for every message in an envelope, new or
+redelivered — not only when `recordInbound` returned a row. The INSERT is OR
+IGNORE, so a redelivery or a Diagnostics replay cannot forward twice (the
+replay-idempotency rule above), and a message whose enqueue a crash interrupted
+after `recordInbound` committed is queued by its replay. Asking only for new
+messages lost that one for good. History stays out through
+`S.config.forwardEnabledAt`, stamped on the off→on switch: a message written
+before it is not queued. Skipped: Meta's `unsupported`/`unknown` (owner
+decision), a reaction removal, and the mirror's own messages (they are what
+keeps the window open; forwarding them is an echo).
+
+**Every send to the mirror goes through `sendToMirror`, paced `PACE.gapMs`
+(6 s) apart.** Meta's pair rate limit is about one message per 6 s to ONE
+recipient (131056), and every forward has the same recipient — a released
+backlog would trip it on the third send. Each accepted send is recorded via
+`recordOutbound` as text/image/…, `run_id` NULL — never `'template'`, so the
+daily cap and the campaign counts ignore it, and its status webhooks find a row
+instead of filling the held-status map. Once Meta has accepted, nothing may
+report the send as failed — a `recordOutbound` or `markSent` error is logged
+and remembered (`acceptedUnmarked`), never turned into a re-send.
+
+**Media is downloaded and uploaded again.** Meta documents no way to send an
+INBOUND media id to someone else. `saveInbound({ provisional: true })` runs
+every check a Preview runs (size, free space, checksum, ClamAV, classify) and
+puts the bytes under the preview sweep, then `media.js:uploadMedia` (the one
+POST to `/media`, shared with `ensureMediaId`). A `block`-tier file is never
+uploaded; the mirror gets a text note naming sender and file. saveInbound
+answers in sentences, so only `FILE_GONE` (malware, expired at Meta, over the
+size limit) becomes a note at once; anything else — a 5xx, a scanner
+restarting, a full disk — is backed off and retried, and only the last try
+becomes a note.
+
+**Three outcomes for a failure, and none of them is silence.** `STOP` codes —
+network, the window (131047), rate limits (131056/130429), the mirror cannot
+receive (131026/131021), token/account — are about the mirror, not the
+message: the drain stops WITHOUT charging the row, and the Settings card says
+"not forwarding — <why>" even while the window arithmetic says open.
+Everything else, 131000 and HTTP 5xx included, is about the message: charged in
+SQL and backed off 2/10/30 minutes (`next_try_at`), and a row backing off lets
+the rows behind it go — one payload Meta always refuses must not hold every
+enquiry behind it. At `MAX_ATTEMPTS` (4) one plain-text notice still goes
+("could not be forwarded … open the inbox"); only if THAT cannot go is the row
+given up on, and the card lists who wrote. A throw inside one forward is
+charged the same way, never left to poison the head of the queue.
+
+**A late refusal never leaves a forward "sent".** `onDeliveryFailure` (fed by
+`ingest.js` for every outbound failure, and by the worker for a status that beat
+its own bookkeeping — handled AFTER `markSent`, or `sent_wamid` cannot match)
+re-pends the row, guarded on `sent_wamid` so redeliveries do nothing: STOP
+codes uncharged, anything else charged. It never kicks — re-sending into the
+fault that just refused it is an accept-refuse loop. `LATCH` codes (131047,
+131026, 131021) additionally latch the window shut until a NEWER message from
+the mirror (or a settings change); a refusal about a send made before the
+mirror's latest message is about a replaced window and latches nothing.
+
+**The worker is single-flight.** `kick()` while a pass runs asks for one more
+pass rather than starting a second worker, which would read the same head row
+and send it twice. A 60 s `unref`'d timer (started in `server.js` under
+`require.main`) fires the reminder and retries a stopped drain. "Reminder
+sent" on the card is read from `forward_reminders`, never inferred from the
+clock.
 
 ## Phase 1 hardening (2026-09) — decisions that look changeable but are not
 

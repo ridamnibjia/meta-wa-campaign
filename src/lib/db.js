@@ -217,6 +217,39 @@ CREATE TABLE IF NOT EXISTS media (
   path          TEXT,
   downloaded_at INTEGER
 );
+
+-- Forwarding to the mirror number (Settings, Forwarding). The queue on disk,
+-- one row per inbound message, keyed on that message's wamid so a redelivered
+-- webhook or a Diagnostics replay cannot queue it twice. Pending is
+-- sent_at IS NULL AND gave_up_at IS NULL. sent_wamid is the LAST message the
+-- forward consisted of, the one a failure webhook is matched against.
+-- next_try_at is the back-off after a failure about the message itself, and
+-- lets the rows behind it go first meanwhile. error keeps the reason an
+-- attachment went as a note even once the row is sent. No
+-- foreign key to messages: the queue must never be the reason a message row
+-- cannot be written or removed.
+CREATE TABLE IF NOT EXISTS forwards (
+  wamid      TEXT PRIMARY KEY,
+  queued_at  INTEGER NOT NULL,
+  sent_at    INTEGER,
+  sent_wamid TEXT,
+  attempts   INTEGER NOT NULL DEFAULT 0,
+  error      TEXT,
+  next_try_at INTEGER,
+  gave_up_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_forwards_pending ON forwards(queued_at)
+  WHERE sent_at IS NULL AND gave_up_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_forwards_sent ON forwards(sent_wamid)
+  WHERE sent_wamid IS NOT NULL;
+
+-- One reminder per mirror window. window_start is the mirror's last_inbound_at
+-- the reminder was about; the INSERT OR IGNORE is the claim, taken BEFORE the
+-- send, so two ticks cannot both remind, and released if the send fails.
+CREATE TABLE IF NOT EXISTS forward_reminders (
+  window_start INTEGER PRIMARY KEY,
+  sent_at      INTEGER NOT NULL
+);
 `;
 
 // SQLite has no ALTER TABLE … ADD COLUMN IF NOT EXISTS, and openDb runs on
