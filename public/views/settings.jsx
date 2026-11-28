@@ -18,6 +18,28 @@ function SettingsView() {
     setRetries({ retriesDefault: String(c.retriesDefault ?? 5), retries131049: String(c.retries131049 ?? 3) });
   }, [ss.config?.retriesDefault, ss.config?.retries131049]);
 
+  // Forwarding (Settings › Forwarding). Strings for the same reason as the
+  // retries: the server validates and says why it refused.
+  const [fwd, setFwd] = useState({ to: '', remindMins: '120' });
+  useEffect(() => {
+    const c = ss.config || {};
+    setFwd({ to: c.forwardTo ? `+${c.forwardTo}` : '', remindMins: String(c.forwardRemindMins ?? 120) });
+  }, [ss.config?.forwardTo, ss.config?.forwardRemindMins]);
+  // The live line under the card — window open until when, how much waits.
+  // Polled rather than broadcast: buildState runs once per message sent and
+  // has no business counting a queue only this card reads.
+  const [fwdStatus, setFwdStatus] = useState(null);
+  // A failed poll must not leave the last good status on screen — a green
+  // "forwarding" from ten minutes ago is exactly the wrong thing to keep.
+  const loadFwd = () => api.get('/api/forwarding')
+    .then(setFwdStatus)
+    .catch(e => setFwdStatus({ loadError: e?.message || 'the server did not answer' }));
+  useEffect(() => {
+    loadFwd();
+    const t = setInterval(loadFwd, 20000);
+    return () => clearInterval(t);
+  }, [ss.config?.forwardEnabled, ss.config?.forwardTo]);
+
   // Only the counts are read here — the list itself lives on the Contacts page.
   // size=1 because this asks a question about totals, not about rows: the
   // response carries `counts` regardless of how many contacts come with it.
@@ -62,6 +84,18 @@ function SettingsView() {
     const r = await api.post('/api/config', retries)
       .catch(() => ({ ok: false, error: 'Network error — nothing was saved' }));
     flash(r.ok ? 'Retries saved' : r.error, r.ok);
+  };
+  // Save sends the form. The switch sends only itself when turning OFF — a
+  // half-typed number must not be what stops someone switching forwarding
+  // off — and the form too when turning ON, so a number typed and not yet
+  // saved is what it switches on with.
+  const saveForwarding = async (patch = {}) => {
+    const body = patch.forwardEnabled === false ? patch
+      : { forwardTo: fwd.to, forwardRemindMins: fwd.remindMins, ...patch };
+    const r = await api.post('/api/config', body)
+      .catch(() => ({ ok: false, error: 'Network error — nothing was saved' }));
+    flash(r.ok ? 'Forwarding saved' : r.error, r.ok);
+    loadFwd();
   };
   const savePrices = async () => {
     const r = await api.post('/api/config', { prices })
@@ -208,6 +242,53 @@ function SettingsView() {
         </CardContent>
       </Card>
 
+      {/* Forwarding. Free only, by owner decision: every forward is a
+          free-form message inside the forwarding number's own 24-hour window,
+          which only that person can open, by messaging this number. Nothing
+          here ever sends a paid template. */}
+      <Card>
+        <CardHeader row>
+          <div className="space-y-1">
+            <CardTitle>Forward messages to a phone</CardTitle>
+            <CardDescription>
+              Every message a dealer sends this number — text, photo, PDF, voice note, location —
+              is copied to one person's own WhatsApp, with who sent it and when. Free: nothing here
+              is ever sent as a paid template.
+            </CardDescription>
+          </div>
+          <Switch checked={!!ss.config?.forwardEnabled}
+                  onChange={forwardEnabled => saveForwarding({ forwardEnabled })} label="On" />
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="Forward to (WhatsApp number)" hint="With country code, e.g. +91 98xxx xxxxx">
+              <Input className="font-mono" value={fwd.to} placeholder="+91…"
+                     onChange={e => setFwd(p => ({ ...p, to: e.target.value }))} />
+            </Field>
+            <Field label="Remind them before forwarding pauses"
+                   hint="Minutes before the 24 hours run out · 120 = 2 hours · 0 = no reminder · up to 720">
+              <Input type="number" min="0" max="720" step="1" value={fwd.remindMins}
+                     onChange={e => setFwd(p => ({ ...p, remindMins: e.target.value }))} />
+            </Field>
+          </div>
+          <ForwardingStatus st={fwdStatus} />
+          <p className="text-xs text-muted-foreground">
+            <strong>Why it pauses:</strong> WhatsApp only lets this number send that person free
+            messages for 24 hours after <em>they</em> last messaged this number. When the 24 hours run
+            out, new messages wait here — nothing is lost — and all go out, oldest first, the moment
+            they send anything ("ok" is enough). The reminder goes out while forwarding still works,
+            so it is free too; replying to it keeps forwarding on for another 24 hours.
+          </p>
+          <p className="text-xs text-muted-foreground">
+            Not forwarded: "Unsupported message" (view-once photos, polls, live location — WhatsApp
+            does not pass these on) and that person's own messages. Files go through the same safety
+            check as the inbox; a file that fails it arrives as a note instead. Forwards go out about
+            one every 6 seconds, the most WhatsApp allows to one person.
+          </p>
+          <Button size="sm" onClick={() => saveForwarding()}>Save forwarding</Button>
+        </CardContent>
+      </Card>
+
       {/* Marketing Messages API (MM Lite) */}
       <Card>
         <CardHeader row>
@@ -319,6 +400,73 @@ function SettingsView() {
           </Field>
         </CardContent>
       </Card>
+    </div>
+  );
+}
+
+// The one live line under Settings › Forwarding. Every time is rendered against
+// the reader's clock (whenIST), so "today"/"tomorrow" are always right. The
+// headline is never green while nothing is actually going out: an open window
+// with a dead token is "not forwarding", whatever the arithmetic says.
+function ForwardingStatus({ st }) {
+  if (!st) return null;
+  if (st.loadError) {
+    return (
+      <div className="rounded-md border border-warning/50 bg-warning/10 px-3 py-2 text-xs">
+        <p className="font-medium">Could not load the forwarding status — {st.loadError}. Refresh the page.</p>
+      </div>
+    );
+  }
+  const to = st.to ? `+${st.to}` : 'the forwarding number';
+  const lines = [];
+  let tone = 'muted';
+  const now = Date.now();
+  if (!st.enabled) {
+    lines.push('Off — new messages are not forwarded.');
+  } else if (!st.configured) {
+    tone = 'warn';
+    lines.push('On, but this server has no WhatsApp credentials, so nothing can be sent.');
+  } else if (st.window?.open && st.blocked) {
+    tone = 'warn';
+    lines.push(`Not forwarding right now — ${st.blocked}. Trying again every minute.`);
+  } else if (st.window?.open) {
+    tone = 'ok';
+    lines.push(`Forwarding to ${to} until ${whenIST(st.window.closesAt, now)}.`);
+    if (st.reminderSentAt) lines.push(`Reminder sent ${whenIST(st.reminderSentAt, now)} — waiting for them to reply.`);
+    else if (st.reminderError) lines.push(`Reminder could not be sent — ${st.reminderError}. Trying again every minute.`);
+    else if (st.remindAt) lines.push(st.remindAt > now ? `Reminder goes ${whenIST(st.remindAt, now)}.` : 'Reminder going out now.');
+  } else {
+    tone = 'warn';
+    lines.push(st.window?.refused
+      ? `Paused — WhatsApp says ${to} cannot be messaged right now (usually: their 24 hours are up). Send any message from that phone to this number to resume.`
+      : st.window?.lastInboundAt
+        ? `Paused since ${whenIST(st.window.closesAt, now)} — ${to} has not messaged this number in 24 hours. Send any message from that phone to resume.`
+        : `Waiting for ${to} to send this number a first message — forwarding starts the moment they do.`);
+  }
+  if (st.pending) lines.push(`${num(st.pending)} message${st.pending === 1 ? '' : 's'} waiting to be forwarded.`);
+  if (st.pending && st.headError && st.headError !== st.blocked) lines.push(`Last problem: ${st.headError}`);
+  if (st.lastSentAt) lines.push(`Last forwarded ${whenIST(st.lastSentAt, now)}.`);
+  const gaveUp = st.gaveUp || [];
+  return (
+    <div className={cn('rounded-md border px-3 py-2 text-xs space-y-0.5',
+      tone === 'ok' ? 'border-success/50 bg-success/10'
+      : tone === 'warn' ? 'border-warning/50 bg-warning/10' : 'border-border text-muted-foreground')}>
+      {lines.map((l, i) => <p key={i} className={i === 0 ? 'font-medium' : ''}>{l}</p>)}
+      {gaveUp.length > 0 && (
+        <div className="pt-1">
+          <p className="font-medium text-destructive">
+            {num(gaveUp.length)} message{gaveUp.length === 1 ? '' : 's'} could not be forwarded in the last 7 days — read {gaveUp.length === 1 ? 'it' : 'them'} in the inbox:
+          </p>
+          <ul className="list-disc pl-5">
+            {gaveUp.map((g, i) => (
+              <li key={i}>
+                {g.name && g.name !== g.waId ? `${g.name} (+${g.waId})` : `+${g.waId || '?'}`}, written {whenIST(g.writtenAt, now)}
+                {g.error ? ` — ${g.error}` : ''}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
     </div>
   );
 }

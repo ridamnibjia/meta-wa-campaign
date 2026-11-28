@@ -64,6 +64,19 @@ const S = {
     // backoffFor. Whole numbers 0–10; these defaults are how the app shipped.
     retriesDefault:   5,
     retries131049:    3,
+    // Forwarding (Settings › Forwarding, services/forward.js): every inbound
+    // message is copied to one person's own WhatsApp. Off until an operator
+    // turns it on with a number. forwardTo is the normalised wa_id, '' when
+    // unset. forwardRemindMins is how long before that person's 24-hour window
+    // closes the free "reply to keep forwarding on" reminder goes out; 0 = none.
+    forwardEnabled:    false,
+    forwardTo:         '',
+    forwardRemindMins: 120,
+    // When forwarding was last switched on. A redelivered or replayed message
+    // older than this is not queued — turning it on must not forward history —
+    // while one newer than it is, which is what recovers a message whose
+    // enqueue a crash interrupted.
+    forwardEnabledAt:  0,
   },
   pauseReason: null,
   // When the loop is parked for the night, the instant it resumes (05:00 IST).

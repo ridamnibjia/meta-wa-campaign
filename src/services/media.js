@@ -496,12 +496,33 @@ async function ensureMediaId(id, { force = false } = {}) {
   // the Storage page would otherwise delete it in.
   const release = holdAsset(asset.id);
   try {
+    const up = await uploadMedia(readBytes(asset), asset.mime_type, asset.filename);
+    if (!up.ok) return { ok: false, error: up.error };
+    setMediaId.run(up.mediaId, Date.now(), asset.id);
+    log('info', `Uploaded "${asset.filename}" for sending — media id refreshed`);
+    return { ok: true, mediaId: up.mediaId, asset: getAsset(asset.id) };
+  } catch (e) {
+    return { ok: false, error: `Could not reach graph.facebook.com: ${e.message}` };
+  } finally {
+    release();
+  }
+}
+
+// Bytes in, a sendable media id out — the one place this app POSTs to the
+// phone number's /media endpoint. ensureMediaId uses it for the operator's own
+// library; services/forward.js uses it for a customer's file it is passing on,
+// because Meta documents no way to send an INBOUND media id to someone else,
+// so a forwarded file is downloaded (through saveInbound's checks) and
+// uploaded again. Never throws: { ok, mediaId } or { ok: false, error, code }.
+async function uploadMedia(buf, mime, filename) {
+  if (!CFG.accessToken || !CFG.phoneNumberId) return { ok: false, error: 'Credentials not configured' };
+  try {
     const form = new FormData();
     form.append('messaging_product', 'whatsapp');
-    form.append('type', asset.mime_type);
+    form.append('type', mime);
     // No Content-Type header below on purpose: fetch sets it, with the
     // multipart boundary, only when we leave it alone.
-    form.append('file', new Blob([readBytes(asset)], { type: asset.mime_type }), asset.filename);
+    form.append('file', new Blob([buf], { type: mime }), filename);
 
     const res = await fetch(
       `https://graph.facebook.com/${CFG.apiVersion}/${CFG.phoneNumberId}/media`,
@@ -510,16 +531,11 @@ async function ensureMediaId(id, { force = false } = {}) {
     );
     const data = await res.json();
     if (data.error || !data.id) {
-      return { ok: false, error: data.error?.message || 'Media upload returned no id' };
+      return { ok: false, error: data.error?.message || 'Media upload returned no id', code: data.error?.code ?? 0 };
     }
-
-    setMediaId.run(String(data.id), Date.now(), asset.id);
-    log('info', `Uploaded "${asset.filename}" for sending — media id refreshed`);
-    return { ok: true, mediaId: String(data.id), asset: getAsset(asset.id) };
+    return { ok: true, mediaId: String(data.id) };
   } catch (e) {
-    return { ok: false, error: `Could not reach graph.facebook.com: ${e.message}` };
-  } finally {
-    release();
+    return { ok: false, error: `Could not reach graph.facebook.com: ${e.message}`, code: -1 };
   }
 }
 
@@ -921,9 +937,9 @@ async function rescanIfNeeded(row) {
 }
 
 module.exports = {
-  MEDIA_KINDS, MEDIA_ID_TTL_MS, kindFor, saveUpload, listAssets, getAsset, assetPath, deleteAsset,
+  uploadMedia, MEDIA_KINDS, MEDIA_ID_TTL_MS, kindFor, saveUpload, listAssets, getAsset, assetPath, deleteAsset,
   holdAsset, isHeld, busyNow,
   ensureHandle, ensureMediaId, headerComponent,
   INBOUND_TTL_MS, getInbound, inboundPath, inboundExpired, saveInbound, rescanIfNeeded,
-  pathIsShared, clearInboundFile, dropBytes, keepInbound, discardInbound, sha256Hex,
+  pathIsShared, clearInboundFile, dropBytes, keepInbound, discardInbound, sha256Hex, insideDir,
 };

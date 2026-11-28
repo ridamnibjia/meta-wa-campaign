@@ -13,6 +13,7 @@ Send approved WhatsApp marketing templates to bulk contacts using Meta's officia
 - **Warm-up ladder.** A brand-new number climbs `20 → 50 → 100 → 250 → 500 → 1000` per sending day, holds its rung if quality drops to YELLOW or RED, and graduates off the ladder entirely once it has walked the whole thing at good quality.
 - **One-tap opt-out.** A "Stop promotions" button on every template; taps arrive by webhook and disable that contact for campaigns — while leaving them replyable in the inbox.
 - **Two-way inbox with attachments.** Inbound replies are threaded, and you can reply free-form — text or a file — inside Meta's 24-hour customer-service window. Files come from a reusable library, so one price list is uploaded once and sent to any number of contacts.
+- **Forward every enquiry to a phone.** Settings › Forwarding copies each inbound message — text, photo, PDF, voice note, location — to one person's own WhatsApp, free, inside their 24-hour window, with a reminder before it pauses. Nothing waiting is lost when it does.
 - **Campaign history, with a downloadable report.** Every past campaign with its start and end, the message body *as it was sent*, and who was reached, delivered to, read by, or missed and why — plus a one-click spreadsheet of the whole thing: totals per outcome, then every contact with Meta's code, how many times they were tried, and what it means.
 - **A retry ladder that respects the night — and Meta's clock.** A failure about the moment rather than about the number goes back on the queue, entered both from the send response *and* from the late `failed` webhook Meta actually uses. Transient faults retry three hours apart; the per-user marketing cap (`131049`) retries once a day, because Meta asks for 24 hours between attempts and blocks harder when you retry sooner. How many times each retries is yours to set in Settings › Retries (5 and 3 out of the box). Campaigns send only between 05:00 and 23:00 IST, checked against the clock at send time and not only when the deadline is written.
 - **Storage management.** One page showing what the disk holds, what it is filled with, and what can safely be removed — with a hard line between files you uploaded and customer files under a retention promise.
@@ -511,6 +512,27 @@ comes back complaining, so a file from six months ago still sends.
 Uploads are checked the same way inbound files are: the declared type, the
 extension and the actual magic bytes all have to agree, and anything whose bytes
 identify it as a program is refused outright.
+
+### Forwarding to a phone
+
+Settings › **Forward messages to a phone** copies every inbound message to one
+WhatsApp number, prefixed with who sent it and when — for a business where
+dealers write in and nobody watches the dashboard.
+
+It is **free by design**: forwards are ordinary messages, which WhatsApp only
+allows for 24 hours after that person last messaged the business number. When
+the 24 hours run out, forwards wait (in the database, so a restart loses
+nothing) and all go out, oldest first, as soon as they send anything. A
+reminder goes out a configurable number of minutes before the window closes
+(120 by default, 0 for none) — while forwarding still works, so it is free
+too; replying to it keeps forwarding on for another day.
+
+Skipped: "Unsupported message" (view-once, polls, live location — the Cloud
+API cannot relay them) and the forwarding number's own messages. Files are
+downloaded through the same size, checksum, virus and type checks as the inbox,
+uploaded again, and sent with the sender in the caption; a file that fails the
+checks arrives as a note instead. Forwards are paced about one every six
+seconds, Meta's limit for messages to one person.
 
 ### Campaign history
 
