@@ -3189,7 +3189,7 @@ console.log('\nidentity — who a person is (B1, BSUIDs, B5, B10, B12, B13, B17)
     const a = express(); a.use(express.json());
     for (const r of routers) a.use('/api', require(`./src/routes/${r}`));
     const srv = http.createServer(a);
-    await new Promise(r => srv.listen(0, r));
+    await new Promise(r => srv.listen(0, '127.0.0.1', r));
     try { return await fn(`http://127.0.0.1:${srv.address().port}/api`); } finally { srv.close(); }
   };
   const call = async (url, method = 'GET', body) => {
@@ -3846,6 +3846,78 @@ console.log('\nidentity — who a person is (B1, BSUIDs, B5, B10, B12, B13, B17)
       ['Rao, Asha', 'line one\nline two, with "quotes"'],
       ['Sarah "Sal" Lee', 'padded, quoted'],
     ], 'RFC 4180 quoting is unchanged where the quote opens the field, after spaces too; a quote mid-name is literal');
+  });
+
+  // ── B17: searching for a person by the number as people write it ──────────
+  testAsync('B17: inbox people search finds a number typed with +, spaces or dashes, and a username typed with @', async () => {
+    wipe(SG, BS);
+    openThread(SG, 'Asha');
+    testDb.prepare("INSERT INTO threads (wa_id, name, unread, last_inbound_at, last_at, username) VALUES (?, ?, 0, ?, ?, 'marco.k')")
+      .run(BS, BS, Date.now(), Date.now());
+    try {
+      const inbox = require('./src/services/inbox');
+      for (const q of ['+65 9123 4567', '+6591234567', '+65-9123-4567', '9123 4567', '6591234567']) {
+        assert.ok(inbox.search(q).people.some(p => p.waId === SG), `"${q}" finds +${SG} — the + was searched as a literal character before`);
+      }
+      assert.ok(inbox.search('@marco.k').people.some(p => p.waId === BS && p.username === 'marco.k'),
+        'a username user is found by the handle the screen shows for them');
+      assert.ok(!inbox.search('+44 20').people.some(p => p.waId === SG), 'digits still have to match');
+      await withRoutes(async api => {
+        const r = await call(`${api}/inbox/search?q=${encodeURIComponent('+65 9123 4567')}`);
+        assert.ok(r.body.people.some(p => p.waId === SG), 'and through the route the inbox calls');
+      }, 'inbox');
+      contacts.disable(SG, 'manual', 'Asha');
+      assert.ok(contacts.page({ q: '+65 9123-4567' }).rows.some(r => r.phone === SG),
+        'the Contacts directory search reads a typed number the same way');
+    } finally { wipe(SG, BS); }
+  });
+
+  // ── B13: an opt-out is never downgraded ────────────────────────────────────
+  test('B13: a later manual or failed_hard switch-off never overwrites an opt-out, or its date', () => {
+    wipe(SG);
+    try {
+      assert.equal(contacts.disable(SG, 'opt_out', 'Asha'), true);
+      const at = testDb.prepare('SELECT at FROM suppressed WHERE phone = ?').get(SG).at;
+      for (const why of ['manual', 'failed_hard']) {
+        assert.equal(contacts.disable(SG, why), false, `${why}: they are already off, for the stronger reason`);
+        assert.equal(contacts.getRow(SG).disabled_reason, 'opt_out', `${why} must not turn "they asked us to stop" into "we switched them off"`);
+        assert.deepEqual({ ...testDb.prepare('SELECT reason, at FROM suppressed WHERE phone = ?').get(SG) }, { reason: 'opt_out', at },
+          'the suppression record keeps the reason and the day they asked — it is the proof');
+      }
+      contacts.remove(SG);
+      contacts.disable(SG, 'manual');
+      assert.equal(contacts.getRow(SG).disabled_reason, 'opt_out', 'a deleted contact disabled again by hand is still an opt-out');
+      assert.equal(contacts.getRow(SG).disabled_at, at, 'dated by the opt-out itself');
+    } finally { wipe(SG); }
+    wipe(DK);
+    try {
+      contacts.disable(DK, 'failed_hard');
+      assert.equal(contacts.disable(DK, 'opt_out'), true, 'an opt-out still overrides a weaker reason');
+      assert.equal(contacts.getRow(DK).disabled_reason, 'opt_out');
+      assert.equal(suppressedUnder(DK).reason, 'opt_out');
+    } finally { wipe(DK); }
+  });
+
+  // ── B12: the opt-out proof comes from the suppression record ───────────────
+  testAsync('B12: the disabled-list download includes opted-out people whose contact row was deleted', async () => {
+    wipe(SG, DK, IN);
+    try {
+      contacts.disable(SG, 'opt_out', 'Asha');
+      contacts.remove(SG);                       // deleted; the suppression outlives it
+      contacts.disable(DK, 'manual', 'Rahul');
+      testDb.prepare("INSERT INTO contacts (phone, name, first_seen, enabled, disabled_reason, disabled_at) VALUES (?, 'Sarah', 1, 0, 'manual', 1)").run(IN);
+      await withRoutes(async api => {
+        const rows = await (await fetch(`${api}/contacts/directory/download`)).json();
+        const sg = rows.find(r => r.phone === SG);
+        assert.ok(sg, 'an opt-out is proof of consent withdrawn; deleting the contact must not delete it from the record');
+        assert.equal(sg.reason, 'opt_out');
+        assert.equal(sg.contactDeleted, true, 'and the file says the contact row is gone, so nobody hunts for it');
+        assert.ok(sg.disabledAt, 'dated');
+        assert.equal(rows.find(r => r.phone === DK)?.contactDeleted, false);
+        assert.ok(rows.some(r => r.phone === IN), 'a contact switched off before the suppression table existed is still listed');
+        assert.equal(rows.filter(r => r.phone === SG).length, 1, 'each person once');
+      }, 'contacts');
+    } finally { wipe(SG, DK, IN); }
   });
 }
 

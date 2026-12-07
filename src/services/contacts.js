@@ -75,7 +75,14 @@ const isDisabledQ = db.prepare(`
 // first five rows become the step-1 preview. enabled ASC led that preview with
 // exactly the people the run will skip.
 const allRows     = db.prepare('SELECT * FROM contacts ORDER BY enabled DESC, name COLLATE NOCASE ASC, phone ASC');
-const disabledQ   = db.prepare('SELECT * FROM contacts WHERE enabled = 0 ORDER BY disabled_at DESC');
+// Read from the suppression record, which outlives a deleted contact, plus any switch-off that predates it (B12).
+const disabledQ   = db.prepare(`
+  SELECT s.phone, c.name, s.reason AS disabled_reason, s.at AS disabled_at, c.phone IS NULL AS deleted
+    FROM suppressed s LEFT JOIN contacts c ON c.phone = s.phone
+  UNION ALL
+  SELECT c.phone, c.name, c.disabled_reason, c.disabled_at, 0
+    FROM contacts c WHERE c.enabled = 0 AND c.phone NOT IN (SELECT phone FROM suppressed)
+   ORDER BY disabled_at DESC`);
 const countsQ     = db.prepare(`
   SELECT count(*)                                       AS total,
          sum(CASE WHEN enabled = 1 THEN 1 ELSE 0 END)   AS enabled,
@@ -119,20 +126,22 @@ const suppressQ = db.prepare(`
 `);
 const unsuppressQ  = db.prepare('DELETE FROM suppressed WHERE phone = ?');
 const isSuppressed = db.prepare('SELECT 1 AS hit FROM suppressed WHERE phone = ?');
+const suppressedRow = db.prepare('SELECT reason, at FROM suppressed WHERE phone = ?');
 
 function disable(phone, reason = 'manual', name = null) {
   const d = personKey(phone);
   if (!d) return false;
-  const why = REASONS.includes(reason) ? reason : 'manual';
-  // Already off for the same reason: nothing to write, and nothing to log at
-  // the caller either. A webhook redelivery of one opt-out tap is not two.
-  // The suppression row is part of "already off" — a contact disabled before
-  // that table existed must still get one, and the backfill only runs at boot.
-  const before = getRow.get(d);
-  if (before && !before.enabled && before.disabled_reason === why && isSuppressed.get(d)) return false;
-  const now = Date.now();
-  disableQ.run(d, name || d, now, why, now);
-  suppressQ.run(d, why, now);
+  const before = getRow.get(d), sup = suppressedRow.get(d);
+  // An opt-out is the person's own word: a later manual or failed_hard never downgrades it, nor re-dates it (B13).
+  const optedOutAt = sup?.reason === 'opt_out' ? sup.at
+    : before && !before.enabled && before.disabled_reason === 'opt_out' ? before.disabled_at : null;
+  const asked = REASONS.includes(reason) ? reason : 'manual';
+  const why = optedOutAt != null ? 'opt_out' : asked;
+  // Already off for that reason in both tables: a redelivered tap or a replay writes nothing, and the caller logs nothing.
+  if (before && !before.enabled && before.disabled_reason === why && sup?.reason === why) return false;
+  const now = Date.now(), at = optedOutAt ?? now;
+  disableQ.run(d, name || d, now, why, at);
+  suppressQ.run(d, why, at);
   return true;
 }
 
@@ -227,12 +236,14 @@ const STATUSES = ['all', 'enabled', 'disabled'];
 function page({ q = '', status = 'all', limit = 50, offset = 0 } = {}) {
   const term = String(q || '').trim();
   const like = `%${likeEscape(term)}%`;
+  // A number typed as people write it ("+65 9123-4567") is matched on its digits, the way phones are stored (B17).
+  const digits = /^[\d\s+().-]+$/.test(term) ? term.replace(/\D/g, '') : '';
   const st   = STATUSES.includes(status) ? status : 'all';
   // Clamped rather than trusted: these arrive from a query string, and a
   // hand-edited limit=1000000 is a page that reads the whole table.
   const lim  = Math.min(200, Math.max(1, Number(limit) || 50));
   const off  = Math.max(0, Number(offset) || 0);
-  const args = [term, like, like, st, st, st];
+  const args = [term, digits.length >= 2 ? `%${digits}%` : like, like, st, st, st];
 
   return {
     rows:  pageQ.all(...args, lim, off),

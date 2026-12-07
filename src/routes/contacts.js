@@ -260,6 +260,7 @@ router.get('/contacts/directory/download', (req, res) => {
   res.send(JSON.stringify(contacts.disabledRows().map(r => ({
     phone: r.phone, name: r.name, reason: r.disabled_reason,
     disabledAt: r.disabled_at ? new Date(r.disabled_at).toISOString() : null,
+    contactDeleted: !!r.deleted,
   })), null, 2));
 });
 

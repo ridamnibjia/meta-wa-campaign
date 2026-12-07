@@ -587,9 +587,12 @@ const searchThread = db.prepare(`
 // looking for "Asha" means the person at least as often as the word.
 const searchPeople = db.prepare(`
   SELECT wa_id, name, username, last_at FROM threads
-   WHERE wa_id LIKE ? ESCAPE '\\' OR name LIKE ? ESCAPE '\\'
+   WHERE wa_id LIKE ? ESCAPE '\\' OR name LIKE ? ESCAPE '\\' OR username LIKE ? ESCAPE '\\'
+      OR (? <> '' AND wa_id LIKE '%' || ? || '%')
    ORDER BY last_at DESC LIMIT ?
 `);
+// A number is matched on its digits, as stored: "+65 9123-4567" finds 6591234567 (B17).
+const digitsOf = term => (/^[\d\s+().-]+$/.test(term) ? term.replace(/\D/g, '') : '');
 
 // % and _ are LIKE wildcards. Left unescaped, a search for "50%" matches every
 // message ever sent — which reads as a broken search rather than a broken query.
@@ -613,7 +616,8 @@ function search(q, { waId = null, limit = 50 } = {}) {
       dir: r.dir, type: r.type, text: r.body ?? '', at: r.at,
     })),
     // Only for a global search: inside one thread you already know who it is.
-    people: waId ? [] : searchPeople.all(like, like, 10).map(t => ({
+    people: waId ? [] : searchPeople.all(like, like, `%${likeEscape(term.replace(/^@/, ''))}%`,
+      digitsOf(term).length >= 2 ? digitsOf(term) : '', digitsOf(term), 10).map(t => ({
       waId: t.wa_id, name: nameOf(t), username: t.username || null, lastAt: t.last_at,
     })),
   };
