@@ -819,17 +819,16 @@ console.log('\ntemplate routes — identity locked mid-campaign');
     }
   });
 
-  // /template/create adopts a successful submission by writing S.config
-  // directly rather than calling adoptTemplate (its row is Meta's own reply,
-  // not a fetched list to select from) — so the named-variable check has to
-  // be asked here too, or a template composed with {{first_name}} would read
-  // as sendable until the next unrelated re-validation happened to catch it.
-  testAsync('POST /api/template/create sets templateUnsupported for a named-variable body it still adopts', async () => {
-    const savedToken = CFG.accessToken, savedWaba = CFG.wabaId, savedUnsupported = S.config.templateUnsupported;
+  // The composer must not create what the send path cannot fill: a named variable is
+  // refused before anything is submitted, rather than approved and then refused at Start.
+  testAsync('POST /api/template/create refuses a named-variable body before submitting it', async () => {
+    const savedToken = CFG.accessToken, savedWaba = CFG.wabaId;
     CFG.accessToken = 'test-token'; CFG.wabaId = 'test-waba-named';
     const real = global.fetch;
+    let submitted = 0;
     global.fetch = async (url, opts) => {
       if (String(url).startsWith('http://127.0.0.1')) return real(url, opts);
+      submitted++;
       return { ok: true, status: 200, json: async () => ({ id: 'meta-tpl-named', status: 'PENDING' }) };
     };
     const s = await startTemplateServer();
@@ -839,12 +838,12 @@ console.log('\ntemplate routes — identity locked mid-campaign');
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ displayName: 'Named Var', bodyText: 'Hi {{first_name}}, welcome.' }),
       })).json();
-      assert.equal(r.ok, true, 'Meta accepts named variables — this app only cannot fill them later');
-      assert.match(S.config.templateUnsupported, /named variables/,
-        'adopting outside adoptTemplate must not skip the same unsupported check');
+      assert.equal(r.ok, false, 'a template nobody here can fill must not reach Meta\'s review');
+      assert.ok((r.errors || [r.error]).some(e => /numbered variables/.test(e)), 'and the refusal names the fix');
+      assert.equal(submitted, 0);
     } finally {
       global.fetch = real; s.close();
-      CFG.accessToken = savedToken; CFG.wabaId = savedWaba; S.config.templateUnsupported = savedUnsupported;
+      CFG.accessToken = savedToken; CFG.wabaId = savedWaba;
     }
   });
 }
@@ -11434,12 +11433,14 @@ console.log('\na Reset that lands mid-send');
   testAsync('a test send whose failure beats its response still switches the dead number off', async () => {
     const { processEnvelope } = require('./src/services/ingest');
     const saved = { token: CFGr.accessToken, phone: CFGr.phoneNumberId, waba: CFGr.wabaId,
-                    fetch: global.fetch, config: { ...S.config }, days: [...W.days], phase: S.phase };
+                    fetch: global.fetch, config: { ...S.config }, days: [...W.days], phase: S.phase, warm: W.enabled };
     const hadW = fsr.existsSync(FILESr.warmup);
     const prevW = hadW ? fsr.readFileSync(FILESr.warmup) : null;
 
     CFGr.accessToken = 't'; CFGr.phoneNumberId = 'p'; CFGr.wabaId = 'waba-test';
-    Object.assign(S.config, { templateName: 'race_check', headerAssetId: null, mmLite: false });
+    // No cap in force: a test send counts toward one now, and this test is about the race, not the cap.
+    Object.assign(S.config, { templateName: 'race_check', headerAssetId: null, mmLite: false, dailyCap: 0 });
+    W.enabled = false;
     S.phase = 'idle';
     // Already a sending day, so a successful send stamps nothing into warmup.json.
     if (!W.days.includes(todayKey())) W.days.push(todayKey());
@@ -11479,82 +11480,35 @@ console.log('\na Reset that lands mid-send');
       global.fetch = saved.fetch;
       CFGr.accessToken = saved.token; CFGr.phoneNumberId = saved.phone; CFGr.wabaId = saved.waba;
       Object.assign(S.config, saved.config);
-      W.days = saved.days; S.phase = saved.phase;
+      W.days = saved.days; S.phase = saved.phase; W.enabled = saved.warm;
       if (hadW) fsr.writeFileSync(FILESr.warmup, prevW); else fsr.rmSync(FILESr.warmup, { force: true });
     }
   });
 
   // ── A rate limit that does not clear must not own the campaign ──────────────
-  // The in-loop backoff re-sends the SAME contact, and it used to do so with no
-  // counter at all: a throughput limit the account is genuinely sitting against
-  // parked the whole run on one number, phase stuck on 'paused', every other
-  // contact untouched, and nothing on screen saying it was one number rather
-  // than the account. After RATE_LIMIT_RETRIES the contact goes to the ladder —
-  // 130429 is in skipDisposition's RETRY set — and the loop moves on.
-  testAsync('a rate limit that never clears hands the contact to the ladder instead of the campaign', async () => {
-    const saved = { token: CFGr.accessToken, phone: CFGr.phoneNumberId, fetch: global.fetch,
-                    days: [...W.days], enabled: W.enabled, delay: S.config.delaySec,
-                    cap: S.config.dailyCap, run: S.currentRunId, phase: S.phase };
-    const hadC = fsr.existsSync(FILESr.campaign);
-    const prevC = hadC ? fsr.readFileSync(FILESr.campaign) : null;
-    const hadW = fsr.existsSync(FILESr.warmup);
-    const prevW = hadW ? fsr.readFileSync(FILESr.warmup) : null;
-
-    CFGr.accessToken = 't'; CFGr.phoneNumberId = 'p';
-    S.config.delaySec = 0; S.config.dailyCap = 0; S.config.headerAssetId = null;
-    W.enabled = false;
-    if (!W.days.includes(todayKey())) W.days.push(todayKey());
-
-    const runId = startRun('rate-limited');
-    buildRun(runId, [{ dialStr: '919300000777', name: 'Throttled' }]);
-    S.currentRunId = runId;
-    S.phase = 'running';
-    flags.stopFlag = false; flags.pauseFlag = false;
-
-    // retry-after 0 so the backoff is instant and the test does not wait three
-    // real minutes to find out whether the ceiling exists.
-    let sends = 0;
-    global.fetch = async () => {
-      sends++;
-      return { ok: false, headers: new Map([['retry-after', '0']]),
-               json: async () => ({ error: { code: 130429, message: 'Throughput rate limit reached' } }) };
-    };
-
+  // 4 / 80007 / 130429 are limits on the ACCOUNT, so walking on to the next contact only meets them again,
+  // and handing this contact to the ladder punished one person for the account's pace. The loop parks instead.
+  testAsync('a rate limit that never clears parks the campaign, never the contact', async () => {
+    const savedFloor = M.BACKOFF.rateFloorMs;
+    M.BACKOFF.rateFloorMs = 5;   // a real timer: a zero wait never yields to the event loop
+    const to = [];
     try {
-      startLoop();
-      const until = Date.now() + 8000;
-      const rowQ = db.prepare('SELECT skipped_reason, error_code, attempts, retry_after FROM run_recipients WHERE run_id = ? AND phone = ?');
-      let row;
-      while (Date.now() < until) {
-        row = rowQ.get(runId, '919300000777');
-        if (row.skipped_reason === 'retry') break;
-        await new Promise(r => setTimeout(r, 25));
-      }
-      // The loop is now parked on a three-hour deadline, which is the correct
-      // place for it to be. Stop it so the suite is not.
-      flags.stopFlag = true;
-      const gone = Date.now() + 4000;
-      while (flags.running && Date.now() < gone) await new Promise(r => setTimeout(r, 25));
-
-      assert.equal(row.skipped_reason, 'retry',
-        'the contact belongs on the ladder — a rate limit is about the moment, so it is not a failure to report');
-      assert.equal(row.error_code, 130429, 'stamped with what Meta actually said, for the skip report');
-      assert.ok(row.retry_after > Date.now(),
-        'and parked on a real deadline rather than retried in a tight loop');
-      assert.equal(sends, RATE_LIMIT_RETRIES + 1,
-        `the ceiling has to bite: one send plus ${RATE_LIMIT_RETRIES} in-loop backoffs, then the ladder — `
-        + 'without it this contact is re-sent for as long as the limit lasts and nobody else is reached');
-      assert.equal(flags.running, false, 'and the loop lets go');
-    } finally {
-      global.fetch = saved.fetch;
-      CFGr.accessToken = saved.token; CFGr.phoneNumberId = saved.phone;
-      S.config.delaySec = saved.delay; S.config.dailyCap = saved.cap;
-      W.days = saved.days; W.enabled = saved.enabled;
-      S.currentRunId = saved.run; S.phase = saved.phase;
-      flags.stopFlag = false; flags.pauseFlag = false;
-      if (hadC) fsr.writeFileSync(FILESr.campaign, prevC); else fsr.rmSync(FILESr.campaign, { force: true });
-      if (hadW) fsr.writeFileSync(FILESr.warmup, prevW);   else fsr.rmSync(FILESr.warmup, { force: true });
-    }
+      await withLoop(async (u, o) => {
+        to.push(JSON.parse(o.body).to);
+        return { ok: false, headers: new Map([['retry-after', '0']]),
+                 json: async () => ({ error: { code: 130429, message: 'Throughput rate limit reached' } }) };
+      }, async h => {
+        const run = h.stage([{ dialStr: '919300000777', name: 'Asha' }, { dialStr: '919300000778', name: 'Rahul' }], 'rate-limited');
+        h.start();
+        assert.ok(await h.until(() => to.length >= 6), 'the loop keeps probing the same contact while the limit lasts');
+        const row = h.row(run, '919300000777');
+        assert.equal(row.skipped_reason, null, 'still pending: nothing about this contact failed');
+        assert.equal(row.attempts, 0, 'and no ladder rung was spent on the account\'s limit');
+        assert.ok(to.every(p => p === '919300000777'), 'nobody else is tried into the same limit');
+        assert.match(h.M.S.pauseReason || '', /rate limit.*\[130429\].*resumes at/i, 'the pause names the limit and when it lifts');
+        assert.equal(h.M.flags.pauseFlag, false, 'the loop\'s own pause: it lifts by itself, and Resume is refused');
+      });
+    } finally { M.BACKOFF.rateFloorMs = savedFloor; }
   });
   // A rate limit answering a send that was in flight when the campaign was
   // parked under the flag must not repaint the park. Over the operator's Pause
@@ -11910,7 +11864,9 @@ console.log('\na Reset that lands mid-send');
   // again instead of spending a probe the moment the process comes back.
   testAsync('the 131048 park survives a restart — derived from the queue, not remembered', async () => {
     let sends = 0;
-    await withLoop(async () => graphOk(`wamid.t48r.${++sends}`), async h => {
+    // Only sends are counted: the boot's quality re-read is not a probe.
+    await withLoop(async u => (String(u).endsWith('/messages') ? graphOk(`wamid.t48r.${++sends}`)
+                                                               : { ok: true, headers: new Map(), json: async () => ({}) }), async h => {
       const { S, flags } = h.M;
       const p = ['919000032121', '919000032122'];
       const run = h.stage(p.map(dialStr => ({ dialStr, name: 'Rahul' })), 'throttle-restart');
@@ -12007,14 +11963,13 @@ console.log('\na Reset that lands mid-send');
     });
   });
 
-  // A thrown fetch (DNS, TLS, no network) is a moment, not three hours: it goes
-  // through the same in-loop backoff a rate limit gets, and only lands on the
-  // ladder after RATE_LIMIT_RETRIES straight misses.
+  // A fetch that provably never left (DNS here) is a moment, not three hours: it goes through
+  // the in-loop backoff, and only lands on the ladder after RATE_LIMIT_RETRIES straight misses.
   testAsync('a thrown fetch is transient — in-loop backoff first, the ladder only after', async () => {
     const saved = { token: CFGr.accessToken, phone: CFGr.phoneNumberId, fetch: global.fetch,
                     header: S.config.headerAssetId };
     CFGr.accessToken = 't'; CFGr.phoneNumberId = 'p'; S.config.headerAssetId = null;
-    global.fetch = async () => { throw new Error('ECONNRESET'); };
+    global.fetch = async () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } }); };
     try {
       const r = await M.sendTemplate({ name: 'X', dialStr: '919300000901' });
       assert.equal(r.ok, false);
@@ -12037,20 +11992,20 @@ console.log('\na Reset that lands mid-send');
     o.signal?.addEventListener('abort', () => rej(o.signal.reason)));
   const orHang = (p, ms = 1000) => Promise.race([p, new Promise(r => setTimeout(() => r('still waiting'), ms))]);
 
-  testAsync('a campaign send that never answers times out into the transient path', async () => {
+  testAsync('a campaign send that never answers times out into the unknown path', async () => {
     const { TIMEOUTS } = require('./src/config');
-    const saved = { fetch: global.fetch, graphMs: TIMEOUTS.graphMs, header: S.config.headerAssetId };
-    TIMEOUTS.graphMs = 20; S.config.headerAssetId = null;
+    const saved = { fetch: global.fetch, sendMs: TIMEOUTS.sendMs, header: S.config.headerAssetId };
+    TIMEOUTS.sendMs = 20; S.config.headerAssetId = null;
     global.fetch = hungFetch;
     try {
       const t0 = Date.now();
       const r = await orHang(M.sendTemplate({ name: 'X', dialStr: '919300000905' }));
       assert.notEqual(r, 'still waiting', 'the send must carry a timeout — without one a wedged socket holds the whole loop');
-      assert.equal(r.errorCode, -1, 'an abort is a network failure like any other…');
-      assert.equal(r.transient, true, '…so the loop backs off and retries this contact in seconds, not on the ladder');
-      assert.ok(Date.now() - t0 < 500, 'and it is the Graph timeout that ended it, not a five-minute one');
+      assert.equal(r.errorCode, -2, 'an abort after the request went out is an outcome nobody knows…');
+      assert.equal(r.unknown, true, '…so the loop parks it for Meta\'s delivery report instead of re-sending in seconds');
+      assert.ok(Date.now() - t0 < 500, 'and it is the send timeout that ended it, not a five-minute one');
     } finally {
-      global.fetch = saved.fetch; TIMEOUTS.graphMs = saved.graphMs; S.config.headerAssetId = saved.header;
+      global.fetch = saved.fetch; TIMEOUTS.sendMs = saved.sendMs; S.config.headerAssetId = saved.header;
     }
   });
 
@@ -12224,12 +12179,9 @@ console.log('\na Reset that lands mid-send');
     });
   });
 
-  // A test send is a template this number really sent, and reconcileWarmupDays
-  // already counts its day at the next boot. Only the loop marked the day live,
-  // so a day of test sends alone climbed no rung until a restart — and then the
-  // ceiling on screen moved with nothing sent in between. withLoop snapshots
-  // W.days and warmup.json, so marking the day here writes nothing that lasts.
-  testAsync('a test send counts as a sending day live, as it already does after a reboot', async () => {
+  // A9: a test send proves nothing about sending steadily to a list, so a day of test
+  // sends alone is not a warm-up day — neither live nor when the next boot reconciles.
+  testAsync('a day of test sends alone is not a warm-up sending day, live or after a reboot', async () => {
     await withLoop(async url => {
       if (String(url).includes('/message_templates')) return templateList('warm_day');
       if (String(url).endsWith('/messages')) return graphOk('wamid.warmday.1');
@@ -12241,8 +12193,14 @@ console.log('\na Reset that lands mid-send');
       W.days = W.days.filter(d => d !== todayKey());      // nothing has gone out today
       const r = await callRoute('post', '/test-send', { numbers: ['+919000033021'] });
       assert.equal(r.ok, true, 'the stubbed send was accepted');
-      assert.ok(W.days.includes(todayKey()),
-        'the day a template went out is a sending day, whichever button sent it');
+      assert.ok(!W.days.includes(todayKey()), 'testing the template on your own phone must not climb the ladder');
+      const ids = ['wamid.a9.test', 'wamid.a9.real'];
+      try {
+        h.M.recordOutbound({ wamid: ids[0], waId: '919000033022', at: Date.UTC(2001, 0, 1, 6), test: true });
+        h.M.recordOutbound({ wamid: ids[1], waId: '919000033022', at: Date.UTC(2001, 0, 2, 6) });
+        const days = h.M.sendingDays();
+        assert.ok(days.includes('2001-01-02') && !days.includes('2001-01-01'), 'and the boot-time reconcile does not count it either');
+      } finally { h.M.db.prepare('DELETE FROM messages WHERE wamid IN (?, ?)').run(...ids); }
     });
   });
 }
@@ -12366,7 +12324,9 @@ test('a restart resumes the loop\'s own pause and respects the operator\'s', () 
 // injected so the suite never waits the real ten seconds.
 testAsync('Stop, Pause or Reset inside the restart grace window is honoured; left alone, it resumes', async () => {
   let sends = 0;
-  await withLoop(async () => graphOk(`wamid.grace.${++sends}`), async h => {
+  // Only sends are counted: the boot now asks Meta for the quality rating first, and that read is not a message.
+  await withLoop(async u => (String(u).endsWith('/messages') ? graphOk(`wamid.grace.${++sends}`)
+                                                             : { ok: true, headers: new Map(), json: async () => ({}) }), async h => {
     const { S, flags } = h.M;
     // A fresh run per action: Stop and Reset now close the queue they end
     // (Stop is final), so the next boot over the same run would find nobody
@@ -12603,6 +12563,880 @@ test('the tracked backup scripts and the README that documents them carry no hos
   assert.doesNotMatch(read('scripts/backup.sh') + read('scripts/wa-backup.service') + read('README.md'), /\/home\/[a-z]/,
     'a real hosting username in a public repo is exactly what docs/ is gitignored for');
 });
+
+// ── Send-pipeline hardening (2026-12) ─────────────────────────────────────────
+console.log('\nsend pipeline — params, ambiguous sends, account faults, test sends');
+{
+  const M = require('./server');
+  const fss = require('node:fs');
+  const { CFG: cfgS, FILES: filesS, TIMEOUTS: timeoutsS } = require('./src/config');
+
+  // A16: campaign.json is the only record of which run is current and who paused it.
+  test('writeJSON fsyncs the file before the rename and the directory after it', () => {
+    const { writeJSON } = require('./src/lib/store');
+    const real = { fsync: fss.fsyncSync, rename: fss.renameSync };
+    const order = [];
+    fss.fsyncSync = fd => { order.push('fsync'); return real.fsync(fd); };
+    fss.renameSync = (a, b) => { order.push('rename'); return real.rename(a, b); };
+    const file = require('path').join(process.env.WA_DATA_DIR, 'durable-test.json');
+    try {
+      writeJSON(file, { a: 1 });
+      assert.deepEqual(order, ['fsync', 'rename', 'fsync'],
+        'without the first fsync a power cut can leave an empty file renamed over the good one; without the second the rename itself can be lost');
+      assert.deepEqual(JSON.parse(fss.readFileSync(file, 'utf8')), { a: 1 });
+    } finally { Object.assign(fss, { fsyncSync: real.fsync, renameSync: real.rename }); fss.rmSync(file, { force: true }); }
+  });
+
+  // ── A1: the {{n}} values a live campaign sends ────────────────────────────────
+  const settingsRoute = (path, body) => callRoute('post', path, body, './src/routes/settings');
+  const withPhase = async (phase, reason, pauseFlag, fn) => {
+    const saved = { phase: M.S.phase, reason: M.S.pauseReason, pf: M.flags.pauseFlag,
+                    count: M.S.config.paramCount, values: M.S.config.paramValues, logs: M.S.logs.length };
+    Object.assign(M.S, { phase, pauseReason: reason }); M.flags.pauseFlag = pauseFlag;
+    try { await fn(); } finally {
+      Object.assign(M.S, { phase: saved.phase, pauseReason: saved.reason }); M.flags.pauseFlag = saved.pf;
+      M.S.config.paramCount = saved.count; M.S.config.paramValues = saved.values;
+    }
+  };
+
+  testAsync('/api/params is refused while a campaign sends, and during any pause the operator did not ask for', async () => {
+    for (const [phase, reason, pf, why] of [
+      ['running', null, false, 'mid-send: a reload of the dashboard used to rewrite the price for everyone left'],
+      ['waiting', 'In progress — retrying 3 contacts', false, 'waiting on the ladder is still the same campaign'],
+      ['paused', 'Night pause — campaigns send only between 5:00 am and 11:00 pm IST.', false, 'a loop-owned pause resumes by itself'],
+      ['paused', 'Campaign paused — Access token expired [190]', true, 'a halt resumes with Resume, not with an edit'],
+    ]) {
+      await withPhase(phase, reason, pf, async () => {
+        M.S.config.paramCount = 1; M.S.config.paramValues = [{ source: 'fixed', value: '₹499' }];
+        const r = await settingsRoute('/params', { paramValues: [{ source: 'fixed', value: '' }] });
+        assert.equal(r.ok, false, why);
+        assert.match(r.error, /Pause it/, 'the refusal names the way to edit: the operator\'s own Pause');
+        assert.deepEqual(M.S.config.paramValues, [{ source: 'fixed', value: '₹499' }], `nothing written — ${why}`);
+      });
+    }
+  });
+
+  testAsync('an operator\'s Pause unlocks the values, logs before → after, and re-snapshots the run', async () => {
+    const run = M.startRun('param-pause');
+    const savedRun = M.S.currentRunId;
+    M.S.currentRunId = run;
+    try {
+      await withPhase('paused', M.USER_PAUSE, true, async () => {
+        M.S.config.paramCount = 2;
+        M.S.config.paramValues = [{ source: 'name', value: '' }, { source: 'fixed', value: '₹499' }];
+        M.snapshotRunParams(run);
+        const r = await settingsRoute('/params', { paramValues: [{ source: 'name' }, { source: 'fixed', value: '₹449' }] });
+        assert.equal(r.ok, true, r.error);
+        assert.ok(M.S.logs.some(l => /₹499/.test(l.msg) && /₹449/.test(l.msg)),
+          'a change to what a live campaign says is logged with both values, so the report can explain the switch');
+        assert.equal(M.runParams(run).body[1].value, '₹449', 'the run sends the new value from the next contact on');
+      });
+    } finally { M.S.currentRunId = savedRun; }
+  });
+
+  testAsync('the loop sends the run\'s snapshot, not whatever S.config says by then', async () => {
+    const bodies = [];
+    await withLoop(async (u, o) => { bodies.push(JSON.parse(o.body)); return graphOk(`wamid.snap.${bodies.length}`); }, async h => {
+      h.M.S.config.paramCount = 1;
+      h.M.S.config.paramValues = [{ source: 'fixed', value: '₹499' }];
+      const run = h.stage([{ dialStr: '919000044101', name: 'Asha' }], 'snapshot');
+      h.M.S.currentRunId = run;
+      h.M.snapshotRunParams(run);
+      h.M.S.config.paramValues = [{ source: 'fixed', value: '' }];   // e.g. a reload's default, or a re-adopt
+      h.start();
+      await h.until(() => bodies.length === 1);
+      assert.equal(bodies[0].template.components[0].parameters[0].text, '₹499',
+        'nothing outside a deliberate operator-paused edit may change what a live campaign says');
+    });
+  });
+
+  // The browser half: app.jsx keeps its slot logic inside <param-slots> fences so it runs here as plain JS.
+  test('the dashboard shows the server\'s values on load and saves only after a real edit', () => {
+    const src = fss.readFileSync(require('path').join(__dirname, 'public', 'app.jsx'), 'utf8');
+    const block = /\/\/ <param-slots>\n([\s\S]*?)\/\/ <\/param-slots>/.exec(src);
+    assert.ok(block, 'app.jsx must keep its slot logic inside the <param-slots> fence this test reads');
+    const f = new Function(`${block[1]}; return { slotsToShow, shouldAutosave, OPERATOR_PAUSE, paramsEditable };`)();
+    const server = [{ source: 'name', value: '' }, { source: 'fixed', value: '₹499' }];
+    const blank  = [{ source: 'name', value: '' }, { source: 'fixed', value: '' }];
+    assert.deepEqual(f.slotsToShow({ count: 2, server, local: blank, dirty: false }), server,
+      'a fresh page shows what the campaign is sending — the defaults it used to show were then saved over it');
+    assert.equal(f.shouldAutosave({ dirty: false, count: 2, authed: true }), false,
+      'opening the dashboard must never write: the 400 ms autosave sent the blank defaults to a live campaign');
+    const edited = [{ source: 'name', value: '' }, { source: 'fixed', value: '₹449' }];
+    assert.deepEqual(f.slotsToShow({ count: 2, server, local: edited, dirty: true }), edited, 'an edit is kept on screen');
+    assert.equal(f.shouldAutosave({ dirty: true, count: 2, authed: true }), true);
+    assert.deepEqual(f.slotsToShow({ count: 3, server, local: [], dirty: false })[2], { source: 'fixed', value: '' },
+      'a slot the server has not sized yet gets the default');
+    assert.equal(f.OPERATOR_PAUSE, M.USER_PAUSE, 'the browser recognises the operator\'s pause by the exact string the server writes');
+    assert.equal(f.paramsEditable({ phase: 'running' }), false);
+    assert.equal(f.paramsEditable({ phase: 'paused', pauseReason: M.USER_PAUSE }), true);
+    assert.equal(f.paramsEditable({ phase: 'idle' }), true);
+  });
+
+  // ── A2: a send whose outcome nobody knows is parked, never re-sent at once ────
+  const statusEnvelope = status => ({ object: 'whatsapp_business_account',
+    entry: [{ changes: [{ field: 'messages', value: { statuses: [status] } }] }] });
+  const ingestS = require('./src/services/ingest');
+  // Hangs until its own timeout fires: Meta may have accepted it, the answer never came back.
+  const acceptedThenSilent = (u, o = {}) => new Promise((_, rej) =>
+    o.signal?.addEventListener('abort', () => rej(o.signal.reason)));
+  const netErr = code => Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error(code), { code }) });
+
+  test('only an error that proves the request never left counts as never sent', () => {
+    for (const code of ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT', 'ERR_TLS_CERT_ALTNAME_INVALID', 'CERT_HAS_EXPIRED']) {
+      assert.equal(M.requestNeverSent(netErr(code)), true, `${code} fails before a byte of the request reaches Meta`);
+    }
+    const agg = Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new AggregateError([Object.assign(new Error('x'), { code: 'ECONNREFUSED' })]), {}) });
+    assert.equal(M.requestNeverSent(agg), true, 'happy-eyeballs wraps the refusals in an AggregateError');
+    assert.equal(M.requestNeverSent(netErr('ECONNRESET')), false, 'a reset can land after Meta read the request');
+    assert.equal(M.requestNeverSent(new DOMException('timed out', 'TimeoutError')), false, 'a timeout says nothing about whether Meta sent it');
+    assert.equal(M.requestNeverSent(new Error('ECONNRESET')), false, 'no code is no proof');
+    assert.equal(M.requestNeverSent(Object.assign(new Error('upload'), { beforeSend: true })), true);
+  });
+
+  test('Retry-After is read as seconds or as an HTTP-date', () => {
+    const now = Date.UTC(2026, 11, 7, 10, 0, 0);
+    assert.equal(M.retryAfterMs('120', now), 120000);
+    assert.equal(M.retryAfterMs(new Date(now + 90000).toUTCString(), now), 90000,
+      'parseInt of an HTTP-date is NaN, and sleepUntil(NaN) does not sleep at all');
+    assert.equal(M.retryAfterMs(new Date(now - 5000).toUTCString(), now), 0);
+    assert.equal(M.retryAfterMs('soon', now), null);
+    assert.equal(M.retryAfterMs(undefined, now), null);
+  });
+
+  test('a campaign send waits 60 s for Meta, other Graph calls keep 30 s', () => {
+    assert.equal(timeoutsS.sendMs, 60_000, 'a slow accept that is cut off at 30 s becomes an outcome nobody knows');
+    assert.equal(timeoutsS.graphMs, 30_000);
+  });
+
+  testAsync('sendTemplate tells "never left" from "nobody knows", and tags every campaign send', async () => {
+    const saved = { fetch: global.fetch, sendMs: timeoutsS.sendMs, header: M.S.config.headerAssetId };
+    M.S.config.headerAssetId = null;
+    const c = { name: 'Asha', dialStr: '919000044201' };
+    try {
+      global.fetch = async () => { throw netErr('ENOTFOUND'); };
+      let r = await M.sendTemplate(c);
+      assert.equal(r.transient, true, 'DNS failed, nothing reached Meta: retrying in seconds is safe');
+      assert.equal(r.errorCode, -1);
+      for (const [why, stub] of [
+        ['a reset after the request went out', async () => { throw netErr('ECONNRESET'); }],
+        ['a timeout', acceptedThenSilent],
+        ['a 200 whose body is not JSON', async () => ({ ok: true, headers: new Map(), json: async () => { throw new SyntaxError('Unexpected token <'); } })],
+        ['a 200 with no message id', async () => ({ ok: true, headers: new Map(), json: async () => ({}) })],
+      ]) {
+        global.fetch = stub; timeoutsS.sendMs = 20;
+        r = await M.sendTemplate(c);
+        assert.equal(r.unknown, true, `${why}: Meta may have sent it`);
+        assert.equal(r.errorCode, -2, why);
+        assert.ok(!r.transient && !r.rateLimit, `${why} must not take the in-loop re-send`);
+      }
+      let body;
+      global.fetch = async (u, o) => { body = JSON.parse(o.body); return graphOk('wamid.tag.1'); };
+      await M.sendTemplate(c, { tag: 'run:7:3:2' });
+      assert.equal(body.biz_opaque_callback_data, 'run:7:3:2', 'the status webhook echoes this back, which is what lets an unanswered send be matched later');
+      await M.sendTemplate(c);
+      assert.equal('biz_opaque_callback_data' in body, false, 'a test send has no queue row to match');
+    } finally {
+      global.fetch = saved.fetch; timeoutsS.sendMs = saved.sendMs; M.S.config.headerAssetId = saved.header;
+    }
+  });
+
+  testAsync('a send that times out after Meta accepted it goes out ONCE until the confirm window passes', async () => {
+    const bodies = [];
+    const savedMs = timeoutsS.sendMs;
+    timeoutsS.sendMs = 30;
+    try {
+      await withLoop(async (u, o) => {
+        bodies.push(JSON.parse(o.body));
+        return bodies.length === 1 ? acceptedThenSilent(u, o) : graphOk('wamid.second.1');
+      }, async h => {
+        const run = h.stage([{ dialStr: '919000044211', name: 'Rahul' }], 'unknown-once');
+        h.start();
+        assert.ok(await h.until(() => h.row(run, '919000044211').error_code === -2), 'parked as "no answer"');
+        await new Promise(r => setTimeout(r, 300));
+        const row = h.row(run, '919000044211');
+        assert.equal(bodies.length, 1, 'no inline re-send: a timeout is not proof Meta did not deliver it');
+        assert.equal(row.skipped_reason, 'retry');
+        assert.ok(Math.abs(row.retry_after - Date.now() - M.CONFIRM_WAIT_MS) < 5000, 'parked for the confirm window');
+        assert.equal(bodies[0].biz_opaque_callback_data, `run:${run}:0:1`);
+        // A11 too: the loop sleeps toward a 30-minute deadline and must wake when an earlier one appears.
+        h.M.db.prepare('UPDATE run_recipients SET retry_after = ? WHERE run_id = ?').run(Date.now() - 1, run);
+        assert.ok(await h.until(() => bodies.length === 2, 4000), 'with no delivery report the window passes and it is tried again');
+        assert.equal(bodies[1].biz_opaque_callback_data, `run:${run}:0:2`, 'the second try is tagged as the second');
+        assert.ok(await h.until(() => h.row(run, '919000044211').wamid === 'wamid.second.1'));
+      });
+    } finally { timeoutsS.sendMs = savedMs; }
+  });
+
+  testAsync('a late status webhook settles the unanswered send — stamped, recorded, never re-sent', async () => {
+    let sends = 0;
+    const savedMs = timeoutsS.sendMs;
+    timeoutsS.sendMs = 30;
+    try {
+      await withLoop(async (u, o) => { sends++; return acceptedThenSilent(u, o); }, async h => {
+        const run = h.stage([{ dialStr: '919000044221', name: 'Marco' }], 'unknown-late');
+        h.start();
+        assert.ok(await h.until(() => h.row(run, '919000044221').error_code === -2));
+        ingestS.processEnvelope(statusEnvelope({ id: 'wamid.late.1', status: 'delivered', timestamp: String(Math.floor(Date.now() / 1000)),
+          recipient_id: '919000044221', biz_opaque_callback_data: `run:${run}:0:1` }));
+        const row = h.row(run, '919000044221');
+        assert.equal(row.wamid, 'wamid.late.1', 'the queue learns the send went out');
+        assert.equal(row.skipped_reason, null, 'and stops owing this contact a message');
+        const msg = h.M.db.prepare('SELECT run_id, status, wa_id FROM messages WHERE wamid = ?').get('wamid.late.1');
+        assert.deepEqual({ ...msg }, { run_id: run, status: 'delivered', wa_id: '919000044221' }, 'the message row exists, so the funnel and the thread can show it');
+        assert.ok(await h.until(() => h.M.S.phase === 'done', 3000), 'nothing left waiting, so the run finishes now rather than in 30 minutes');
+        assert.equal(sends, 1, 'one message, not two');
+        ingestS.processEnvelope(statusEnvelope({ id: 'wamid.late.1', status: 'delivered', biz_opaque_callback_data: `run:${run}:0:1` }));
+        assert.equal(h.row(run, '919000044221').wamid, 'wamid.late.1', 'a redelivery changes nothing');
+      });
+    } finally { timeoutsS.sendMs = savedMs; }
+  });
+
+  testAsync('a status that beats the timeout is held, then settles the row the moment it is parked', async () => {
+    let sends = 0, run;
+    const savedMs = timeoutsS.sendMs;
+    timeoutsS.sendMs = 30;
+    try {
+      await withLoop(async (u, o) => {
+        sends++;
+        ingestS.processEnvelope(statusEnvelope({ id: 'wamid.early.1', status: 'sent', biz_opaque_callback_data: JSON.parse(o.body).biz_opaque_callback_data }));
+        return acceptedThenSilent(u, o);
+      }, async h => {
+        run = h.stage([{ dialStr: '919000044231', name: 'Sarah' }], 'unknown-early');
+        h.start();
+        assert.ok(await h.until(() => h.row(run, '919000044231').wamid === 'wamid.early.1'),
+          'the held status names its queue row, so the park settles at once');
+        assert.ok(await h.until(() => h.M.S.phase === 'done', 3000));
+        assert.equal(sends, 1);
+      });
+    } finally { timeoutsS.sendMs = savedMs; }
+  });
+
+  // A13: the wait after an account-level rate limit.
+  test('a rate limit waits Retry-After when Meta sends one, else 60 s doubling to 15 minutes', () => {
+    assert.equal(M.rateWait(1, null), 60_000);
+    assert.equal(M.rateWait(2, null), 120_000, 'a limit that is still there a minute later is not a burst');
+    assert.equal(M.rateWait(9, null), 15 * 60_000, 'capped, so a campaign is never parked for hours on a guess');
+    assert.equal(M.rateWait(3, 5_000), 5_000, 'Meta\'s own number wins');
+    assert.equal(M.rateWait(1, 0), M.BACKOFF.rateFloorMs, 'a zero header is not a tight loop');
+  });
+
+  testAsync('sendTemplate reads an HTTP-date Retry-After on a rate limit', async () => {
+    const saved = global.fetch;
+    const when = new Date(Date.now() + 90_000).toUTCString();
+    global.fetch = async () => ({ ok: false, status: 429, headers: new Map([['retry-after', when]]),
+      json: async () => ({ error: { code: 80007, message: 'Rate limit hit' } }) });
+    try {
+      const r = await M.sendTemplate({ name: 'Asha', dialStr: '919000044251' });
+      assert.equal(r.rateLimit, true);
+      assert.ok(r.retryAfter > 80_000 && r.retryAfter <= 90_000, `parseInt read "${when}" as NaN and the loop did not wait at all`);
+    } finally { global.fetch = saved; }
+  });
+
+  testAsync('a network failure the ladder returns gets its in-loop retries again', async () => {
+    let sends = 0;
+    const saved = M.BACKOFF.transientMs;
+    M.BACKOFF.transientMs = 0;
+    try {
+      await withLoop(async () => { sends++; throw netErr('ENOTFOUND'); }, async h => {
+        const run = h.stage([{ dialStr: '919000044241', name: 'Asha' }], 'transient-again');
+        h.start();
+        const first = M.RATE_LIMIT_RETRIES + 1;
+        assert.ok(await h.until(() => h.row(run, '919000044241').skipped_reason === 'retry'));
+        assert.equal(sends, first);
+        h.M.db.prepare('UPDATE run_recipients SET retry_after = ? WHERE run_id = ?').run(Date.now() - 1, run);
+        assert.ok(await h.until(() => sends >= first * 2 && h.row(run, '919000044241').attempts === 2, 4000),
+          'the counter used to survive the ladder, so the returning contact went straight back after one try');
+        assert.equal(sends, first * 2);
+      });
+    } finally { M.BACKOFF.transientMs = saved; }
+  });
+
+  // ── A3: faults about the account, not the contact ─────────────────────────────
+  test('the new codes are classified, and conservatively', () => {
+    for (const c of [1, 2, 133004, 131066]) assert.equal(M.skipDisposition(c), 'retry', `${c} is Meta saying "not now"`);
+    for (const c of [0, 131005, 131037, 131052, 131053, 131008]) {
+      assert.equal(M.haltsCampaign(c), true, `${c} fails every send the same way, so walking the list only spends it`);
+      assert.equal(M.skipDisposition(c), 'fix');
+    }
+    assert.equal(M.haltsCampaign(100, 33), true, '100 with subcode 33 is a wrong phone number id: every send fails');
+    assert.equal(M.haltsCampaign(100), false, 'plain 100 is often one bad row');
+    for (const c of [131062, 131065]) assert.equal(M.skipDisposition(c), 'unclassified', `${c} is reported, never retried, never written off`);
+    for (const c of [0, 1, 2, 131005, 131037, 133004, 131060, 131062, 131065, 131066]) assert.ok(M.explainError(c), `${c} gets a sentence, not a bare number`);
+    assert.deepEqual(M.backoffFor(131066, { retriesDefault: 5, retries131049: 3 }), M.backoffFor(131049, { retriesDefault: 5, retries131049: 3 }),
+      '131066 replaces 131049 from March 2027 and keeps its day-apart rungs');
+  });
+
+  testAsync('Meta\'s is_transient puts an unlisted code on the ladder instead of the failed pile', async () => {
+    await withLoop(async () => graphErr({ code: 135000, message: 'Generic user error', is_transient: true }), async h => {
+      const run = h.stage([{ dialStr: '919000044301', name: 'Asha' }], 'is-transient');
+      h.start();
+      assert.ok(await h.until(() => h.row(run, '919000044301').skipped_reason !== null));
+      assert.equal(h.row(run, '919000044301').skipped_reason, 'retry', 'Meta said try again; giving up was the report inventing finality');
+    });
+  });
+
+  testAsync('100 with subcode 33 halts the campaign as a wrong phone number id', async () => {
+    let sends = 0;
+    await withLoop(async () => { sends++; return graphErr({ code: 100, error_subcode: 33, message: 'Unsupported post request' }); }, async h => {
+      const run = h.stage([{ dialStr: '919000044311', name: 'Rahul' }, { dialStr: '919000044312', name: 'Marco' }], 'subcode-33');
+      h.start();
+      assert.ok(await h.until(() => h.M.flags.pauseFlag));
+      assert.equal(sends, 1, 'one probe, not the whole list');
+      assert.match(h.M.S.pauseReason, /Phone Number ID/, 'the pause names the fix');
+      assert.equal(h.row(run, '919000044311').skipped_reason, null, 'and the contact stays pending for Resume');
+    });
+  });
+
+  testAsync('five contacts in a row failing the same way pause the campaign, whatever the code', async () => {
+    const to = [];
+    await withLoop(async (u, o) => { to.push(JSON.parse(o.body).to); return graphErr({ code: 135000, message: 'Generic user error' }); }, async h => {
+      const phones = Array.from({ length: 7 }, (_, i) => `91900004432${i}`);
+      const run = h.stage(phones.map((dialStr, i) => ({ dialStr, name: `Asha ${i}` })), 'breaker');
+      h.start();
+      assert.ok(await h.until(() => h.M.flags.pauseFlag), 'an unlisted code on every contact is the account, not the contacts');
+      assert.equal(to.length, 5, 'stopped at five, not at seven hundred');
+      assert.match(h.M.S.pauseReason, /5 contacts in a row.*\[135000\]/);
+      assert.equal(h.row(run, phones[5]).skipped_reason, null, 'the rest are still owed their message');
+    });
+  });
+
+  testAsync('the same code on many contacts is normal when it is about each recipient', async () => {
+    let sends = 0;
+    await withLoop(async () => { sends++; return graphErr({ code: 131026, message: 'Message undeliverable' }); }, async h => {
+      const phones = Array.from({ length: 6 }, (_, i) => `91900004433${i}`);
+      h.stage(phones.map((dialStr, i) => ({ dialStr, name: `Rahul ${i}` })), 'breaker-exempt');
+      h.start();
+      assert.ok(await h.until(() => h.M.S.phase === 'done'), 'a list with many dead numbers is not an account fault');
+      assert.equal(sends, 6);
+      assert.equal(h.M.flags.pauseFlag, false);
+    });
+  });
+
+  test('five delivery failures in a row with the same code pause a live campaign from the webhook too', () => {
+    const run = M.startRun('breaker-webhook');
+    const saved = { run: M.S.currentRunId, phase: M.S.phase, reason: M.S.pauseReason, pf: M.flags.pauseFlag };
+    Object.assign(M.S, { currentRunId: run, phase: 'waiting', pauseReason: null });
+    M.flags.pauseFlag = false;
+    try {
+      for (let i = 0; i < 4; i++) M.handleDeliveryFailure({ waId: `91900004434${i}`, runId: run, wamid: `wamid.br.${i}`, code: 131000 });
+      assert.equal(M.flags.pauseFlag, false, 'four is not yet a pattern');
+      M.handleDeliveryFailure({ waId: '919000044349', runId: run, wamid: 'wamid.br.9', code: 131000 });
+      assert.equal(M.flags.pauseFlag, true, 'Meta accepts, then refuses: the breaker has to listen where the refusals actually arrive');
+      assert.match(M.S.pauseReason, /\[131000\]/);
+    } finally {
+      Object.assign(M.S, { currentRunId: saved.run, phase: saved.phase, pauseReason: saved.reason });
+      M.flags.pauseFlag = saved.pf;
+    }
+  });
+
+  // ── A4 / B7: a template is sendable only if every part of it can be filled ────
+  const tmplOf = components => ({ name: 'promo_x', status: 'APPROVED', category: 'MARKETING', language: 'en', components });
+  const BODY = { type: 'BODY', text: 'Hi {{1}}, new prices are in.' };
+
+  test('a TEXT header {{1}} and a dynamic link become slots of their own, in send order', () => {
+    const t = M.shapeTemplate(tmplOf([
+      { type: 'HEADER', format: 'TEXT', text: 'Offer for {{1}}' }, BODY,
+      { type: 'BUTTONS', buttons: [{ type: 'QUICK_REPLY', text: 'Stop promotions' },
+                                   { type: 'URL', text: 'Shop now', url: 'https://shop.example/p/{{1}}' },
+                                   { type: 'URL', text: 'Site', url: 'https://shop.example/' }] },
+    ]));
+    assert.deepEqual(t.extraSlots.map(x => x.key), ['header', 'button:1'],
+      'Meta wants the header value and the link suffix as their own components, or it refuses the send (132000)');
+    assert.ok(t.extraSlots.every(x => x.label), 'each slot carries the words the dashboard shows for it');
+    assert.equal(t.unsupported, null);
+    assert.deepEqual(M.shapeTemplate(tmplOf([BODY])).extraSlots, []);
+  });
+
+  test('a part this app cannot fill marks the whole template unsupported, with a sentence', () => {
+    for (const [what, comps] of [
+      ['a location header', [{ type: 'HEADER', format: 'LOCATION' }, BODY]],
+      ['a copy-code button', [BODY, { type: 'BUTTONS', buttons: [{ type: 'COPY_CODE', example: 'SAVE10' }] }]],
+      ['a flow button', [BODY, { type: 'BUTTONS', buttons: [{ type: 'FLOW', text: 'Book' }] }]],
+      ['a catalog button', [BODY, { type: 'BUTTONS', buttons: [{ type: 'CATALOG', text: 'View' }] }]],
+      ['a carousel', [BODY, { type: 'CAROUSEL', cards: [] }]],
+    ]) {
+      const t = M.shapeTemplate(tmplOf(comps));
+      assert.ok(t.unsupported, `${what}: sending it would fail for every contact`);
+      assert.match(t.unsupported, /pick|choose/i, `${what}: the sentence names the way out`);
+    }
+  });
+
+  testAsync('adopting such a template sizes the slots and refuses what it cannot fill', async () => {
+    const saved = { ...M.S.config };
+    try {
+      M.adoptTemplate('promo_x', { templates: [M.shapeTemplate(tmplOf([
+        { type: 'HEADER', format: 'TEXT', text: 'Offer for {{1}}' }, BODY,
+        { type: 'BUTTONS', buttons: [{ type: 'URL', text: 'Shop now', url: 'https://shop.example/p/{{1}}' }] }]))] }, 'en');
+      assert.equal(M.S.config.paramCount, 1);
+      assert.equal(M.S.config.paramValues.length, 3, 'one body slot, the header, the link');
+      assert.deepEqual(M.S.config.extraSlots.map(x => x.key), ['header', 'button:0']);
+      assert.equal(M.S.config.templateUnsupported, null);
+      assert.ok(M.missingExtras().length === 2, 'blank extras are named before Start, never sent as "there"');
+      M.adoptTemplate('promo_x', { templates: [M.shapeTemplate(tmplOf([{ type: 'HEADER', format: 'LOCATION' }, BODY]))] }, 'en');
+      assert.ok(M.S.config.templateUnsupported, 'Start and test send refuse it by this field');
+    } finally { for (const k of Object.keys(M.S.config)) if (!(k in saved)) delete M.S.config[k]; Object.assign(M.S.config, saved); }
+  });
+
+  testAsync('the send carries the header value and the link suffix as Meta expects them', async () => {
+    const saved = { fetch: global.fetch, header: M.S.config.headerAssetId };
+    let body;
+    global.fetch = async (u, o) => { body = JSON.parse(o.body); return graphOk('wamid.extra.1'); };
+    M.S.config.headerAssetId = null;
+    try {
+      await M.sendTemplate({ name: 'Asha', dialStr: '919000044401' }, { set: {
+        body: [{ source: 'name', value: '' }],
+        extra: [{ key: 'header', source: 'name', value: '' }, { key: 'button:1', source: 'fixed', value: 'spring sale/48' }] } });
+      const comps = body.template.components;
+      assert.deepEqual(comps[0], { type: 'header', parameters: [{ type: 'text', text: 'Asha' }] });
+      assert.equal(comps[1].type, 'body');
+      assert.deepEqual(comps[2], { type: 'button', sub_type: 'url', index: '1',
+        parameters: [{ type: 'text', text: 'spring%20sale/48' }] }, 'the suffix is URL-safe, and the index is the button\'s own position');
+    } finally { global.fetch = saved.fetch; M.S.config.headerAssetId = saved.header; }
+  });
+
+  test('the composer refuses what the send path cannot fill', () => {
+    const base = { displayName: 'Promo', bodyText: 'Hello {{1}} there', sampleValues: ['Asha'], category: 'MARKETING' };
+    assert.ok(M.validateTemplateInput({ ...base, bodyText: 'Hello {{first_name}} there' }).some(e => /named/i.test(e)),
+      'a named variable would be approved and then refused at Start');
+    assert.ok(M.validateTemplateInput({ ...base, buttons: [{ type: 'URL', text: 'Shop', url: 'https://shop.example/{{1}}' }] })
+      .some(e => /link|URL/i.test(e) && /variable/i.test(e)), 'a dynamic link needs a sample this composer cannot submit');
+  });
+
+  // ── B6: a contact with no name is greeted as "there", never as "Contact" ──────
+  testAsync('a nameless contact is queued with no name and greeted with the fallback word', async () => {
+    const bodies = [];
+    await withLoop(async (u, o) => { bodies.push(JSON.parse(o.body)); return graphOk(`wamid.noname.${bodies.length}`); }, async h => {
+      h.M.S.config.paramCount = 1; h.M.S.config.extraSlots = [];
+      h.M.S.config.paramValues = [{ source: 'name', value: '' }];
+      const run = h.stage([{ dialStr: '919000044501', name: 'Contact' }, { dialStr: '919000044502', name: '' },
+                           { dialStr: '919000044503', name: 'Asha' }], 'nameless');
+      assert.equal(h.row(run, '919000044501').name, null, 'the CSV parser\'s placeholder is not a name');
+      assert.equal(h.row(run, '919000044502').name, null, 'and the number is not a name either');
+      h.start();
+      assert.ok(await h.until(() => bodies.length === 3));
+      const said = bodies.map(b => b.template.components[0].parameters[0].text);
+      assert.deepEqual(said, ['there', 'there', 'Asha'], '"Hi Contact" told every nameless dealer they were a row in a spreadsheet');
+      const { maskPhones } = require('./src/lib/mask');
+      const shown = ['+919000044501', '+919000044502'].map(maskPhones);
+      const lines = h.M.S.logs.filter(l => shown.some(m => l.msg.includes(m)));
+      assert.ok(lines.length && !lines.some(l => /\bnull\b|\bContact\b/.test(l.msg)), 'log lines name the number instead');
+    });
+  });
+
+  // ── B8: one template name, several languages, one row each ────────────────────
+  test('two language variants of one template keep a row each', () => {
+    const row = (language, body) => ({ name: 'promo_lang', displayName: 'Promo', language, category: 'MARKETING', bodyText: body, status: 'APPROVED' });
+    M.saveTemplateRow(row('en', 'Hello {{1}}'));
+    M.saveTemplateRow(row('hi', 'Namaste {{1}}'));
+    assert.equal(M.getTemplateRow('promo_lang', 'en').body_text, 'Hello {{1}}', 'saving the Hindi variant used to overwrite the English one');
+    assert.equal(M.getTemplateRow('promo_lang', 'hi').body_text, 'Namaste {{1}}');
+  });
+
+  test('an old templates table is rebuilt per (name, language) at boot, rows kept, twice safely', () => {
+    const { openDb } = require('./src/lib/db');
+    const file = require('path').join(process.env.WA_DATA_DIR, 'tmpl-rebuild.db');
+    for (const f of [file, `${file}-wal`, `${file}-shm`]) fss.rmSync(f, { force: true });
+    let d = openDb(file);
+    d.exec(`DROP TABLE templates;
+      CREATE TABLE templates (name TEXT PRIMARY KEY, display_name TEXT, language TEXT NOT NULL, category TEXT NOT NULL,
+        header_format TEXT, header_text TEXT, header_asset INTEGER REFERENCES media_assets(id), body_text TEXT NOT NULL,
+        footer_text TEXT, buttons_json TEXT, var_count INTEGER NOT NULL DEFAULT 0, status TEXT, created_at INTEGER NOT NULL);
+      PRAGMA foreign_keys = OFF;
+      INSERT INTO templates (name, language, category, body_text, header_asset, created_at) VALUES ('promo_old', 'en', 'MARKETING', 'Hi {{1}}', 999, 1);
+      PRAGMA foreign_keys = ON;`);
+    d.close();
+    try {
+      for (let boot = 1; boot <= 2; boot++) {
+        d = openDb(file);
+        const pk = d.prepare('PRAGMA table_info(templates)').all().filter(c => c.pk).map(c => c.name);
+        assert.deepEqual(pk, ['name', 'language'], `boot ${boot}: the key is the pair Meta itself keys on`);
+        const r = d.prepare('SELECT * FROM templates').all();
+        assert.equal(r.length, 1, `boot ${boot}: the row survives the rebuild`);
+        assert.equal(r[0].body_text, 'Hi {{1}}');
+        assert.equal(r[0].header_asset, null, 'a file id nothing points to is cleared, or the copy fails on the enforced key');
+        d.close();
+      }
+    } finally { for (const f of [file, `${file}-wal`, `${file}-shm`]) fss.rmSync(f, { force: true }); }
+  });
+
+  // ── Test sends: inside the cap, and paced ─────────────────────────────────────
+  const approvedList = name => ({ ok: true, headers: new Map(), json: async () => ({ data: [{ name, status: 'APPROVED',
+    category: 'MARKETING', language: 'en', components: [{ type: 'BODY', text: 'Hello from us' }] }] }) });
+  const testSendStub = (name, counter) => async url => {
+    if (String(url).includes('/message_templates')) return approvedList(name);
+    if (String(url).endsWith('/messages')) { counter.n++; return graphOk(`wamid.ts.${name}.${counter.n}`); }
+    return { ok: true, headers: new Map(), json: async () => ({}) };
+  };
+
+  testAsync('a test send is refused once the cap in force is full, with the cap named', async () => {
+    const sent = { n: 0 };
+    await withLoop(testSendStub('cap_full', sent), async h => {
+      cfgS.wabaId = 'test-waba';
+      Object.assign(h.M.S.config, { templateName: 'cap_full', templateLanguage: 'en', dailyCap: 1, paramCount: 0, paramValues: [], extraSlots: [] });
+      h.M.recordOutbound({ wamid: 'wamid.capfull.0', waId: '919000044601', name: 'Asha', runId: null });
+      const r = await callRoute('post', '/test-send', { numbers: ['+919000044602'] });
+      assert.equal(r.ok, false, 'owner decision: a test send counts toward the cap, so it cannot go past it');
+      assert.match(r.error, /cap.*1/i, 'the sentence names the cap that said no');
+      assert.equal(sent.n, 0, 'nothing reached Meta');
+    });
+  });
+
+  testAsync('test sends are limited to 20 an hour, counted from the rows', async () => {
+    const sent = { n: 0 };
+    await withLoop(testSendStub('hourly', sent), async h => {
+      cfgS.wabaId = 'test-waba';
+      Object.assign(h.M.S.config, { templateName: 'hourly', templateLanguage: 'en', dailyCap: 0, paramCount: 0, paramValues: [], extraSlots: [] });
+      for (let i = 0; i < 20; i++) {
+        h.M.recordOutbound({ wamid: `wamid.hourly.${i}`, waId: '919000044610', name: 'Rahul', at: Date.now() - 50 * 60000 + i, test: true });
+      }
+      const r = await callRoute('post', '/test-send', { numbers: ['+919000044611'] });
+      assert.equal(r.ok, false, 'the test button must not become a second, unpaced campaign');
+      assert.match(r.error, /20 an hour.*allowed at/i, 'and it says when the next one is allowed');
+      assert.equal(sent.n, 0);
+      h.M.db.prepare("UPDATE messages SET at = at - 3600000 WHERE wamid LIKE 'wamid.hourly.%'").run();
+      const ok = await callRoute('post', '/test-send', { numbers: ['+919000044611'] });
+      assert.equal(ok.ok, true, 'an hour later the window has room again');
+    });
+  });
+
+  // ── A6 / A12 / A14: controls that only mean something in the right state ──────
+  testAsync('Pause needs a live campaign, and Resume needs a paused one', async () => {
+    const saved = { phase: M.S.phase, reason: M.S.pauseReason, pf: M.flags.pauseFlag, run: M.S.currentRunId };
+    try {
+      M.S.currentRunId = M.startRun('pause-idle');
+      M.buildRun(M.S.currentRunId, [{ dialStr: '919000044701', name: 'Asha' }]);
+      Object.assign(M.S, { phase: 'idle', pauseReason: null }); M.flags.pauseFlag = false;
+      const p = await callRoute('post', '/pause');
+      assert.equal(p.ok, false, 'pausing nothing painted "paused" over an idle screen, and the next boot read it as a pause');
+      assert.equal(M.S.phase, 'idle');
+      const r = await callRoute('post', '/resume');
+      assert.equal(r.ok, false, 'Resume on an idle run started the loop without a single check Start makes');
+      assert.equal(M.flags.running, false, 'no loop was started');
+      M.S.phase = 'running';
+      assert.equal((await callRoute('post', '/resume')).ok, false, 'nothing to resume while it is sending');
+    } finally {
+      Object.assign(M.S, { phase: saved.phase, pauseReason: saved.reason, currentRunId: saved.run }); M.flags.pauseFlag = saved.pf;
+    }
+  });
+
+  testAsync('the delay between sends is 1 to 3600 seconds, and a refusal writes nothing', async () => {
+    const saved = { delay: M.S.config.delaySec, phone: cfgS.phoneNumberId };
+    try {
+      for (const bad of [0, 3601, 86400]) {
+        const r = await settingsRoute('/config', { delaySec: bad, phoneNumberId: 'phone-should-not-land' });
+        assert.equal(r.ok, false, `${bad} s: a day between sends is a campaign that never visibly moves`);
+        assert.match(r.error, /1.*3600/, 'the sentence names the range');
+        assert.equal(cfgS.phoneNumberId, saved.phone, 'nothing else in the request landed either');
+      }
+      assert.equal((await settingsRoute('/config', { delaySec: 3600 })).ok, true);
+      assert.equal(M.S.config.delaySec, 3600);
+    } finally { M.S.config.delaySec = saved.delay; cfgS.phoneNumberId = saved.phone; }
+  });
+
+  testAsync('the sending number, the Marketing Messages switch and the category are locked while a campaign is live', async () => {
+    const saved = { phase: M.S.phase, phone: cfgS.phoneNumberId, mm: M.S.config.mmLite, cat: M.S.config.templateCategory };
+    try {
+      M.S.phase = 'waiting';
+      for (const [body, what] of [
+        [{ phoneNumberId: 'another-number' }, 'the number every remaining contact would hear from'],
+        [{ mmLite: !M.S.config.mmLite }, 'the endpoint the rest of the list goes through'],
+        [{ templateCategory: M.S.config.templateCategory === 'UTILITY' ? 'MARKETING' : 'UTILITY' }, 'which endpoint and price apply'],
+      ]) {
+        const r = await settingsRoute('/config', body);
+        assert.equal(r.ok, false, `changing ${what} mid-campaign`);
+        assert.match(r.error, /stop it/i);
+      }
+      assert.equal(cfgS.phoneNumberId, saved.phone);
+      assert.equal((await settingsRoute('/config', { phoneNumberId: saved.phone, mmLite: saved.mm })).ok, true, 're-sending the same values is not a change');
+    } finally {
+      Object.assign(M.S, { phase: saved.phase }); cfgS.phoneNumberId = saved.phone;
+      M.S.config.mmLite = saved.mm; M.S.config.templateCategory = saved.cat;
+    }
+  });
+
+  // ── A15: the queue stamp and the message row land together or not at all ──────
+  test('a send is recorded in one transaction: if the message row fails, the queue stamp rolls back', () => {
+    const run = M.startRun('one-tx');
+    M.buildRun(run, [{ dialStr: '919000044801', name: 'Marco' }]);
+    assert.throws(() => M.recordCampaignSend({ runId: run, phone: '919000044801', wamid: 'wamid.tx.1', name: 'Marco',
+                                               body: 'x', assetId: 987654 }), /FOREIGN KEY/,
+      'an asset id nothing points to fails the message insert');
+    const row = M.recipientFor(run, '919000044801');
+    assert.equal(row.wamid, null, 'stamped alone, the queue called a person sent whom no thread shows; now neither is written');
+    M.tx(() => M.recordCampaignSend({ runId: run, phone: '919000044801', wamid: 'wamid.tx.2', name: 'Marco', body: 'x' }));
+    assert.equal(M.recipientFor(run, '919000044801').wamid, 'wamid.tx.2', 'and it nests inside a caller\'s transaction');
+    assert.ok(M.db.prepare('SELECT 1 FROM messages WHERE wamid = ?').get('wamid.tx.2'));
+  });
+
+  // ── A5: a header file that cannot be attached halts the campaign, once ────────
+  const headerDoc = name => M.saveUpload({ buffer: Buffer.from(`a5-${name}-${Math.random()}`),
+                                           originalname: name, mimetype: 'application/pdf' }).asset.id;
+  const docTemplate = name => ({ ok: true, headers: new Map(), json: async () => ({ data: [{ name, status: 'APPROVED',
+    category: 'MARKETING', language: 'en', components: [{ type: 'HEADER', format: 'DOCUMENT' }, { type: 'BODY', text: 'Hello from us' }] }] }) });
+
+  testAsync('a header file missing on disk halts the campaign before anyone is sent to, and names the file', async () => {
+    const id = headerDoc('price-list.pdf');
+    fss.rmSync(M.assetPath(M.getAsset(id)));
+    const calls = [];
+    await withLoop(async u => { calls.push(String(u)); return graphOk(`wamid.a5.miss.${calls.length}`); }, async h => {
+      const { S, flags } = h.M;
+      Object.assign(S.config, { headerAssetId: id, headerFormat: 'DOCUMENT', paramCount: 0, paramValues: [] });
+      const p = ['919000045101', '919000045102', '919000045103'];
+      const run = h.stage(p.map(dialStr => ({ dialStr, name: 'Asha' })), 'a5-missing');
+      S.currentRunId = run;
+      h.start();
+      assert.ok(await h.until(() => S.phase === 'paused' && flags.pauseFlag), 'the campaign parks itself, and Resume is allowed');
+      assert.match(S.pauseReason, /price-list\.pdf/, 'the sentence names the file');
+      assert.equal(calls.length, 0, 'nothing was sent or uploaded: it used to retry every contact as a network blip');
+      for (const ph of p) {
+        const r = h.row(run, ph);
+        assert.equal(r.wamid, null);
+        assert.equal(r.skipped_reason, null, 'every contact is left pending for Resume');
+        assert.equal(r.attempts, 0, 'and nobody is charged a try for a file that was never attached');
+      }
+    });
+  });
+
+  testAsync('a header upload Meta refuses halts the campaign after one upload, not one per contact', async () => {
+    const id = headerDoc('menu.pdf');
+    let uploads = 0, sends = 0;
+    await withLoop(async u => {
+      if (String(u).endsWith('/media')) { uploads++; return graphErr({ code: 131053, message: 'Media upload error: unsupported file' }); }
+      sends++; return graphOk(`wamid.a5.ref.${sends}`);
+    }, async h => {
+      const { S, flags } = h.M;
+      Object.assign(S.config, { headerAssetId: id, headerFormat: 'DOCUMENT', paramCount: 0, paramValues: [] });
+      const run = h.stage(['919000045111', '919000045112'].map(dialStr => ({ dialStr, name: 'Rahul' })), 'a5-refused');
+      S.currentRunId = run;
+      h.start();
+      assert.ok(await h.until(() => S.phase === 'paused' && flags.pauseFlag));
+      assert.match(S.pauseReason, /unsupported file/, 'Meta\'s own words reach the operator');
+      assert.equal(uploads, 1);
+      assert.equal(sends, 0);
+    });
+  });
+
+  testAsync('a send refused over its header media re-uploads once per run, not once per contact', async () => {
+    const id = headerDoc('offer.pdf');
+    let uploads = 0, sends = 0;
+    await withLoop(async u => {
+      if (String(u).endsWith('/media')) { uploads++; return { ok: true, headers: new Map(), json: async () => ({ id: `m${uploads}` }) }; }
+      sends++; return graphErr({ code: 100, message: '(#100) Invalid parameter: header media id is not valid' });
+    }, async h => {
+      const { S } = h.M;
+      Object.assign(S.config, { headerAssetId: id, headerFormat: 'DOCUMENT', paramCount: 0, paramValues: [] });
+      const p = ['919000045121', '919000045122', '919000045123'];
+      const run = h.stage(p.map(dialStr => ({ dialStr, name: 'Marco' })), 'a5-memo');
+      S.currentRunId = run;
+      h.start();
+      assert.ok(await h.until(() => p.every(ph => h.row(run, ph).skipped_reason)), 'each contact got its answer');
+      assert.equal(uploads, 2, 'the first upload and ONE forced re-upload: a refresh that did not help is not repeated per contact');
+      assert.equal(sends, 4, 'the first contact\'s send and its one retry, then one send each');
+    });
+  });
+
+  testAsync('Start refuses a header file that is missing on disk, naming it, before anything is sent', async () => {
+    const id = headerDoc('catalogue.pdf');
+    fss.rmSync(M.assetPath(M.getAsset(id)));
+    let sends = 0;
+    await withLoop(async u => {
+      if (String(u).includes('/message_templates')) return docTemplate('a5_start');
+      if (String(u).endsWith('/messages')) sends++;
+      return { ok: true, headers: new Map(), json: async () => ({}) };
+    }, async h => {
+      const { S, flags } = h.M;
+      cfgS.wabaId = 'test-waba';
+      Object.assign(S.config, { templateName: 'a5_start', templateLanguage: 'en', headerAssetId: id, paramCount: 0, paramValues: [] });
+      S.currentRunId = h.stage([{ dialStr: '919000045131', name: 'Sarah' }], 'a5-start');
+      S.phase = 'idle';
+      const r = await callRoute('post', '/start');
+      assert.equal(r.ok, false, 'the bytes are gone: every contact would fail the same way');
+      assert.match(r.error, /catalogue\.pdf/);
+      assert.equal(flags.running, false, 'no loop was started');
+      assert.equal(sends, 0);
+    });
+  });
+
+  testAsync('boot-resume checks the header file first: a missing one parks the campaign with a sentence, not a loop', async () => {
+    const id = headerDoc('brochure.pdf');
+    fss.rmSync(M.assetPath(M.getAsset(id)));
+    let sends = 0;
+    await withLoop(async u => { if (String(u).endsWith('/messages')) sends++; return { ok: true, headers: new Map(), json: async () => ({}) }; }, async h => {
+      const { S, flags } = h.M;
+      Object.assign(S.config, { headerAssetId: id, headerFormat: 'DOCUMENT', paramCount: 0, paramValues: [] });
+      const run = h.stage([{ dialStr: '919000045141', name: 'Asha' }], 'a5-boot');
+      Object.assign(S, { currentRunId: run, phase: 'running', pauseReason: null });
+      h.M.saveCampaignNow();
+      Object.assign(S, { currentRunId: null, phase: 'idle', pauseReason: null });
+      h.M.resumeIfInterrupted({ graceMs: 20 });
+      assert.ok(await h.until(() => /brochure\.pdf/.test(S.pauseReason || '')), 'the reason names the file');
+      assert.equal(S.phase, 'paused');
+      assert.equal(flags.pauseFlag, true, 'Resume is how the operator says it is fixed');
+      assert.equal(flags.running, false, 'no loop was started into a fault every contact would hit');
+      assert.equal(sends, 0);
+    });
+  });
+
+  // ── A7 / A8: the quality hold holds, and survives a restart ──────────────────
+  const withWarmup = async (fn) => {
+    const saved = { days: [...M.W.days], held: [...(M.W.heldDays || [])], enabled: M.W.enabled, wq: M.W.quality,
+                    q: M.S.quality, cap: M.S.config.dailyCap };
+    const file = fss.existsSync(filesS.warmup) ? fss.readFileSync(filesS.warmup) : null;
+    try { M.W.enabled = true; M.S.config.dailyCap = 0; await fn(); } finally {
+      Object.assign(M.W, { days: saved.days, heldDays: saved.held, enabled: saved.enabled, quality: saved.wq });
+      M.S.quality = saved.q; M.S.config.dailyCap = saved.cap;
+      if (file) fss.writeFileSync(filesS.warmup, file); else fss.rmSync(filesS.warmup, { force: true });
+    }
+  };
+  const pastDays = n => Array.from({ length: n }, (_, i) => `2026-0${1 + Math.floor(i / 28)}-${String(1 + (i % 28)).padStart(2, '0')}`);
+
+  testAsync('a number that is RED every day holds its rung — 20, 20, 20 — instead of climbing a day behind', () => withWarmup(() => {
+    M.W.days = pastDays(3); M.W.heldDays = pastDays(3); M.S.quality = 'RED';
+    assert.equal(M.warmupCap(), 20, 'three days sent while RED climbed nothing: it read 100 here, one rung behind a ladder still climbing');
+    M.S.quality = 'GREEN';
+    assert.equal(M.warmupCap(), 20, 'and recovering starts the climb from where it held');
+    M.W.days = pastDays(5); M.W.heldDays = pastDays(5).slice(3);
+    assert.equal(M.warmupCap(), 250, 'only the three good days count');
+  }));
+
+  testAsync('a send made while the rating is RED or YELLOW marks the day held, even after the day\'s first send', () => withWarmup(() => {
+    const today = M.todayKey();
+    M.W.days = pastDays(2); M.W.heldDays = []; M.S.quality = 'GREEN';
+    M.markWarmupDay();
+    assert.ok(!M.W.heldDays.includes(today));
+    M.S.quality = 'YELLOW';
+    M.markWarmupDay();
+    assert.ok(M.W.heldDays.includes(today), 'quality slipped mid-day: tomorrow must not count today as a good day');
+    assert.deepEqual(JSON.parse(fss.readFileSync(filesS.warmup)).heldDays, [today], 'and it is on disk');
+  }));
+
+  testAsync('the last real quality rating is saved and restored; an unknown rating never graduates a held number', () => withWarmup(() => {
+    M.S.quality = null; M.W.quality = null;
+    M.adoptQuality('RED');
+    assert.equal(JSON.parse(fss.readFileSync(filesS.warmup)).quality, 'RED', 'a restart used to forget a RED and lift the hold');
+    M.S.quality = null;
+    M.loadQuality();
+    assert.equal(M.S.quality, 'RED');
+    M.W.days = pastDays(8); M.W.heldDays = pastDays(8).slice(0, 1); M.S.quality = null;
+    assert.notEqual(M.warmupCap(), null, 'seven good days, but a number that has been held and whose rating is unknown stays on the ladder');
+    M.S.quality = 'GREEN';
+    assert.equal(M.warmupCap(), null, 'a GREEN answer graduates it');
+  }));
+
+  testAsync('boot-resume re-reads the quality rating before its first send', async () => {
+    let seen = null;
+    await withLoop(async u => {
+      if (String(u).includes('fields=')) return { ok: true, headers: new Map(), json: async () => ({ quality_rating: 'RED' }) };
+      if (String(u).endsWith('/messages')) { seen ??= { q: M.S.quality, cap: M.effectiveCap() }; return graphOk('wamid.a8.boot'); }
+      return { ok: true, headers: new Map(), json: async () => ({}) };
+    }, async h => {
+      const { S } = h.M;
+      await withWarmup(async () => {
+        h.M.W.days = pastDays(3); h.M.W.heldDays = []; S.quality = 'GREEN';
+        const run = h.stage([{ dialStr: '919000045201', name: 'Asha' }], 'a8-boot');
+        Object.assign(S, { currentRunId: run, phase: 'running', pauseReason: null });
+        h.M.saveCampaignNow();
+        Object.assign(S, { currentRunId: null, phase: 'idle', pauseReason: null });
+        h.M.resumeIfInterrupted({ graceMs: 20 });
+        assert.ok(await h.until(() => seen));
+        assert.equal(seen.q, 'RED', 'the number went RED while the server was down');
+        assert.equal(seen.cap, 100, 'so the first send after the restart is on the held rung, not 250');
+        h.M.flags.stopFlag = true;
+        await h.until(() => !h.M.flags.running);
+      });
+    });
+  });
+
+  // ── A10: contacts switched off after staging are skipped in bulk ─────────────
+  const offPhones = (from, n) => Array.from({ length: n }, (_, i) => `9190000${from + i}`);
+  const forgetOff = phones => {
+    const del = [M.db.prepare('DELETE FROM contacts WHERE phone = ?'), M.db.prepare('DELETE FROM suppressed WHERE phone = ?')];
+    for (const ph of phones) for (const q of del) q.run(ph);
+  };
+
+  testAsync('contacts switched off after staging are skipped in one sweep when the campaign starts', async () => {
+    const off = offPhones(46001, 400);
+    let atFirstSend = null;
+    try {
+      await withLoop(async u => {
+        if (String(u).endsWith('/messages')) {
+          atFirstSend ??= M.db.prepare("SELECT count(*) AS n FROM run_recipients WHERE run_id = ? AND skipped_reason = 'disabled'").get(M.S.currentRunId).n;
+          return graphOk(`wamid.a10.start.${Math.random()}`);
+        }
+        return { ok: true, headers: new Map(), json: async () => ({}) };
+      }, async h => {
+        const run = h.stage([{ dialStr: '919000045999', name: 'Asha' }, ...off.map(dialStr => ({ dialStr, name: 'Rahul' }))], 'a10-start');
+        for (const ph of off) M.contacts.disable(ph, 'opt_out');
+        h.M.S.currentRunId = run;
+        h.start();
+        assert.ok(await h.until(() => atFirstSend !== null && h.M.S.phase === 'done', 10000));
+        assert.equal(atFirstSend, 400, 'the switched-off rows were closed before the first send, not walked one at a time');
+        assert.equal(h.row(run, off[399]).skipped_reason, 'disabled');
+      });
+    } finally { forgetOff(off); }
+  });
+
+  testAsync('contacts switched off mid-run are swept together the first time the loop meets one, in one log line', async () => {
+    const off = offPhones(46501, 300);
+    try {
+      await withLoop(async u => {
+        if (String(u).endsWith('/messages')) {
+          if (!M.contacts.isDisabled(off[0])) for (const ph of off) M.contacts.disable(ph, 'opt_out');
+          return graphOk(`wamid.a10.mid.${Math.random()}`);
+        }
+        return { ok: true, headers: new Map(), json: async () => ({}) };
+      }, async h => {
+        const run = h.stage([{ dialStr: '919000045998', name: 'Marco' }, ...off.map(dialStr => ({ dialStr, name: 'Sarah' }))], 'a10-mid');
+        h.M.S.currentRunId = run;
+        h.M.S.logs = [];   // what /start does; the log is capped at 500, so a full one cannot be sliced from its end
+        h.start();
+        assert.ok(await h.until(() => h.M.S.phase === 'done', 10000));
+        const lines = h.M.S.logs.filter(l => /disabled|switched off/i.test(l.msg));
+        assert.ok(lines.length <= 2, `one sweep, not ${lines.length} per-contact lines (each also cost a progress query, a save and a broadcast, with no yield)`);
+        assert.ok(off.every(ph => h.row(run, ph).skipped_reason === 'disabled'));
+      });
+    } finally { forgetOff(off); }
+  });
+
+  // ── Marketing Messages API: on for a fresh install, kept for an existing one ──
+  test('a fresh install ships with the Marketing Messages API switched on', () => {
+    const id = require.resolve('./src/state');
+    const held = require.cache[id];
+    delete require.cache[id];
+    const fresh = require('./src/state').S;
+    require.cache[id] = held;
+    assert.equal(fresh.config.mmLite, true, 'marketing on plain /messages ends on 13 Oct 2027, and Meta falls back by itself until onboarding');
+  });
+
+  test('loadCampaign keeps an existing install\'s routing: a saved false stays false, and a config from before the switch reads off', () => {
+    const before = fss.existsSync(filesS.campaign) ? fss.readFileSync(filesS.campaign) : null;
+    const saved = { mm: M.S.config.mmLite, run: M.S.currentRunId, phase: M.S.phase, reason: M.S.pauseReason };
+    try {
+      for (const [file, want, why] of [
+        [{ config: { mmLite: false } }, false, 'an operator who turned it off keeps it off'],
+        [{ config: { delaySec: 2 } }, false, 'a config saved before the switch existed is an existing install: its sends do not move endpoint on an upgrade'],
+        [{ config: { mmLite: true } }, true, 'and a saved on stays on'],
+        [{}, true, 'no settings saved at all is a fresh install, which takes the new default'],
+      ]) {
+        M.S.config.mmLite = true;
+        fss.writeFileSync(filesS.campaign, JSON.stringify(file));
+        M.loadCampaign();
+        assert.equal(M.S.config.mmLite, want, why);
+      }
+    } finally {
+      if (before) fss.writeFileSync(filesS.campaign, before); else fss.rmSync(filesS.campaign, { force: true });
+      Object.assign(M.S, { currentRunId: saved.run, phase: saved.phase, pauseReason: saved.reason });
+      M.S.config.mmLite = saved.mm;
+    }
+  });
+
+  test('Settings dates the end of marketing on plain /messages while the switch is off, and 131063 names the switch by its label', () => {
+    const jsx = fss.readFileSync(require('path').join(__dirname, 'public/views/settings.jsx'), 'utf8');
+    assert.match(jsx, /!ss\.config\?\.mmLite[\s\S]{0,400}13 Oct 2027/, 'the notice shows only while it is off, with the date');
+    assert.match(M.META_ERRORS[131063][1], /"Marketing Messages API"/, 'the fix names the switch as the screen labels it');
+  });
+}
 
 // ── Campaign retries: honest status, real dates, final Stop ────────────────────
 // docs: the 2026-10 design. The owner read "next attempt 01:55 pm" — which meant

@@ -46,6 +46,24 @@ function sanitizeParam(v) {
   return out || 'there';
 }
 
+// One slot's text for one contact: a fixed value typed once, or a contact field.
+const slotText = (p, contact) => sanitizeParam(p?.source === 'fixed' ? p.value : contact[p?.source] ?? contact.name);
+// The body's {{1}}, {{2}}… for one contact, as Graph's parameter objects.
+const paramsFor = (values, contact) => (values || []).map(p => ({ type: 'text', text: slotText(p, contact) }));
+
+// The header and link-button components a send needs beside the body, from the run's extra slots.
+function extraComponents(extra, contact) {
+  const out = [];
+  for (const e of extra || []) {
+    if (e.key === 'header') out.push({ type: 'header', parameters: [{ type: 'text', text: slotText(e, contact) }] });
+    const m = /^button:(\d+)$/.exec(e.key || '');
+    // Appended to the approved link by Meta, so it is made URL-safe; slashes stay, a path suffix is common.
+    if (m) out.push({ type: 'button', sub_type: 'url', index: m[1],
+                      parameters: [{ type: 'text', text: encodeURIComponent(slotText(e, contact)).replace(/%2F/gi, '/') }] });
+  }
+  return out;
+}
+
 // Substitutes {{1}}, {{2}}… from the same parameter array the send uses, so the
 // text stored in the thread cannot drift from the text the recipient saw. An
 // unsupplied slot stays as its literal {{n}} rather than becoming "undefined" —
@@ -90,6 +108,8 @@ function validateTemplateInput({ displayName, bodyText, footerText, sampleValues
       errors.push(`Provide a sample value for {{${n}}} — Meta requires one to review the template`);
     }
   });
+  const named = namedVariableMsg(body, headerFormat === 'TEXT' ? headerText : null);
+  if (named) errors.push('Use numbered variables — {{1}}, {{2}}… — not named ones like {{first_name}}: this app cannot fill named ones.');
   if (/^\s*\{\{\s*\d+\s*\}\}/.test(body)) errors.push('Body cannot start with a variable');
   if (/\{\{\s*\d+\s*\}\}\s*$/.test(body)) errors.push('Body cannot end with a variable');
 
@@ -139,6 +159,8 @@ function validateTemplateInput({ displayName, bodyText, footerText, sampleValues
       const u = String(b.url || '').trim();
       if (!u) errors.push(`Button "${b.text || ''}" needs a URL`);
       else if (!/^https?:\/\//i.test(u)) errors.push(`Button URL "${u}" must start with http:// or https://`);
+      // Meta needs a sample link to review a variable one, and this form has no field for it.
+      if (/\{\{/.test(u)) errors.push(`Button "${b.text || ''}" has a variable in its URL link — use a fixed link here, or create the template in WhatsApp Manager.`);
     }
     if (type === 'PHONE_NUMBER' && !String(b.phone_number || '').trim()) {
       errors.push(`Button "${b.text || ''}" needs a phone number`);
@@ -210,10 +232,38 @@ function buildTemplatePayload({ displayName, bodyText, footerText, sampleValues 
   };
 }
 
+// What this app can fill: a TEXT or media header, the body, a footer, and quick-reply, call and link buttons.
+const SENDABLE_PARTS   = ['HEADER', 'BODY', 'FOOTER', 'BUTTONS'];
+const SENDABLE_BUTTONS = ['QUICK_REPLY', 'URL', 'PHONE_NUMBER'];
+const unsupportedMsg = what => `This template has ${what}, which this app cannot fill — pick or write one without it.`;
+
+// The header {{1}} and each link button's {{1}} suffix, in send order, plus a sentence for any part nothing here can fill.
+function sendShape(components = []) {
+  const extraSlots = [];
+  let unsupported = null;
+  for (const c of components) {
+    if (!SENDABLE_PARTS.includes(c.type)) unsupported ??= unsupportedMsg(`a ${String(c.type).toLowerCase().replace(/_/g, ' ')} section`);
+    if (c.type === 'HEADER') {
+      if (c.format && !HEADER_FORMATS.includes(c.format)) unsupported ??= unsupportedMsg(`a ${String(c.format).toLowerCase()} header`);
+      if (c.format === 'TEXT' && templateVars(c.text).length) extraSlots.push({ key: 'header', label: `Header {{1}} — “${c.text}”` });
+    }
+    if (c.type === 'BUTTONS') {
+      (c.buttons || []).forEach((b, i) => {
+        if (!SENDABLE_BUTTONS.includes(b.type)) unsupported ??= unsupportedMsg(`a ${String(b.type).toLowerCase().replace(/_/g, '-')} button`);
+        else if (b.type === 'URL' && templateVars(b.url).length) {
+          extraSlots.push({ key: `button:${i}`, label: `Link “${b.text}” — what goes at {{1}} in ${b.url}` });
+        }
+      });
+    }
+  }
+  return { extraSlots, unsupported };
+}
+
 // Graph's template shape → the flat one both the validator and the picker use.
 function shapeTemplate(t) {
   const part = (type, extra = () => true) => (t.components || []).find(c => c.type === type && extra(c));
   return {
+    ...sendShape(t.components),
     name:           t.name,
     status:         t.status,
     category:       t.category,
@@ -274,11 +324,17 @@ async function validateTemplate(templateName) {
 
 // Called whenever the active template changes. Keeps any values already typed
 // for slots that still exist, so re-picking a template does not wipe your input.
-function resizeParamValues(count) {
+// Body slots first, then one per extra slot (header, link suffixes), which start blank so Start asks for them.
+function resizeParamValues(count, extraSlots = []) {
   const prev = S.config.paramValues || [];
+  const prevCount = S.config.paramCount ?? prev.length;
+  const prevKeys = (S.config.extraSlots || []).map(x => x.key);
+  const kept = key => (prevKeys.includes(key) ? prev[prevCount + prevKeys.indexOf(key)] : null);
   S.config.paramCount  = count;
+  S.config.extraSlots  = extraSlots;
   S.config.paramValues = Array.from({ length: count }, (_, i) =>
-    prev[i] || { source: i === 0 ? 'name' : 'fixed', value: '' });
+    (i < prevCount && prev[i]) || { source: i === 0 ? 'name' : 'fixed', value: '' })
+    .concat(extraSlots.map(x => kept(x.key) || { source: 'fixed', value: '' }));
 }
 
 // A campaign reads S.config.templateName (and templateLanguage) on every
@@ -354,7 +410,7 @@ function adoptTemplate(name, result, language) {
   // instead" — resurrecting a header a re-approved template no longer has.
   // `||` deliberately does not fall through here.
   S.config.headerFormat     = t.headerFormat || null;
-  const row = getTemplateRow(name);
+  const row = getTemplateRow(name, t.language);
   // The row's only remaining job is WHICH file, and only when Meta says there
   // is a media header to send one for. A format that is not IMAGE/VIDEO/
   // DOCUMENT has nothing to attach, so any remembered pick is cleared — that
@@ -379,8 +435,8 @@ function adoptTemplate(name, result, language) {
   // the literal "{{first_name}}" text to a customer. Cleared here too, so
   // switching back to a positional template does not leave a stale refusal
   // from the last one adopted.
-  S.config.templateUnsupported = namedVariableMsg(t.bodyText, t.headerText);
-  resizeParamValues(templateVars(t.bodyText).length);
+  S.config.templateUnsupported = namedVariableMsg(t.bodyText, t.headerText) || t.unsupported || null;
+  resizeParamValues(templateVars(t.bodyText).length, t.extraSlots || []);
   CFG.templateName          = name;
   broadcast();
 }
@@ -395,9 +451,8 @@ const upsertTemplate = db.prepare(`
   INSERT INTO templates (name, display_name, language, category, header_format, header_text,
                          header_asset, body_text, footer_text, buttons_json, var_count, status, created_at)
   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  ON CONFLICT(name) DO UPDATE SET
+  ON CONFLICT(name, language) DO UPDATE SET
     display_name  = excluded.display_name,
-    language      = excluded.language,
     category      = excluded.category,
     header_format = excluded.header_format,
     header_text   = excluded.header_text,
@@ -408,7 +463,8 @@ const upsertTemplate = db.prepare(`
     var_count     = excluded.var_count,
     status        = excluded.status
 `);
-const selectTemplate = db.prepare('SELECT * FROM templates WHERE name = ?');
+const selectTemplate     = db.prepare('SELECT * FROM templates WHERE name = ? AND language = ?');
+const selectTemplateAny  = db.prepare('SELECT * FROM templates WHERE name = ? ORDER BY created_at DESC LIMIT 1');
 
 function saveTemplateRow({ name, displayName, language, category, headerFormat, headerText,
                            headerAssetId, bodyText, footerText, buttons = [], varCount = 0, status }) {
@@ -421,7 +477,9 @@ function saveTemplateRow({ name, displayName, language, category, headerFormat, 
   );
 }
 
-const getTemplateRow = name => selectTemplate.get(name);
+// The variant asked for; with no language, the newest row under the name.
+const getTemplateRow = (name, language = null) =>
+  (language ? selectTemplate.get(name, language) : selectTemplateAny.get(name)) || null;
 
 // ── Delete ─────────────────────────────────────────────────────────────────────
 // Meta's DELETE takes a template *name* and removes every language variant of
@@ -456,7 +514,7 @@ async function deleteTemplate(name) {
 }
 
 module.exports = {
-  slugify, templateVars, sanitizeParam, renderBody, validateTemplateInput, buildTemplatePayload,
+  slugify, templateVars, sanitizeParam, slotText, paramsFor, extraComponents, sendShape, renderBody, validateTemplateInput, buildTemplatePayload,
   shapeTemplate, fetchTemplates, validateTemplate, resizeParamValues, adoptTemplate,
   templateLocked, namedVariableMsg, deleteTemplate, graphSend,
   BUTTON_LIMITS, MAX_BUTTONS, saveTemplateRow, getTemplateRow,

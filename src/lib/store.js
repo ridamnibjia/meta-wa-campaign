@@ -4,6 +4,7 @@
 // machinery than the problem needs. Move to SQLite only when a single write
 // becomes measurably slow.
 const fs = require('fs');
+const path = require('path');
 
 // A missing or corrupt file is not fatal: the app boots with the fallback and
 // says so. Throwing here would mean one bad byte in opt-outs.json bricks the
@@ -18,16 +19,24 @@ function readJSON(file, fallback) {
   }
 }
 
-// Write to a temp file and rename. A rename is atomic on POSIX, so a crash
-// mid-write leaves the previous good file intact rather than a truncated one —
-// which matters because these files are the only copy of the send queue.
+// tmp, fsync, rename, fsync the directory: without both fsyncs a power cut can keep an empty file or lose the rename.
 function writeJSON(file, data) {
   try {
     const tmp = `${file}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(data));
+    const fd = fs.openSync(tmp, 'w');
+    try { fs.writeFileSync(fd, JSON.stringify(data)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     fs.renameSync(tmp, file);
+    syncDir(path.dirname(file));
   } catch (e) {
     console.error(`[ERROR] Could not write ${file}: ${e.message}`);
+  }
+}
+
+// Some filesystems refuse to open a directory for fsync; the file itself is already durable then.
+function syncDir(dir) {
+  let fd;
+  try { fd = fs.openSync(dir, 'r'); fs.fsyncSync(fd); } catch { /* best effort */ } finally {
+    if (fd !== undefined) fs.closeSync(fd);
   }
 }
 

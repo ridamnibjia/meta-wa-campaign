@@ -5,7 +5,8 @@ const { S, log, campaignActive } = require('../state');
 const { getAsset } = require('../services/media');
 const { buildState, broadcast } = require('../services/status');
 const { fetchAccountInfo } = require('../services/graph');
-const { CONTACT_FIELDS } = require('../services/campaign');
+const { CONTACT_FIELDS, USER_PAUSE, snapshotRunParams, paramSet } = require('../services/campaign');
+const { runParams } = require('../services/messages');
 const { W, saveWarmup, warmupCap, warmupStep, graduated, adoptQuality } = require('../services/warmup');
 const { missingParams, saveCampaignNow } = require('../services/campaign');
 const { parseRetryCount, RETRY_COUNT_MAX } = require('../lib/errors');
@@ -94,6 +95,21 @@ router.post('/config', (req, res) => {
         : 'A campaign is sending right now — stop it before changing the attachment.' });
     }
   }
+  // Where and how every remaining send goes: the number, the Marketing Messages switch, the category.
+  if (campaignActive()) {
+    const changes = [
+      phoneNumberId && phoneNumberId !== CFG.phoneNumberId && 'the Phone Number ID',
+      typeof req.body.mmLite === 'boolean' && req.body.mmLite !== !!S.config.mmLite && 'the Marketing Messages API switch',
+      templateCategory && templateCategory !== S.config.templateCategory && 'the template category',
+    ].filter(Boolean);
+    if (changes.length) return res.json({ ok: false, error: `A campaign is sending right now — stop it before changing ${changes.join(' or ')}.` });
+  }
+  // Validated before anything is written; an hour is the ceiling, past which a campaign never visibly moves.
+  const hasDelay = delaySec !== undefined && delaySec !== null && String(delaySec).trim() !== '';
+  const delayN = hasDelay ? Number(String(delaySec).trim()) : null;
+  if (hasDelay && !(Number.isInteger(delayN) && delayN >= 1 && delayN <= 3600)) {
+    return res.json({ ok: false, error: 'Delay between sends must be a whole number of seconds from 1 to 3600 (one hour).' });
+  }
   if (phoneNumberId)    CFG.phoneNumberId    = phoneNumberId;
   if (accessToken)      CFG.accessToken      = accessToken;
   if (wabaId)           CFG.wabaId           = wabaId;
@@ -113,13 +129,7 @@ router.post('/config', (req, res) => {
     return Number.isInteger(n) ? n : null;
   };
 
-  if (delaySec !== undefined && delaySec !== null && String(delaySec).trim() !== '') {
-    const n = asInt(delaySec);
-    if (n === null || n < 1) {
-      return res.json({ ok: false, error: 'Delay between sends must be a whole number of seconds, 1 or more.' });
-    }
-    S.config.delaySec = n;
-  }
+  if (hasDelay) S.config.delaySec = delayN;
   // 0 is a legitimate value and means "no cap of mine" — the warm-up ladder and
   // Meta's own messaging tier are then the only ceilings. `if (dailyCap)` could
   // not express it, so an operator who typed 0 silently kept their old cap.
@@ -197,16 +207,23 @@ router.post('/config', (req, res) => {
 // Set what goes into each {{n}} for this campaign. Values are validated here and
 // sanitized again at send time, since this endpoint is the trust boundary for
 // text that ends up in a message to a real customer.
+// Locked while a campaign is live; the operator's own Pause is the one door, and that edit re-snapshots the run.
 router.post('/params', (req, res) => {
   const incoming = req.body?.paramValues;
   if (!Array.isArray(incoming)) return res.json({ ok: false, error: 'paramValues must be an array' });
+  const operatorPaused = S.phase === 'paused' && S.pauseReason === USER_PAUSE;
+  if (campaignActive() && !operatorPaused) {
+    return res.json({ ok: false, error: 'A campaign is sending with these values right now. Pause it to change them, or stop it first.' });
+  }
+  const was = runParams(S.currentRunId) ?? paramSet();
 
-  S.config.paramValues = Array.from({ length: S.config.paramCount || 0 }, (_, i) => {
+  S.config.paramValues = Array.from({ length: (S.config.paramCount || 0) + (S.config.extraSlots || []).length }, (_, i) => {
     const p = incoming[i] || {};
     const source = CONTACT_FIELDS.includes(p.source) ? p.source : 'fixed';
     return { source, value: source === 'fixed' ? String(p.value ?? '').slice(0, LIMITS.paramValue) : '' };
   });
-
+  if (operatorPaused) snapshotRunParams(S.currentRunId, was);
+  saveCampaignNow();
   broadcast();
   res.json({ ok: true, paramValues: S.config.paramValues, missing: missingParams() });
 });

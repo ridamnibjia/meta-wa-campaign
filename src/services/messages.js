@@ -52,6 +52,62 @@ function claimHeld(wamid) {
   return failure;
 }
 
+// A SAVEPOINT nests where BEGIN cannot, so a caller already inside a transaction can still call this.
+let txDepth = 0;
+function tx(fn) {
+  const name = `sp${++txDepth}`;
+  db.exec(`SAVEPOINT ${name}`);
+  try { const r = fn(); db.exec(`RELEASE ${name}`); return r; }
+  catch (e) { db.exec(`ROLLBACK TO ${name}`); db.exec(`RELEASE ${name}`); throw e; }
+  finally { txDepth--; }
+}
+
+// ── A send nobody heard back from ──────────────────────────────────────────────
+// Every campaign send carries run:<run>:<seq>:<attempt> as biz_opaque_callback_data, and Meta echoes it on each status.
+const callbackTag = (runId, seq, attempt) => `run:${runId}:${seq}:${attempt}`;
+const parseTag = t => { const m = /^run:(\d+):(\d+):(\d+)$/.exec(String(t ?? '')); return m ? { runId: +m[1], seq: +m[2], attempt: +m[3] } : null; };
+
+const unknownRowQ = db.prepare(`
+  SELECT r.phone, r.name, r.attempted_at, c.template_body, c.param_values, c.header_asset
+    FROM run_recipients r JOIN campaign_runs c ON c.id = r.run_id
+   WHERE r.run_id = ? AND r.seq = ? AND r.wamid IS NULL AND r.error_code IS -2`);
+// The retry markRetry/markStoppedTry counted for this attempt never happened, so it is handed back.
+const settleUnknownQ = db.prepare(`
+  UPDATE run_recipients
+     SET wamid = ?, skipped_reason = NULL, error_code = NULL, retry_after = NULL,
+         attempts = CASE WHEN skipped_reason IN ('retry', 'stopped') AND attempts > 0 THEN attempts - 1 ELSE attempts END
+   WHERE run_id = ? AND seq = ? AND wamid IS NULL AND error_code IS -2`);
+
+// Only a row parked as "no answer" (-2) is settled; a row still in flight is not, so its status is held until the park.
+function settleUnknownSend(status) {
+  const tag = parseTag(status.biz_opaque_callback_data);
+  if (!tag) return false;
+  const r = unknownRowQ.get(tag.runId, tag.seq);
+  if (!r) return false;
+  const { paramsFor, renderBody } = require('./templates');   // lazily: templates → status → messages
+  let set = null;
+  try { set = JSON.parse(r.param_values || 'null'); } catch { /* rendered without values below */ }
+  const body = renderBody(r.template_body, paramsFor(set?.body, { name: r.name, dialStr: r.phone })) ?? null;
+  const at = r.attempted_at ?? Date.now();
+  tx(() => {
+    insertOut.run(status.id, r.phone, 'template', body, at, 'accepted', tag.runId, r.header_asset ?? null, 0);
+    upsertOutThread.run(r.phone, r.name || r.phone, at);
+    settleUnknownQ.run(status.id, tag.runId, tag.seq);
+  });
+  log('info', `${displayId(r.phone)} — Meta's delivery report shows the unanswered send went out (try ${tag.attempt}); not sending again.`);
+  return true;
+}
+
+// Called right after the loop parks a row as -2: a status that beat the timeout is waiting in `held`.
+function claimHeldFor(runId, seq) {
+  let failure = null;
+  for (const [wamid, list] of [...held]) {
+    const t = list.map(s => parseTag(s.biz_opaque_callback_data)).find(Boolean);
+    if (t && t.runId === runId && t.seq === seq) failure = claimHeld(wamid) || failure;
+  }
+  return failure;
+}
+
 // Meta redelivers statuses and does not promise order, so a `delivered` can land
 // after its own `read`. Ranking them means a message only ever moves forward.
 // A `read` with no preceding `delivered` still counts as delivered — you cannot
@@ -124,7 +180,10 @@ function applyStatus(status) {
   const id = status.id;
   const st = status.status;
   const row = exists.get(id);
-  if (!row) return onUnknownStatus(status);
+  if (!row) {
+    if (!settleUnknownSend(status)) return onUnknownStatus(status);
+    return claimHeld(id) || applyStatus(status);
+  }
 
   // Meta's own clock, not ours — the same idiom the inbound path uses. The
   // server clock dated a Diagnostics replay's every delivery and failure to
@@ -321,11 +380,15 @@ const slotFreesAt = (now = Date.now()) => {
 const sendingDaysQ = db.prepare(`
   SELECT DISTINCT date(at / 1000, 'unixepoch', '+5 hours', '+30 minutes') AS day
     FROM messages
-   WHERE dir = 'out' AND type = 'template' AND (status IS NULL OR status <> 'failed')
+   WHERE dir = 'out' AND type = 'template' AND test = 0 AND (status IS NULL OR status <> 'failed')
    ORDER BY day
 `);
 
 const sendingDays = () => sendingDaysQ.all().map(r => r.day);
+
+// Accepted test sends since `at`, and the oldest of them: the hourly limit and when it next has room.
+const testSendsQ = db.prepare("SELECT count(*) AS n, min(at) AS oldest FROM messages WHERE dir = 'out' AND test = 1 AND at >= ?");
+const testSendsSince = at => testSendsQ.get(at);
 
 // ── The durability boundary ────────────────────────────────────────────────────
 // Meta's Cloud API is webhook-push only: there is no endpoint that returns past
@@ -427,6 +490,16 @@ function restampRun(runId, at = Date.now()) {
   return true;
 }
 
+// The {{n}} values a run sends ({ body, extra }), or null for a run stamped before the column existed.
+const runParamsQ    = db.prepare('SELECT param_values FROM campaign_runs WHERE id = ?');
+const setRunParamsQ = db.prepare('UPDATE campaign_runs SET param_values = ? WHERE id = ?');
+function runParams(runId) {
+  const raw = runId == null ? null : runParamsQ.get(runId)?.param_values;
+  if (!raw) return null;
+  try { return JSON.parse(raw); } catch { return null; }
+}
+const setRunParams = (runId, set) => (runId == null ? false : setRunParamsQ.run(JSON.stringify(set), runId).changes > 0);
+
 // Which template a run was STARTED with — its label, minus the server-list
 // suffix, and its language — for /start's refusal to continue a walked run
 // with a different one. null when nothing is recorded.
@@ -445,8 +518,8 @@ function runTemplate(runId) {
 // only record of the file was campaign_runs.header_asset, which is what the run
 // INTENDED — and the one thing the old History could not say was what went out.
 const insertOut = db.prepare(`
-  INSERT OR IGNORE INTO messages (wamid, wa_id, dir, type, body, at, status, run_id, asset_id)
-  VALUES (?, ?, 'out', ?, ?, ?, ?, ?, ?)
+  INSERT OR IGNORE INTO messages (wamid, wa_id, dir, type, body, at, status, run_id, asset_id, test)
+  VALUES (?, ?, 'out', ?, ?, ?, ?, ?, ?, ?)
 `);
 
 // last_inbound_at is untouched: an outbound message does not open the customer
@@ -466,16 +539,22 @@ const upsertOutThread = db.prepare(`
 // campaign decision, and this module does not import the loop. Claimed after
 // the COMMIT, so the row the held status is about already exists.
 function recordOutbound({ wamid, waId, name, type = 'template', body = null, at = Date.now(), runId = null,
-                          assetId = null, status = 'accepted' }) {
-  db.exec('BEGIN');
-  try {
-    insertOut.run(wamid, waId, type, body, at, status, runId, assetId ?? null);
+                          assetId = null, status = 'accepted', test = false }) {
+  tx(() => {
+    insertOut.run(wamid, waId, type, body, at, status, runId, assetId ?? null, test ? 1 : 0);
     upsertOutThread.run(waId, name || waId, at);
-    db.exec('COMMIT');
-  } catch (e) {
-    db.exec('ROLLBACK');
-    throw e;
-  }
+  });
+  return claimHeld(wamid);
+}
+
+// A campaign send's queue stamp and message row, in one transaction: no crash can leave one without the other.
+// Held statuses are claimed after it commits, so the row they are about exists.
+function recordCampaignSend({ runId, phone, wamid, name, body, assetId = null, at = Date.now() }) {
+  tx(() => {
+    markSent.run(wamid, at, runId, phone);
+    insertOut.run(wamid, phone, 'template', body, at, 'accepted', runId, assetId ?? null, 0);
+    upsertOutThread.run(phone, name || phone, at);
+  });
   return claimHeld(wamid);
 }
 
@@ -936,13 +1015,20 @@ function discardUnstartedRun(runId) {
 // the predicate from services/contacts.js. A disabled contact is recorded as a
 // SKIPPED ROW, not omitted: "we did not message these 40 people, and here is
 // why" is the report, and a row that was never written cannot say anything.
+// parseCSV stamps 'Contact' on a row with no name, and a number is not a name: neither may reach a {{1}}.
+const NAME_PLACEHOLDER = 'Contact';
+const realName = (name, phone) => { const t = String(name ?? '').trim(); return t && t !== NAME_PLACEHOLDER && t !== phone ? t : null; };
+// Queues built before this carry the placeholder or the number; an unsent row is cleared once, so it gets the fallback word.
+db.prepare(`UPDATE run_recipients SET name = NULL
+             WHERE wamid IS NULL AND (name = '${NAME_PLACEHOLDER}' OR name = phone)`).run();
+
 function buildRun(runId, contacts, disabledFor = () => null) {
   db.exec('BEGIN');
   try {
     clearRun.run(runId);
     let seq = 0;
     for (const c of contacts) {
-      insertRecipient.run(runId, c.dialStr, c.name || c.dialStr, seq++,
+      insertRecipient.run(runId, c.dialStr, realName(c.name, c.dialStr), seq++,
         disabledFor(c.dialStr) ? 'disabled' : null);
     }
     db.exec('COMMIT');
@@ -964,6 +1050,18 @@ const recordRecipientSent = (runId, phone, wamid) =>
 
 const recordRecipientSkipped = (runId, phone, reason, errorCode = null) =>
   markSkipped.run(reason, errorCode, Date.now(), runId, phone);
+
+// Rows still owed a send (untried, or on the ladder) whose contact is now switched off, closed together; error_code is kept.
+const pendingPhonesQ = db.prepare(`SELECT phone FROM run_recipients
+   WHERE run_id = ? AND wamid IS NULL AND (skipped_reason IS NULL OR skipped_reason = 'retry')`);
+const markDisabledQ = db.prepare(`UPDATE run_recipients SET skipped_reason = 'disabled', attempted_at = ?, retry_after = NULL
+   WHERE run_id = ? AND phone = ? AND wamid IS NULL AND (skipped_reason IS NULL OR skipped_reason = 'retry')`);
+function skipDisabledPending(runId, isDisabled) {
+  if (runId == null) return [];
+  const phones = pendingPhonesQ.all(runId).map(r => r.phone).filter(isDisabled);
+  if (phones.length) tx(() => { const at = Date.now(); for (const ph of phones) markDisabledQ.run(at, runId, ph); });
+  return phones;
+}
 
 // Puts a contact back in the queue at a stated time instead of dropping them.
 // errorCode three times: error_code, then the two LADDER_SET terms.
@@ -1342,12 +1440,13 @@ function runDetail(runId) {
 module.exports = {
   applyStatus, STATUS_RANK, countsForRun, listRuns, runDetail,
   recordEnvelope, markEnvelopeProcessed, unprocessedWebhookCount,
-  startRun, restampRun, runTemplate, filesForRun, recordOutbound,
-  buildRun, nextPending, recordRecipientSent, recordRecipientSkipped,
+  startRun, restampRun, runTemplate, runParams, setRunParams, filesForRun, recordOutbound,
+  callbackTag, claimHeldFor, tx, recordCampaignSend,
+  buildRun, nextPending, recordRecipientSent, recordRecipientSkipped, skipDisabledPending,
   recordRecipientRetry, recordRecipientStopped, requeueFailedRecipient, recipientFor, runExists,
   discardUnstartedRun, runWalked, closeOutRun, runStopped,
   nextRetryForRun, finishEstimate, runLabelOf, lastRunSummary, sentSince, slotFreesAt, SLOT_FREES_SQL, sendingDays, strandedWork,
   progressForRun, funnelForRun, bucketOf, skippedForRun, recipientsForRun, billableForRun,
-  waIdForWamid, UNPROCESSED_COUNT_SQL, SENT_SINCE_SQL,
+  waIdForWamid, UNPROCESSED_COUNT_SQL, SENT_SINCE_SQL, testSendsSince,
   senderThrottleUntil, SENDER_THROTTLE_SQL, NEXT_UNTRIED_SQL, NEXT_DUE_RETRY_SQL, WAITING_ROWS_SQL,
 };

@@ -7,14 +7,17 @@ const { isDisabled, disable, markMessaged, getRow } = require('./contacts');
 const { effectiveCap, markWarmupDay, capWindow, capCount, warmupDay,
         QUALITY_RATINGS, adoptQuality } = require('./warmup');
 const { recordOutbound, funnelForRun, startRun, buildRun, nextPending,
-        recordRecipientSent, recordRecipientSkipped, recordRecipientRetry, recordRecipientStopped,
+        recordRecipientSkipped, recordRecipientRetry, recordRecipientStopped,
         requeueFailedRecipient, recipientFor, runExists, discardUnstartedRun, runStopped,
         nextRetryForRun, progressForRun, senderThrottleUntil, slotFreesAt,
-        finishEstimate, runLabelOf } = require('./messages');
-const { sanitizeParam, renderBody } = require('./templates');
-const { explainError, skipDisposition, haltsCampaign, disableReasonFor,
+        finishEstimate, runLabelOf, runParams, setRunParams, callbackTag, claimHeldFor,
+        testSendsSince, recordCampaignSend, skipDisabledPending } = require('./messages');
+const { paramsFor, extraComponents, renderBody } = require('./templates');
+const { explainError, skipDisposition, haltsCampaign, disableReasonFor, requestNeverSent, retryAfterMs,
+        BREAKER_RUN, tripsBreaker, META_ERRORS,
         RETRY_BACKOFF_MS, RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition } = require('../lib/errors');
 const { deferIfQuiet, nextIstMidnight, istDateTime, quietSentence } = require('../lib/schedule');
+const { displayId } = require('../lib/phone');
 const { graphHeaders, fetchAccountInfo } = require('./graph');
 const { headerComponent } = require('./media');
 
@@ -63,6 +66,8 @@ function loadCampaign() {
   // install that changed Settings, or a file written after a Reset, has no
   // currentRunId — and returning before this line lost every setting at boot.
   if (d.config) Object.assign(S.config, d.config);
+  // Settings saved before the switch existed are an existing install: its sends must not move endpoint on an upgrade.
+  if (d.config && !('mmLite' in d.config)) S.config.mmLite = false;
   if (d.currentRunId == null) {
     // A campaign.json written before run_recipients existed carried the queue
     // as an array in this file. There is no queue to rebuild from it — the
@@ -107,19 +112,40 @@ function loadCampaign() {
 // CONTACT_FIELDS when the parser learns more columns.
 const CONTACT_FIELDS = ['name'];
 
-function buildParams(contact) {
-  return (S.config.paramValues || []).map(p => ({
-    type: 'text',
-    text: sanitizeParam(p.source === 'fixed' ? p.value : contact[p.source] ?? contact.name),
-  }));
-}
+const buildParams = (contact, values = S.config.paramValues) => paramsFor(values, contact);
 
 // A slot is unusable if it is a fixed value nobody filled in — sending would put
 // the literal fallback "there" where a price was meant to go.
 function missingParams() {
-  return (S.config.paramValues || [])
+  return paramSet().body
     .map((p, i) => (p.source === 'fixed' && !String(p.value || '').trim() ? i + 1 : 0))
     .filter(Boolean);
+}
+// The header and link slots left blank, by the label the dashboard shows them under.
+const missingExtras = () => paramSet().extra
+  .filter(e => e.source === 'fixed' && !String(e.value || '').trim())
+  .map(e => (S.config.extraSlots || []).find(x => x.key === e.key)?.label || e.key);
+
+// Everything a send fills in, as the run stores it: body slots, then the header and link slots by key.
+function paramSet() {
+  const v = S.config.paramValues || [];
+  const n = Math.min(S.config.paramCount ?? v.length, v.length);
+  return { body: v.slice(0, n),
+           extra: (S.config.extraSlots || []).map((x, k) => ({ key: x.key, ...(v[n + k] || { source: 'fixed', value: '' }) })) };
+}
+const slotWord = p => (p.source === 'fixed' ? `"${p.value}"` : `<${p.source}>`);
+const slotWords = set => [...(set?.body || []).map((p, i) => `{{${i + 1}}} ${slotWord(p)}`),
+                          ...(set?.extra || []).map(e => `${e.key} ${slotWord(e)}`)].join(', ') || 'none';
+
+// Stamps today's values onto the run; a change to a run that already sent is logged before → after.
+function snapshotRunParams(runId, was = runParams(runId)) {
+  if (runId == null) return false;
+  const next = paramSet(), same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const stored = runParams(runId);
+  if (stored && same(stored, next)) return false;
+  setRunParams(runId, next);
+  if (was && !same(was, next)) log('info', `Campaign values changed — ${slotWords(was)} → ${slotWords(next)}. Applies from the next contact.`);
+  return true;
 }
 
 // The codes sendTemplate reports as a skip rather than a failure — each one is
@@ -127,14 +153,33 @@ function missingParams() {
 // asked of both the code and the subcode. 131050 (marketing turned off by the
 // person, in WhatsApp) is about the recipient like 131026: a skip, not a failure
 // the operator can fix, and one Meta can signal as a subcode too.
-const SKIPPABLE = [131026, 131047, 131049, 131050, 131051];
+const SKIPPABLE = [131026, 131047, 131049, 131050, 131051, 131066];
+
+// ── Test sends ─────────────────────────────────────────────────────────────────
+// They count toward the cap in force (owner decision) and are paced, so the test button cannot become a second campaign.
+const TEST_SENDS_PER_HOUR = 20;
+const HOUR_MS = 60 * 60 * 1000;
+function testSendBlocker(now = Date.now()) {
+  const cap = effectiveCap();
+  const used = cap === null ? 0 : capCount();
+  if (cap !== null && used >= cap) {
+    return `The sending cap in force is full — ${used} of ${cap} ${capWindow() === '24h' ? 'in the last 24 hours' : 'today'} — and a test send counts toward it. Try again when the cap has room.`;
+  }
+  const t = testSendsSince(now - HOUR_MS);
+  if (t.n >= TEST_SENDS_PER_HOUR) {
+    return `Test sends are limited to ${TEST_SENDS_PER_HOUR} an hour — the next one is allowed at ${istDateTime(t.oldest + HOUR_MS)}.`;
+  }
+  return null;
+}
 
 // ── Meta Cloud API — send one template message ─────────────────────────────────
-async function sendTemplate(contact) {
+// `set` is the run's snapshot for a campaign send; a test send fills from what is on screen now.
+// `tag` (callbackTag) names the queue row, so a status for a send that never answered can find it.
+async function sendTemplate(contact, { set = paramSet(), tag = null, runId = null } = {}) {
   if (!CFG.accessToken || !CFG.phoneNumberId) {
     return { ok: false, error: 'Missing credentials', errorCode: -1 };
   }
-  const params = buildParams(contact);
+  const params = buildParams(contact, set.body);
   // Read once, beside the params: the file attach() resolves is the file this
   // send reports having carried.
   const assetId = S.config.headerAssetId ?? null;
@@ -143,19 +188,21 @@ async function sendTemplate(contact) {
   // document — not for a particular document. Resolving the asset here rather
   // than at approval is what lets next month's price list reuse this month's
   // approved template.
+  // A header that could not be attached means the request never went out: the network's fault is the moment's, any other the file's.
   const attach = async ({ force = false } = {}) => {
     if (!assetId) return null;
-    const h = await headerComponent(assetId, { force });
-    if (!h.ok) throw new Error(h.error);
+    const h = await headerComponent(assetId, { force }).catch(e => ({ ok: false, error: e.message }));
+    if (!h.ok) throw Object.assign(new Error(h.error), h.code === -1 ? { beforeSend: true } : { headerFault: true });
     return h.component;
   };
 
-  // MM Lite: Meta's Marketing Messages API takes the identical payload on a
-  // sibling endpoint and optimises delivery timing on Meta's side. MARKETING
+  // Meta's Marketing Messages API takes the identical payload on a sibling
+  // endpoint and optimises delivery timing on Meta's side. MARKETING
   // templates only — /marketing_messages rejects every other category — and a
-  // WABA that has not finished MM Lite onboarding is routed back through the
+  // WABA that has not finished onboarding is routed back through the
   // Cloud API by Meta itself (CLOUD_API_FALLBACK is the default product
   // policy), so the flag is safe to have on before onboarding completes.
+  // Marketing on plain /messages ends on 13 Oct 2027.
   const endpoint = S.config.mmLite && S.config.templateCategory === 'MARKETING'
     ? 'marketing_messages' : 'messages';
 
@@ -170,22 +217,24 @@ async function sendTemplate(contact) {
         language: { code: S.config.templateLanguage },
       },
     };
+    if (tag) body.biz_opaque_callback_data = tag;
     // Meta requires header before body, and rejects an empty parameters array
     // as readily as a missing required one (132000) — so each component is
     // attached only when it actually carries something.
     const components = [];
     if (header)        components.push(header);
     if (params.length) components.push({ type: 'body', parameters: params });
+    // A TEXT header's {{1}} goes before the body, link suffixes after it — Meta's component order.
+    const extras = extraComponents(set.extra, contact);
+    components.unshift(...extras.filter(x => x.type === 'header'));
+    components.push(...extras.filter(x => x.type === 'button'));
     if (components.length) body.template.components = components;
 
-    // A timeout of its own, read per call: the loop is single, and with no
-    // signal a wedged connection held it — and Stop — on undici's five-minute
-    // timers, once per contact. An abort throws into the catch below, which is
-    // already the transient -1 path: back off seconds, retry this contact.
+    // A timeout of its own: with no signal a wedged connection held the loop, and Stop, for minutes per contact.
     const res = await fetch(
       `https://graph.facebook.com/${CFG.apiVersion}/${CFG.phoneNumberId}/${endpoint}`,
       { method: 'POST', headers: graphHeaders(), body: JSON.stringify(body),
-        signal: AbortSignal.timeout(TIMEOUTS.graphMs) }
+        signal: AbortSignal.timeout(TIMEOUTS.sendMs) }
     );
     return { res, data: await res.json() };
   };
@@ -200,10 +249,13 @@ async function sendTemplate(contact) {
     //
     // Keyed on data.error, not res.ok: Graph returns HTTP 200 carrying an
     // error object for this class of failure.
-    if (header && /media/i.test(data.error?.message || '')) {
+    // Once per run: a refresh that did not help is remembered, so the next contact does not upload the file again.
+    const memo = runId != null ? `${runId}:${assetId}` : null;
+    if (header && /media/i.test(data.error?.message || '') && !reuploadDidNotHelp.has(memo)) {
       log('warn', 'Send rejected over the header media — re-uploading it and retrying once');
       header = await attach({ force: true });
       ({ res, data } = await post(header));
+      if (memo && /media/i.test(data.error?.message || '')) reuploadDidNotHelp.add(memo);
     }
 
     // params travels back with the result so the caller renders the stored body
@@ -215,6 +267,8 @@ async function sendTemplate(contact) {
     if (res.ok && data.messages?.[0]?.id) {
       return { ok: true, messageId: data.messages[0].id, params, assetId: header ? assetId : null };
     }
+    // An answer that is neither an id nor Meta's error object says nothing about whether it went out.
+    if (!data?.error) return unknownOutcome(`Meta answered HTTP ${res.status ?? '?'} with no message id`);
     const err     = data.error || {};
     const code    = err.code        || 0;
     const subcode = err.error_subcode || 0;
@@ -226,32 +280,54 @@ async function sendTemplate(contact) {
     // 'fix' — never switched off, re-tried by every later run, and explained to
     // the operator as a template problem. Resolved once, so the hint and the
     // code cannot describe two different failures.
+    // 100 with subcode 33 is a wrong phone number id, reported as 33 so the hint names the fix.
     const eff  = SKIPPABLE.includes(code) ? code
                : SKIPPABLE.includes(subcode) ? subcode
+               : code === 100 && subcode === 33 ? 33
                : code;
     const hint = explainError(eff) || explainError(code) || explainError(subcode);
     if (SKIPPABLE.includes(eff)) {
       return { ok: false, skip: true, error: msg, errorCode: eff, hint };
     }
-    // Rate limit: back off and retry same contact
+    // A limit on the ACCOUNT: the loop parks on this contact (rateWait). retryAfter is null when Meta named no time.
     if ([130429, 80007, 4].includes(code)) {
-      const retryMs = res.headers.get('retry-after')
-        ? parseInt(res.headers.get('retry-after')) * 1000 : 60000;
-      return { ok: false, rateLimit: true, error: msg, errorCode: code, retryAfter: retryMs, hint };
+      return { ok: false, rateLimit: true, error: msg, errorCode: code,
+               retryAfter: retryAfterMs(res.headers?.get?.('retry-after')), hint };
     }
-    return { ok: false, error: msg, errorCode: code, hint };
+    // is_transient is Meta saying "try again": it earns a ladder rung even for a code nobody has classified.
+    return { ok: false, error: msg, errorCode: eff, subcode, hint, isTransient: err.is_transient === true };
   } catch (e) {
-    // fetch itself threw — DNS, TLS, or no outbound network from this host — or
-    // the header asset could not be uploaded, which attach() raises.
-    // `transient` routes it through the same in-loop backoff a rate limit gets:
-    // a 30-second blip at contact #340 should cost 30 seconds, not park that
-    // contact — and, one by one, the whole rest of the list — three hours out
-    // on the ladder.
-    return { ok: false, error: `Could not send: ${e.message}`, errorCode: -1,
-             transient: true, retryAfter: 30000,
-             hint: 'Network problem on the machine running this server, or the header file could not be uploaded to Meta.' };
+    if (e.headerFault) return headerFaultResult(e.message);
+    // Only proof the request never left (DNS, refused, TLS, the header upload) earns an inline re-send in seconds.
+    if (requestNeverSent(e)) {
+      return { ok: false, error: `Could not send: ${e.message}`, errorCode: -1,
+               transient: true, retryAfter: BACKOFF.transientMs,
+               hint: 'Network problem on the machine running this server, or the header file could not be uploaded to Meta.' };
+    }
+    // A timeout, a reset or an unreadable answer: Meta may have sent it, so it is parked, never re-sent at once.
+    return unknownOutcome(`No answer from Meta: ${e.name === 'TimeoutError' ? `timed out after ${TIMEOUTS.sendMs / 1000}s` : e.message}`);
   }
 }
+
+const unknownOutcome = error => ({ ok: false, unknown: true, errorCode: -2, error, hint: explainError(-2) });
+
+// ── The header file ────────────────────────────────────────────────────────────
+// -3 is in HALT: a file every send carries is one fault for the whole run, and the hint names the file.
+const headerFaultResult = error => ({ ok: false, headerFault: true, errorCode: -3, error,
+                                      hint: `the header file could not be attached: ${error}` });
+// Runs whose forced re-upload did not cure a media refusal; Start and Resume forget them.
+const reuploadDidNotHelp = new Set();
+const forgetHeaderFaults = () => reuploadDidNotHelp.clear();
+
+// null, or the sentence for a header file that cannot be attached. A network failure is not a verdict about the file.
+async function headerPreflight(assetId = S.config.headerAssetId) {
+  if (assetId == null) return null;
+  const h = await headerComponent(assetId).catch(e => ({ ok: false, error: e.message }));
+  return h.ok || h.code === -1 ? null : `The header file could not be attached: ${h.error}`;
+}
+
+// The in-loop backoff after a request that provably never left; an object so test.js can shorten it.
+const BACKOFF = { transientMs: 30000, rateFloorMs: 1000, rateBaseMs: 60000, rateCapMs: 15 * 60000 };
 
 // ── Retrying a failure that was about the moment ───────────────────────────────
 // The ladders themselves — RETRY_BACKOFF_MS, RETRY_LADDERS, backoffFor,
@@ -267,23 +343,16 @@ async function sendTemplate(contact) {
 // nothing useful can be said about.
 const ANNOUNCE_WAIT_MS = 60000;
 
-// How many times in a row the loop will sleep off a rate limit for ONE contact
-// before handing them to the retry ladder and moving on.
-//
-// The in-loop backoff is right for a burst: Meta says "wait 60s", the loop
-// waits, the send goes through, nobody is inconvenienced. It is wrong for a
-// throughput limit the account is genuinely sitting against, because that branch
-// re-sends the SAME contact with no counter — a persistent 130429 parked a whole
-// campaign on contact #340 indefinitely, with the phase stuck on 'paused', every
-// other contact untouched, and nothing on screen saying it was one number rather
-// than the account.
-//
-// Three, because the useful case is a burst that clears in a minute or two.
-// After that it is not a hiccup, and the honest thing is to park that contact on
-// the ladder — 130429 / 80007 / 4 are all in skipDisposition's RETRY set, so the
-// hand-off costs nothing and picks them up hours later — and let the loop reach
-// everyone else in the meantime.
+// Inline re-sends after a request that provably never left, before the contact goes to the ladder instead.
 const RATE_LIMIT_RETRIES = 3;
+
+// How long the loop parks on an account-level rate limit: Meta's Retry-After, else 60 s doubling per repeat, capped.
+const rateWait = (n, retryAfter) => (retryAfter != null
+  ? Math.max(BACKOFF.rateFloorMs, retryAfter)
+  : Math.min(BACKOFF.rateCapMs, BACKOFF.rateBaseMs * 2 ** Math.max(0, n - 1)));
+
+// A contact in a log line: their name, or their number when the list gave none.
+const who = contact => contact.name || `+${contact.dialStr}`;
 
 // deferIfQuiet is lib/schedule.js's: one definition of night for the loop's
 // clock gate, both retry-deadline writers and the finish estimate.
@@ -297,12 +366,12 @@ const RATE_LIMIT_RETRIES = 3;
 // and a /api/reset landing in that window would otherwise park the contact on a
 // null run — a row that matches nothing, so the retry is simply lost.
 function scheduleRetry(contact, row, result, n, runId = S.currentRunId) {
-  if (skipDisposition(result.errorCode) !== 'retry') return false;
+  if (skipDisposition(result.errorCode) !== 'retry' && !result.isTransient) return false;
   // The counts in force now (Settings › Retries) — the same object the webhook
   // entrance and the finish estimate ask with.
   const { ladder, made, exhausted } = ladderPosition(row, result.errorCode, retryCounts());
   if (exhausted) {
-    log('warn', `${n} ${contact.name} — still failing after ${(row.attempts || 0) + 1} attempts, reporting it [${result.errorCode}]`);
+    log('warn', `${n} ${who(contact)} — still failing after ${(row.attempts || 0) + 1} attempts, reporting it [${result.errorCode}]`);
     return false;
   }
   // Deferred before it is stored, not before it is read: retry_after is both
@@ -313,10 +382,10 @@ function scheduleRetry(contact, row, result, n, runId = S.currentRunId) {
   // False only when a Stop closed this row while its send was in flight — the
   // SQL guard's answer, which the log must not contradict with a retry time.
   if (!recordRecipientRetry(runId, contact.dialStr, result.errorCode, at)) {
-    log('warn', `${n} ${contact.name} — [${result.errorCode}] not retried: the campaign was stopped.`);
+    log('warn', `${n} ${who(contact)} — [${result.errorCode}] not retried: the campaign was stopped.`);
     return true;
   }
-  log('warn', `${n} ${contact.name} — ${result.hint || result.error} [${result.errorCode}]. Retry ${made + 1} of ${ladder.length} at ${istDateTime(at)}`);
+  log('warn', `${n} ${who(contact)} — ${result.hint || result.error} [${result.errorCode}]. Retry ${made + 1} of ${ladder.length} at ${istDateTime(at)}`);
   return true;
 }
 
@@ -347,7 +416,7 @@ function suppressIfPermanent(dialStr, code, name = null, prefix = '') {
   if (skipDisposition(code) !== 'permanent') return false;
   const reason = disableReasonFor(code);
   if (!disable(dialStr, reason, name)) return false;
-  log('warn', `${prefix} ${name || '+' + dialStr} switched off — ${reason === 'opt_out'
+  log('warn', `${prefix} ${name || displayId(dialStr)} switched off — ${reason === 'opt_out'
     ? 'they turned off marketing from you in WhatsApp, so no later run will message them unless they opt back in'
     : 'Meta reports this number as undeliverable (usually: not on WhatsApp), so no later run will try it'}`.trim());
   return true;
@@ -373,6 +442,22 @@ function suppressIfPermanent(dialStr, code, name = null, prefix = '') {
 // whitelist the send-time path uses — a wrong number or a number not on
 // WhatsApp is 'permanent' and is switched off rather than retried, because no
 // number of attempts changes the answer and each one costs a send slot.
+// One pause for both entrances: the same code on BREAKER_RUN different contacts in a row is the account, not them.
+function breakerPause(code) {
+  const title = META_ERRORS[code]?.[0];
+  if (flags.pauseFlag) { log('warn', `${BREAKER_RUN} contacts in a row failed with [${code}]; the campaign is already paused, so nothing else changes.`); return; }
+  flags.pauseFlag = true;
+  S.phase = 'paused';
+  S.pauseReason = `Campaign paused — ${BREAKER_RUN} contacts in a row failed the same way [${code}]${title ? ` (${title})` : ''}. `
+    + 'That points at the account or this server, not at them: check it, then press Resume.';
+  log('error', S.pauseReason);
+  saveCampaignNow(); broadcast();
+}
+
+// The webhook entrance's streak: failures arrive out of send order, so it counts within a window instead of strictly in a row.
+const BREAKER_WINDOW_MS = 15 * 60 * 1000;
+let hookStreak = { code: null, since: 0, phones: new Set() };
+
 function handleDeliveryFailure({ waId, runId, wamid, code }) {
   // ── A fault that fails EVERY send, arriving after the accept ──────────────────
   // Billing holds, paused templates and account restrictions mostly arrive here
@@ -398,7 +483,7 @@ function handleDeliveryFailure({ waId, runId, wamid, code }) {
       flags.pauseFlag = true;
       S.phase = 'paused';
       S.pauseReason = `Campaign paused — ${hint || 'Meta refused a delivery for a reason that fails every send'} [${code}]`;
-      log('error', `+${waId} — Meta refused a delivery [${code}] for a reason that fails every send — campaign paused. Fix the cause, then press Resume.`);
+      log('error', `${displayId(waId)} — Meta refused a delivery [${code}] for a reason that fails every send — campaign paused. Fix the cause, then press Resume.`);
       if (hint) log('error', `   ↳ ${hint}`);
       saveCampaignNow(); broadcast();
     } else {
@@ -406,9 +491,16 @@ function handleDeliveryFailure({ waId, runId, wamid, code }) {
       // the first reason stays on screen, and the operator's Pause stays
       // theirs. But not swallowed either: each refusal is one more contact the
       // fault reached, and the log is where the operator counts them.
-      log('warn', `+${waId} — Meta refused a delivery [${code}] for a reason that fails every send; the campaign is already paused, so nothing else changes.`);
+      log('warn', `${displayId(waId)} — Meta refused a delivery [${code}] for a reason that fails every send; the campaign is already paused, so nothing else changes.`);
     }
     return 'halted';
+  }
+
+  if (tripsBreaker(code) && runId === S.currentRunId && campaignActive() && !flags.stopFlag) {
+    const now = Date.now();
+    if (hookStreak.code !== code || now - hookStreak.since > BREAKER_WINDOW_MS) hookStreak = { code, since: now, phones: new Set() };
+    hookStreak.phones.add(waId);
+    if (hookStreak.phones.size >= BREAKER_RUN) { hookStreak = { code: null, since: 0, phones: new Set() }; breakerPause(code); }
   }
 
   const disp = skipDisposition(code);
@@ -455,12 +547,12 @@ function handleDeliveryFailure({ waId, runId, wamid, code }) {
     // ceiling. The cap belongs to the recipient, not to the attempt, so there is
     // no ladder length that zeroes it — see the note above RETRY_LADDERS. They
     // stay in `failed` and the run closes.
-    log('warn', `+${waId} — still not delivered after ${(row.attempts || 0) + 1} attempts, giving up [${code}]`);
+    log('warn', `${displayId(waId)} — still not delivered after ${(row.attempts || 0) + 1} attempts, giving up [${code}]`);
     return 'exhausted';
   }
   const at = deferIfQuiet(Date.now() + ladder[made]);
   if (!requeueFailedRecipient(runId, waId, wamid, code, at)) return 'stale';
-  log('warn', `+${waId} — back on the queue, retry ${made + 1} of ${ladder.length} at ${istDateTime(at)}`);
+  log('warn', `${displayId(waId)} — back on the queue, retry ${made + 1} of ${ladder.length} at ${istDateTime(at)}`);
 
   // Reopening a finished run. The run is already known to be the current one —
   // the guard above returned 'stale' otherwise — so what is left to establish is
@@ -482,8 +574,8 @@ function handleDeliveryFailure({ waId, runId, wamid, code }) {
 // halt and rate-limit branches retry the same contact in place; the ladder
 // retries later. Everything else is a final answer about this contact.
 function wouldTryAgain(result, row) {
-  if (haltsCampaign(result.errorCode) || result.rateLimit || result.transient) return true;
-  return skipDisposition(result.errorCode) === 'retry'
+  if (haltsCampaign(result.errorCode, result.subcode) || result.rateLimit || result.transient) return true;
+  return (skipDisposition(result.errorCode) === 'retry' || !!result.isTransient)
     && !ladderPosition(row, result.errorCode, retryCounts()).exhausted;
 }
 
@@ -496,12 +588,21 @@ function wouldTryAgain(result, row) {
 // through campaignBlocker(). Fourteen thousand no-op timer wakeups over a
 // four-hour wait cost nothing measurable; fifteen seconds of "still stopping"
 // after clicking Stop reads as the button having failed.
-async function sleepUntil(at) {
+// `wake` is asked each slice too: a retry wait ends early when the queue grows a sooner deadline.
+async function sleepUntil(at, wake = null) {
   while (Date.now() < at) {
     if (flags.stopFlag || flags.pauseFlag) return;
+    if (wake && wake()) return;
     await sleep(Math.min(1000, at - Date.now()));
   }
 }
+
+// True when the retry wait for `at` is out of date: something is sendable now, due sooner, or nothing waits at all.
+const retryWaitStale = (runId, at) => () => {
+  if (nextPending(runId)) return true;
+  const r = nextRetryForRun(runId);
+  return !r || r.at < at;
+};
 
 // Quality gates the warm-up climb (warmup.js:rawStep), and the rating the loop
 // holds was read at /start — or whenever someone last opened Settings. A
@@ -633,13 +734,28 @@ function startLoop() {
   });
 }
 
+// Everyone on the run switched off since it was staged, skipped in one transaction and one log line.
+// Walked one at a time, each cost a progress query, a save and a broadcast with no await: 5,000 froze the process for 151 s.
+function sweepDisabled(runId) {
+  const off = skipDisabledPending(runId, isDisabled);
+  if (!off.length) return 0;
+  const named = off.slice(0, 3).map(ph => `+${ph} (${getRow(ph)?.disabled_reason || 'disabled'})`).join(', ');
+  log('warn', `Skipped ${off.length} contact${off.length === 1 ? '' : 's'} switched off since the list was staged — ${named}`
+    + `${off.length > 3 ? ` and ${off.length - 3} more` : ''}. Nothing was sent to them.`);
+  saveCampaign(); broadcast();
+  return off.length;
+}
+
 async function campaignLoop() {
+  sweepDisabled(S.currentRunId);   // Start, Resume and a boot-resume all come through here
   log('info', `Campaign started — ${progressForRun(S.currentRunId).pending} contacts queued`);
   // Which contact the rate-limit branch is currently sleeping off, and how many
   // times in a row it has done so. Loop-local rather than on S: it is about this
   // walk of the queue and means nothing across a restart, and the durable answer
   // — the ladder — is a column on the row.
-  let rateLimited = { phone: null, n: 0 };
+  let rateLimited = { key: null, n: 0 };
+  let rateParks = 0;   // account-level rate limits in a row; any other answer ends the streak
+  let streak = { code: null, phones: new Set() };   // the circuit breaker's run of one code on different contacts
   while (true) {
     // Only /stop and /reset set stopFlag, and both mean idle — so a Stop leaves
     // the campaign idle, whatever was painted since. It used to keep any phase
@@ -680,7 +796,8 @@ async function campaignLoop() {
         //
         // Nothing an operator can act on happens in a wait this short, so it is
         // spent silently: same sleep, no phase flap, no fsync, no broadcast.
-        if (retry.at - Date.now() <= ANNOUNCE_WAIT_MS) { await sleepUntil(retry.at); continue; }
+        const wake = retryWaitStale(S.currentRunId, retry.at);
+        if (retry.at - Date.now() <= ANNOUNCE_WAIT_MS) { await sleepUntil(retry.at, wake); continue; }
         S.phase = 'waiting';
         // "In progress", not "Waiting". The ladder runs for up to a day now, and
         // an operator who reads this as stalled presses Stop — which abandons
@@ -692,7 +809,7 @@ async function campaignLoop() {
           + (fin ? `. If Meta keeps refusing, the last retries are due about ${istDateTime(fin.at)}.` : '');
         log('info', S.pauseReason);
         saveCampaignNow(); broadcast();
-        await sleepUntil(retry.at);
+        await sleepUntil(retry.at, wake);
         // Stop and Pause are handled at the top of the loop; falling through
         // with the phase still 'waiting' would strand it there.
         if (!flags.stopFlag && !flags.pauseFlag) { S.phase = 'running'; S.pauseReason = null; broadcast(); }
@@ -769,6 +886,15 @@ async function campaignLoop() {
     // messaged twice on a resume. The run this message belongs to was decided
     // when nextPending returned it.
     const runId = S.currentRunId;
+    // Re-checked here, not only at run build: a customer can tap "Stop
+    // promotions" while the run this row belongs to is halfway through it.
+    // Swept with everyone else switched off since, then a yield: this branch sends nothing, so it never awaited anything.
+    if (isDisabled(contact.dialStr)) {
+      // The row by itself if the sweep somehow missed it, or nextPending would hand it back forever.
+      if (!sweepDisabled(runId)) recordRecipientSkipped(runId, contact.dialStr, 'disabled', c.error_code ?? null);
+      await sleep(0);
+      continue;   // no delay: nothing was sent
+    }
     const p = progressForRun(runId);
     // Contacts attempted, this one included. `p.attempted` already counts a row
     // the ladder put back, so a contact on their second go must not be added a
@@ -777,23 +903,6 @@ async function campaignLoop() {
     // This is why the index cannot pass the total, and why it never counts down.
     const n = `[${p.attempted + (c.skipped_reason ? 0 : 1)}/${p.total}]`;
 
-    // Re-checked here, not only at run build: a customer can tap "Stop
-    // promotions" while the run this row belongs to is halfway through it.
-    if (isDisabled(contact.dialStr)) {
-      // The reason is worth saying out loud: "opted out" and "Meta says this
-      // number is undeliverable" are the same skip to the loop and completely
-      // different problems to the operator.
-      const why = getRow(contact.dialStr)?.disabled_reason || 'disabled';
-      // c.error_code, not null: a contact parked on the retry ladder and then
-      // disabled mid-run was really attempted — nulling the code here made the
-      // skip report claim "nothing was attempted" about someone this run
-      // messaged. NULL for a fresh row, so this is a no-op on the common path.
-      recordRecipientSkipped(runId, contact.dialStr, 'disabled', c.error_code ?? null);
-      log('warn', `${n} skipped — ${contact.name} is disabled (${why})`);
-      saveCampaign();
-      broadcast();
-      continue;   // no delay: nothing was sent
-    }
     // ── Quiet hours, asked of the clock rather than of the deadline ───────────
     // scheduleRetry defers the retry_after it WRITES, and that is right, but a
     // deadline is a promise about when a contact becomes sendable — not about
@@ -850,13 +959,14 @@ async function campaignLoop() {
     // when the webhook ladder un-stamps a wamid, and a reader with no other
     // signal reads that as the loop starting over.
     const attempt = (c.attempts || 0) + 1;
-    // The counter only ever describes the contact in hand. Moving on to anyone
-    // else means the last one's rate-limit history is spent — otherwise a contact
-    // handed to the ladder here would come back hours later already at the
-    // ceiling and skip its inline backoff, which is the cheap fix for a burst.
-    if (rateLimited.phone !== contact.dialStr) rateLimited = { phone: null, n: 0 };
-    log('info', `${n} ${contact.name} +${contact.dialStr}${attempt > 1 ? ` — attempt ${attempt}` : ''}`);
-    const result = await sendTemplate(contact);
+    // Keyed on the contact AND the attempt: a contact the ladder hands back hours later gets its inline backoff again.
+    const rateKey = `${contact.dialStr}:${attempt}`;
+    if (rateLimited.key !== rateKey) rateLimited = { key: null, n: 0 };
+    log('info', `${n} ${contact.name ? `${contact.name} ` : ''}${displayId(contact.dialStr)}${attempt > 1 ? ` — attempt ${attempt}` : ''}`);
+    // The run's own values, read with the run id: S.config can be resized by a re-adopt or written by a page load.
+    const set = runParams(runId) ?? paramSet();
+    const result = await sendTemplate(contact, { set, tag: callbackTag(runId, c.seq, attempt), runId });
+    rateParks = result.rateLimit ? rateParks + 1 : 0;
     // ── A Stop that landed while this send was on the wire ────────────────────
     // /stop and /reset close the queue out synchronously and do not wait for
     // this await. A success falls through and is recorded as sent — it went out,
@@ -871,7 +981,8 @@ async function campaignLoop() {
     // not the operator had stopped.
     if (!result.ok && flags.stopFlag && wouldTryAgain(result, c)) {
       recordRecipientStopped(runId, contact.dialStr, result.errorCode);
-      log('warn', `${n} ${contact.name} — [${result.errorCode}] ${result.error}. Not retried: the campaign was stopped.`);
+      log('warn', `${n} ${who(contact)} — [${result.errorCode}] ${result.error}. Not retried: the campaign was stopped.`);
+      if (result.unknown) claimHeldFor(runId, c.seq);   // a held report still settles it as sent
       continue;
     }
     // A fault that fails EVERY send the same way — an expired token, a billing
@@ -884,7 +995,7 @@ async function campaignLoop() {
     // Which codes qualify is lib/errors.js:haltsCampaign, a whitelist beside
     // skipDisposition, and deliberately not every 'fix' code: a bad CSV value
     // is one row's problem and must not stop the other nine hundred.
-    if (!result.ok && haltsCampaign(result.errorCode)) {
+    if (!result.ok && haltsCampaign(result.errorCode, result.subcode)) {
       // A Stop or the operator's own Pause can already have landed while this
       // send was in flight — both routes write S.phase/S.pauseReason
       // synchronously, so painting over either here is a real bug, not just
@@ -921,19 +1032,20 @@ async function campaignLoop() {
       saveCampaignNow(); broadcast();
       continue;
     }
+    // Recipient-level codes neither count nor break the run; a success or another code starts it again.
+    if (result.ok) streak = { code: null, phones: new Set() };
+    else if (!result.rateLimit && tripsBreaker(result.errorCode)) {
+      if (streak.code !== result.errorCode) streak = { code: result.errorCode, phones: new Set() };
+      streak.phones.add(contact.dialStr);
+    }
+    const tripped = streak.phones.size >= BREAKER_RUN ? streak.code : null;
     if (result.ok) {
       markWarmupDay();
       markMessaged(contact.dialStr);
-      // The recipient row is stamped BEFORE the message row. If the process
-      // dies between them the worst case is a message with no queue entry —
-      // visible in the thread, counted by countsForRun. The other order would
-      // leave a sent message the queue still considers pending, and the resume
-      // would message that person twice.
-      recordRecipientSent(runId, contact.dialStr, result.messageId);
-      const early = recordOutbound({ wamid: result.messageId, waId: contact.dialStr, name: contact.name,
-                       body: renderBody(S.config.templateBody, result.params)
-                             ?? `[template: ${S.config.templateName}]`,
-                       runId, assetId: result.assetId });
+      // One transaction for the queue stamp and the message row; the window left is Meta's accept before it commits.
+      const early = recordCampaignSend({ runId, phone: contact.dialStr, wamid: result.messageId, name: contact.name,
+                       body: renderBody(S.config.templateBody, result.params) ?? `[template: ${S.config.templateName}]`,
+                       assetId: result.assetId });
       if (early) handleDeliveryFailure(early);   // its failure webhook beat this send's response
       // Re-read rather than a count plus one: the message row is already written,
       // and asking again is what keeps this line and the cap check reading the
@@ -954,16 +1066,29 @@ async function campaignLoop() {
         recordRecipientSkipped(runId, contact.dialStr, 'skipped', result.errorCode);
         log('warn', `${n} skipped — ${result.hint || result.error} [${result.errorCode}]`);
       }
-    } else if ((result.rateLimit || result.transient) && rateLimited.n < RATE_LIMIT_RETRIES) {
-      // Counted per contact — the reset above guarantees this counter is about
-      // the contact in hand. A limit that clears after one wait is a burst and
-      // costs nobody anything; this branch re-sends the SAME contact with no
-      // counter, so a limit the account is genuinely sitting against parked the
-      // whole campaign on one number. Past the ceiling this condition is false
-      // and the row falls through to scheduleRetry below — 130429 / 80007 / 4
-      // are all in skipDisposition's RETRY set, so the ladder takes them.
-      rateLimited = { phone: contact.dialStr, n: rateLimited.n + 1 };
-      const what = result.rateLimit ? 'Rate limit' : 'Network problem';
+    } else if (result.unknown) {
+      // Meta may have sent it. Parked for the confirm window, never re-sent now; its status webhook settles the row.
+      if (!scheduleRetry(contact, c, result, n, runId)) {
+        recordRecipientSkipped(runId, contact.dialStr, 'failed', result.errorCode);
+        log('error', `${n} ${who(contact)} — no answer from Meta and no tries left; reported, not re-sent [-2]`);
+      }
+      const early = claimHeldFor(runId, c.seq);
+      if (early) handleDeliveryFailure(early);
+    } else if (result.rateLimit) {
+      // The account's limit, not this contact's: park the loop on them, row untouched, until Meta's time or rateWait's.
+      if (flags.pauseFlag || flags.stopFlag) continue;   // a pause or Stop that landed mid-send wins
+      const until = Date.now() + rateWait(rateParks, result.retryAfter);
+      S.phase = 'paused';
+      S.pauseReason = `Meta's rate limit for this account [${result.errorCode}] — sending resumes at ${istDateTime(until)}. Nobody was skipped.`;
+      log('warn', `${n} ${S.pauseReason}`);
+      saveCampaignNow(); broadcast();
+      await sleepUntil(until);
+      if (!flags.stopFlag && !flags.pauseFlag) { S.phase = 'running'; S.pauseReason = null; broadcast(); }
+      continue;   // the same contact, first
+    } else if (result.transient && rateLimited.n < RATE_LIMIT_RETRIES) {
+      // A request that never left, retried in place a few times; past the ceiling it falls through to the ladder.
+      rateLimited = { key: rateKey, n: rateLimited.n + 1 };
+      const what = 'Network problem';
       log('warn', `${what} — backing off ${Math.round(result.retryAfter / 1000)}s (${rateLimited.n} of ${RATE_LIMIT_RETRIES}). ${result.hint || result.error} [${result.errorCode}]`);
       // A Pause, a halt or a Stop that landed while this send was in flight
       // wins: painting "auto-resuming" over it promised a resume that never
@@ -991,6 +1116,8 @@ async function campaignLoop() {
       log('error', `${n} failed [${result.errorCode}] ${result.error}`);
       if (result.hint) log('error', `   ↳ ${result.hint}`);
     }
+    // This contact's row is written; the pause lands before the next one is tried.
+    if (tripped != null && !flags.stopFlag) { streak = { code: null, phones: new Set() }; breakerPause(tripped); }
     saveCampaign();   // debounced — only pacing state; the queue is already on disk
     broadcast();
     if (!flags.pauseFlag && !flags.stopFlag && nextPending(runId)) {
@@ -1003,9 +1130,9 @@ async function campaignLoop() {
 // ── Restart recovery ───────────────────────────────────────────────────────────
 // A campaign interrupted mid-flight resumes on its own, and the point it
 // resumes at is a QUERY over what was actually sent — not a counter that a
-// crash can leave ahead of reality. The recipient row is stamped before the
-// message row, so the worst case is a row still marked pending for a send that
-// did go out, which costs one duplicate message. The old failure mode was the
+// crash can leave ahead of reality. The queue stamp and the message row commit
+// together, so the worst case is a crash between Meta's accept and that commit:
+// the row still reads pending for a send that did go out — one duplicate. The old failure mode was the
 // opposite and far worse: an index too high silently skipped people, and
 // nothing downstream could tell.
 //
@@ -1065,7 +1192,7 @@ function resumeIfInterrupted({ graceMs = RESUME_GRACE_MS } = {}) {
   // contact out of `sent`, so that sum read "5/9" on a run where all nine had
   // been tried — the loop seeming to start over.
   log('warn', `Campaign was interrupted at ${p.attempted}/${p.total} tried — auto-resuming in ${graceMs / 1000}s`);
-  setTimeout(() => {
+  setTimeout(async () => {
     // Stop, Pause and Reset each change the phase or the reason, and an operator
     // who answers the "resuming in 10s" banner with one of them meant it.
     // Resuming anyway erased the command — startLoop() clears both flags — and
@@ -1074,7 +1201,19 @@ function resumeIfInterrupted({ graceMs = RESUME_GRACE_MS } = {}) {
     // binds the webhook ladder. `flags.running` covers anything that already
     // started a loop in the window, so this can never put a second one on the
     // queue.
-    if (S.phase !== 'paused' || S.pauseReason !== graceReason || flags.running) return;
+    const untouched = () => S.phase === 'paused' && S.pauseReason === graceReason && !flags.running;
+    if (!untouched()) return;
+    await refreshQuality();   // the rating may have changed while the server was down, and it sets today's rung
+    // A header file lost while the server was down parks the run here, with Resume, instead of in the first contact's send.
+    const fault = await headerPreflight();
+    if (!untouched()) return;
+    if (fault) {
+      flags.pauseFlag = true;
+      S.pauseReason = `Campaign paused — ${fault} Then press Resume.`;
+      log('error', S.pauseReason);
+      saveCampaignNow(); broadcast();
+      return;
+    }
     S.phase = 'running'; S.pauseReason = null;
     log('info', `Auto-resumed — ${progressForRun(S.currentRunId).pending} contacts left`);
     broadcast();
@@ -1098,9 +1237,9 @@ function stageRun(contacts, label = S.config.templateName) {
 }
 
 module.exports = {
-  CONTACT_FIELDS, buildParams, missingParams, sendTemplate, stageRun, suppressIfPermanent,
+  CONTACT_FIELDS, buildParams, missingParams, missingExtras, paramSet, testSendBlocker, TEST_SENDS_PER_HOUR, snapshotRunParams, sendTemplate, stageRun, suppressIfPermanent,
   startLoop, saveCampaign, saveCampaignNow, clearCampaignFile, loadCampaign, resumeIfInterrupted,
   campaignActive, campaignBlocker, scheduleRetry, handleDeliveryFailure, RETRY_BACKOFF_MS,
   RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition,
-  USER_PAUSE, RATE_LIMIT_RETRIES, refreshQuality,
+  USER_PAUSE, RATE_LIMIT_RETRIES, BACKOFF, rateWait, refreshQuality, headerPreflight, forgetHeaderFaults,
 };

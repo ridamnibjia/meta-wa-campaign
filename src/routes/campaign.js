@@ -4,31 +4,32 @@ const { CFG } = require('../config');
 const { S, flags, retryCounts, log } = require('../state');
 const { broadcast } = require('../services/status');
 const { isDisabled, markMessaged, getRow } = require('../services/contacts');
-const { W, effectiveCap, graduated, markWarmupDay, capWindow, warmupDay, adoptQuality } = require('../services/warmup');
+const { W, effectiveCap, graduated, capWindow, warmupDay, adoptQuality } = require('../services/warmup');
 const { recordOutbound, progressForRun, skippedForRun, listRuns, runDetail,
         closeOutRun, runStopped, runWalked, discardUnstartedRun,
         restampRun, runTemplate } = require('../services/messages');
-const { normalizePhone } = require('../lib/phone');
+const { normalizePhone, displayId } = require('../lib/phone');
 const { validateTemplate, adoptTemplate, renderBody } = require('../services/templates');
 const { fetchAccountInfo } = require('../services/graph');
 const { getAsset } = require('../services/media');
 const { skipDisposition, explainError, retryPosition, retryReason, retryExplanation } = require('../lib/errors');
 const { istDateTime } = require('../lib/schedule');
 const {
-  sendTemplate, missingParams, startLoop, saveCampaignNow, clearCampaignFile,
+  sendTemplate, missingParams, missingExtras, startLoop, saveCampaignNow, clearCampaignFile,
   campaignBlocker, campaignActive, suppressIfPermanent, USER_PAUSE,
-  handleDeliveryFailure,
+  handleDeliveryFailure, snapshotRunParams, testSendBlocker, headerPreflight, forgetHeaderFaults,
 } = require('../services/campaign');
 
 const router = express.Router();
 
-// Fire the active template at a few numbers right now, outside the campaign loop
-// and outside the warm-up ceiling. This is how you confirm delivered/read
-// webhooks actually arrive before committing a whole list to it.
+// Fire the active template at a few numbers right now, outside the campaign loop but inside the cap in force,
+// to confirm delivered/read webhooks arrive before committing a whole list to it.
 router.post('/test-send', async (req, res) => {
   const raw = [].concat(req.body.numbers || []).slice(0, 5);
   if (!raw.length) return res.json({ ok: false, error: 'Give at least one number' });
   if (!CFG.accessToken || !CFG.phoneNumberId) return res.json({ ok: false, error: 'Credentials not configured' });
+  const blocked = testSendBlocker();
+  if (blocked) return res.json({ ok: false, error: blocked });
 
   const check = await validateTemplate(S.config.templateName).catch(e => ({ error: e.message }));
   // The language travels with the name, exactly as in /start: of two language
@@ -48,6 +49,9 @@ router.post('/test-send', async (req, res) => {
   if (['IMAGE', 'VIDEO', 'DOCUMENT'].includes(S.config.headerFormat) && !S.config.headerAssetId) {
     return res.json({ ok: false, error: 'This template has a media header — choose the file to send in step 2, then test again.' });
   }
+  // A blank link suffix or header would go out as the fallback word "there".
+  const blank = [...missingParams().map(n => `{{${n}}}`), ...missingExtras()];
+  if (blank.length) return res.json({ ok: false, error: `Fill in a value for ${blank.join(', ')} before sending` });
 
   const results = [];
   for (const n of raw) {
@@ -60,27 +64,23 @@ router.post('/test-send', async (req, res) => {
         error: why === 'opt_out' ? 'This number has opted out' : `This contact is disabled (${why})` });
       continue;
     }
+    // Asked again per number: five numbers can fill the last slots of a cap or of the hour.
+    const full = testSendBlocker();
+    if (full) { results.push({ input: n, dialStr, ok: false, error: full }); continue; }
     const contact = { name: req.body.name || 'there', phone: n, dialStr };
-    log('info', `test send → +${dialStr}`);
+    log('info', `test send → ${displayId(dialStr)}`);
     const r = await sendTemplate(contact);
     if (r.ok) {
-      // Recorded like any other send, stamped with the current run, so it is
-      // counted — by the daily cap (a query over these rows) and by
-      // countsForRun. It stages no queue row, so the funnel-driven tiles
-      // deliberately do not move; the confirmation is the phone in your hand.
-      // And it is a sending day: reconcileWarmupDays already counts this row's
-      // day at the next boot, so not marking it here made the rung on screen
-      // move across a restart with nothing sent in between.
-      markWarmupDay();
+      // Stamped with the current run and counted by the cap, but flagged `test`: not a warm-up sending day (A9).
       markMessaged(dialStr);
       const early = recordOutbound({ wamid: r.messageId, waId: dialStr, name: contact.name,
                        body: renderBody(S.config.templateBody, r.params)
                              ?? `[template: ${S.config.templateName}]`,
-                       runId: S.currentRunId, assetId: r.assetId });
+                       runId: S.currentRunId, assetId: r.assetId, test: true });
       if (early) handleDeliveryFailure(early);   // its failure webhook beat this send's response
-      log('success', `test send accepted — +${dialStr}`);
+      log('success', `test send accepted — ${displayId(dialStr)}`);
     } else {
-      log('error', `test send failed — +${dialStr} [${r.errorCode}] ${r.error}`);
+      log('error', `test send failed — ${displayId(dialStr)} [${r.errorCode}] ${r.error}`);
       if (r.hint) log('error', `   ↳ ${r.hint}`);
       // A test send is the cheapest place to learn a number is not on WhatsApp,
       // and the campaign loop already acts on it. Not doing the same here meant
@@ -165,9 +165,9 @@ router.post('/start', async (req, res) => {
   // adoptTemplate just resized the slots from Meta's current copy of the body,
   // so an empty one here means the template really does have a variable nobody
   // filled in — not a stale count from a previously selected template.
-  const missing = missingParams();
+  const missing = [...missingParams().map(n => `{{${n}}}`), ...missingExtras()];
   if (missing.length) {
-    return res.json({ ok: false, error: `Fill in a value for ${missing.map(n => `{{${n}}}`).join(', ')} before sending` });
+    return res.json({ ok: false, error: `Fill in a value for ${missing.join(', ')} before sending` });
   }
 
   // Quality gates the warm-up climb, so read it fresh rather than trusting a
@@ -175,6 +175,9 @@ router.post('/start', async (req, res) => {
   // is a real rating: 'UNKNOWN' would lift a held rung (warmup.js:adoptQuality).
   const info = await fetchAccountInfo().catch(() => ({}));
   adoptQuality(info.qualityRating);
+  // The file is uploaded (or its media id confirmed) now, so a missing or refused one is a sentence here, not a halt later.
+  const headerFault = await headerPreflight();
+  if (headerFault) return res.json({ ok: false, error: `${headerFault} Then press Start again.` });
 
   // Two awaits above, and no loop is running during them, so a CSV upload in
   // another tab passes its own campaignBlocker() here and stages a new run.
@@ -209,9 +212,12 @@ router.post('/start', async (req, res) => {
   // No failure counter to clear — the queue rows are the count now, and a Start
   // must not appear to erase failures that really happened.
   S.failLog = []; S.logs = [];
+  forgetHeaderFaults();
   // The first Start is when the campaign's identity is decided, not the upload:
   // History names what was sent (messages.js:restampRun). A no-op once walked.
   restampRun(runId);
+  // The values the loop will send; nothing but an operator-paused edit changes them from here.
+  snapshotRunParams(runId);
   // `running` is NOT cleared here. It means "a loop is executing" and only the
   // loop may set it — clearing it from a route was what let startLoop() spawn a
   // second walk over one queue while the first was still inside an await.
@@ -236,8 +242,17 @@ router.post('/start', async (req, res) => {
 
 // USER_PAUSE, not a literal: this exact string is what resumeIfInterrupted reads
 // on the next boot to tell an operator's pause from one the loop gave itself.
-router.post('/pause',  (req, res) => { flags.pauseFlag = true;  S.phase = 'paused'; S.pauseReason = USER_PAUSE; saveCampaignNow(); broadcast(); log('info', 'Paused'); res.json({ ok: true }); });
+// Only a live campaign pauses: a "paused" idle run is a pause the next boot would try to honour.
+router.post('/pause',  (req, res) => {
+  if (!campaignActive()) return res.json({ ok: false, error: 'No campaign is sending, so there is nothing to pause.' });
+  flags.pauseFlag = true;  S.phase = 'paused'; S.pauseReason = USER_PAUSE; saveCampaignNow(); broadcast(); log('info', 'Paused'); res.json({ ok: true });
+});
 router.post('/resume', (req, res) => {
+  // Only a pause resumes: on an idle run this started the loop without one of the checks Start makes.
+  if (S.phase !== 'paused') {
+    return res.json({ ok: false, error: S.phase === 'idle' || S.phase === 'done'
+      ? 'Nothing is paused — press Start to send this list.' : 'Nothing is paused — the campaign is already sending.' });
+  }
   // A pause the loop gave itself — daily cap, quiet hours, rate limit — is a
   // condition Resume cannot beat: the loop is asleep in sleepUntil(), which
   // only wakes on stop/pause flags, so flipping the phase here painted
@@ -257,6 +272,7 @@ router.post('/resume', (req, res) => {
   if (stopped) {
     return res.json({ ok: false, error: `This campaign was stopped on ${istDateTime(stopped.at)} — a stopped campaign does not continue. Upload a list to start a new one.` });
   }
+  forgetHeaderFaults();   // Resume is the operator saying the file is fixed: one more re-upload is theirs to ask for
   flags.pauseFlag = false; S.phase = 'running'; S.pauseReason = null; saveCampaignNow(); broadcast(); log('info', 'Resumed'); if (!flags.running) startLoop(); res.json({ ok: true });
 });
 // stopFlag is a request, not a fact: the loop reads it within a second and then

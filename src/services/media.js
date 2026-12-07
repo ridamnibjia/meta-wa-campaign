@@ -503,7 +503,7 @@ async function ensureMediaId(id, { force = false } = {}) {
   const release = holdAsset(asset.id);
   try {
     const up = await uploadMedia(readBytes(asset), asset.mime_type, asset.filename);
-    if (!up.ok) return { ok: false, error: up.error };
+    if (!up.ok) return { ok: false, error: up.error, code: up.code };   // -1 is the network; anything else is about the file
     setMediaId.run(up.mediaId, Date.now(), asset.id);
     log('info', `Uploaded "${asset.filename}" for sending — media id refreshed`);
     return { ok: true, mediaId: up.mediaId, asset: getAsset(asset.id) };
