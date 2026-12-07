@@ -521,8 +521,8 @@ async function uploadMedia(buf, mime, filename) {
     form.append('messaging_product', 'whatsapp');
     form.append('type', mime);
     // No Content-Type header below on purpose: fetch sets it, with the
-    // multipart boundary, only when we leave it alone.
-    form.append('file', new Blob([buf], { type: mime }), filename);
+    // multipart boundary, only when we leave it alone. A Blob (fs.openAsBlob) streams from disk instead of being copied.
+    form.append('file', buf instanceof Blob ? buf : new Blob([buf], { type: mime }), filename);
 
     const res = await fetch(
       `https://graph.facebook.com/${CFG.apiVersion}/${CFG.phoneNumberId}/media`,

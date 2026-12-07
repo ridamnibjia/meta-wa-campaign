@@ -250,6 +250,7 @@ CREATE TABLE IF NOT EXISTS forward_reminders (
   window_start INTEGER PRIMARY KEY,
   sent_at      INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_forwards_sent_at ON forwards(sent_at) WHERE sent_at IS NOT NULL;
 
 -- A forwarded file Meta cannot carry goes as a private link; only the token's SHA-256 is kept, so a copied database opens nothing.
 CREATE TABLE IF NOT EXISTS forward_links (
@@ -265,6 +266,12 @@ CREATE TABLE IF NOT EXISTS forward_links (
 );
 CREATE INDEX IF NOT EXISTS idx_forward_links_media  ON forward_links(media_id, expires_at);
 CREATE INDEX IF NOT EXISTS idx_forward_links_expiry ON forward_links(expires_at);
+
+-- The last over-the-cap note per sender, claimed before the send like forward_reminders, so one sender gets one note an hour.
+CREATE TABLE IF NOT EXISTS forward_cap_notes (
+  wa_id    TEXT PRIMARY KEY,
+  noted_at INTEGER NOT NULL
+);
 
 -- One claim row per IST month per threshold (800, 1000): the warning is logged once, and a reboot does not repeat it.
 CREATE TABLE IF NOT EXISTS service_notices (
@@ -420,6 +427,10 @@ function openDb(file) {
   // Covering (dir and type too: SQLite does not count a partial index's WHERE as covered) for buildState's monthly count.
   d.exec(`CREATE INDEX IF NOT EXISTS idx_messages_service ON messages(delivered_at, pricing_type, pricing_category, dir, type)
             WHERE dir = 'out' AND type <> 'template' AND delivered_at IS NOT NULL`);
+  // A media forward over the per-sender hourly cap is settled without a send (capped_at), then announced in a note (noted_at).
+  addColumn(d, 'forwards', 'capped_at', 'INTEGER');
+  addColumn(d, 'forwards', 'noted_at',  'INTEGER');
+  d.exec('CREATE INDEX IF NOT EXISTS idx_forwards_unnoted ON forwards(capped_at) WHERE capped_at IS NOT NULL AND noted_at IS NULL');
   // Backfill: every contact disabled before the suppressed table existed. An
   // INSERT OR IGNORE over a table that is usually empty, so it is idempotent and
   // free on every later boot. Without it, the first CSV re-upload after this

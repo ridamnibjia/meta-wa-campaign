@@ -2611,17 +2611,18 @@ test('nodeVersionOk — 22.5 and above accepted, anything below rejected', () =>
 test('the schema creates every table', () => {
   const d = openDb(':memory:');
   const names = d.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map(r => r.name);
-  assert.deepEqual(names, ['campaign_runs', 'contacts', 'csv_uploads', 'forward_links', 'forward_reminders', 'forwards',
-                           'media', 'media_assets', 'messages', 'run_recipients', 'service_notices', 'suppressed', 'templates',
-                           'threads', 'webhook_events']);
+  assert.deepEqual(names, ['campaign_runs', 'contacts', 'csv_uploads', 'forward_cap_notes', 'forward_links',
+                           'forward_reminders', 'forwards', 'media', 'media_assets', 'messages', 'run_recipients',
+                           'service_notices', 'suppressed', 'templates', 'threads', 'webhook_events']);
 });
 test('the schema creates the thread and run indexes', () => {
   const d = openDb(':memory:');
   const names = d.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'idx_%' ORDER BY name").all().map(r => r.name);
   assert.deepEqual(names, ['idx_contacts_enabled', 'idx_forward_links_expiry', 'idx_forward_links_media',
-                           'idx_forwards_pending', 'idx_forwards_sent', 'idx_messages_asset', 'idx_messages_cap',
-                           'idx_messages_run', 'idx_messages_service', 'idx_messages_thread', 'idx_run_recipients_pending',
-                           'idx_run_recipients_retry', 'idx_run_recipients_seq', 'idx_webhook_unprocessed']);
+                           'idx_forwards_pending', 'idx_forwards_sent', 'idx_forwards_sent_at', 'idx_forwards_unnoted',
+                           'idx_messages_asset', 'idx_messages_cap', 'idx_messages_run', 'idx_messages_service',
+                           'idx_messages_thread', 'idx_run_recipients_pending', 'idx_run_recipients_retry',
+                           'idx_run_recipients_seq', 'idx_webhook_unprocessed']);
 });
 // The two indexes the loop's per-message queries actually need, asserted on the
 // PLAN rather than on the schema — an index that exists but is not chosen is
@@ -8863,7 +8864,7 @@ console.log('\nforwarding hardening — download links, the service-message coun
   const rowOf = wamid => db.prepare('SELECT * FROM forwards WHERE wamid = ?').get(wamid);
   const linksFor = mid => db.prepare('SELECT * FROM forward_links WHERE media_id = ?').all(mid);
   const fresh = (cfg = {}) => {
-    db.exec('DELETE FROM forwards; DELETE FROM forward_reminders; DELETE FROM forward_links;');
+    db.exec('DELETE FROM forwards; DELETE FROM forward_reminders; DELETE FROM forward_links; DELETE FROM forward_cap_notes;');
     db.prepare('DELETE FROM threads WHERE wa_id = ?').run(MIRROR);
     Object.assign(S.config, { forwardEnabled: true, forwardTo: MIRROR, forwardRemindMins: 0, forwardEnabledAt: 0 }, cfg);
     FW.settingsChanged();
@@ -9255,6 +9256,50 @@ console.log('\nforwarding hardening — download links, the service-message coun
       assert.match(r.error, /refused/i);
       assert.ok(!inboxThread(MARCO).messages.some(m => m.id === wamid), 'and the transcript does not show words the customer never got');
     } finally { g.restore(); }
+  });
+
+  // ── C12: one sender cannot flood the mirror with files ─────────────────────
+  testAsync('a sender\'s files are capped per hour — the rest become one note; texts and other senders are never held', async () => {
+    fresh(); openWindow();
+    const saved = FW.MEDIA_CAP.perHour;
+    FW.MEDIA_CAP.perHour = 3;
+    const g = graph();
+    try {
+      const msgs = [];
+      for (let i = 0; i < 5; i++) {
+        const mid = uid('flood'), bytes = jpegOf(`flood${i}`);
+        g.files.set(mid, { bytes, mime: 'image/jpeg' });
+        msgs.push(img(DEALER, mid, bytes));
+        if (i === 1) msgs.push(txt(DEALER, 'did you get them?'));
+      }
+      const other = uid('other'), ob = jpegOf('other');
+      g.files.set(other, { bytes: ob, mime: 'image/jpeg' });
+      for (const m of msgs) processEnvelope(envOf([m]));
+      processEnvelope(envOf([img(DEALER2, other, ob)], 'Asha'));
+      await FW.kick();
+      const images = g.sent.filter(s => s.type === 'image');
+      assert.equal(images.length, 4, '3 from the flooding sender (the cap) and 1 from someone else');
+      assert.equal(g.downloads.length, 4, 'files over the cap are never downloaded — that is the memory the cap protects');
+      const texts = g.sent.filter(s => s.type === 'text').map(s => s.text.body);
+      assert.ok(texts.some(t => /did you get them\?/.test(t)), 'text is never capped');
+      const notes = texts.filter(t => /more file/.test(t));
+      assert.equal(notes.length, 1, 'one note for the overflow, not one per file');
+      assert.match(notes[0], /\(\+919000000021\) sent 2 more files — see the inbox/, 'the note names who and how many');
+      assert.equal(FW.status().pending, 0, 'nothing left queued');
+
+      const late = uid('late'), lb = jpegOf('late');
+      g.files.set(late, { bytes: lb, mime: 'image/jpeg' });
+      processEnvelope(envOf([img(DEALER, late, lb)]));
+      await FW.kick();
+      assert.equal(g.sent.filter(s => /more file/.test(bodyText(s))).length, 1, 'at most one note per sender per hour');
+
+      db.exec(`UPDATE forward_cap_notes SET noted_at = noted_at - ${3600 * 1000 + 1}`);
+      db.exec(`UPDATE forwards SET sent_at = sent_at - ${3600 * 1000 + 1} WHERE capped_at IS NULL`);
+      await FW.kick();
+      const after = g.sent.filter(s => /more file/.test(bodyText(s)));
+      assert.equal(after.length, 2, 'the hour over, what was held back since is announced too — nothing is lost in silence');
+      assert.match(bodyText(after[1]), /sent 1 more file — see the inbox/);
+    } finally { FW.MEDIA_CAP.perHour = saved; g.restore(); off(); }
   });
 
 }
