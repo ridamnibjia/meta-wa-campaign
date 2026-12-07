@@ -96,6 +96,9 @@ function canonicalPhone(x) {
 // Who a machine-supplied identity is: a canonical phone, or a BSUID kept verbatim.
 const personKey = x => (isBsuid(x) ? x : canonicalPhone(x));
 
+// A key as a person reads it, and as the log masker finds it: +digits for a phone, a BSUID as itself.
+const displayId = k => (isBsuid(k) ? k : `+${k}`);
+
 // Excel's "Unicode CSV" and several CRM exports are UTF-16 with a BOM. Decoded
 // as UTF-8 every character grows a NUL neighbour, no header check can match,
 // and a thousand-row file loads zero contacts with nothing saying why. The BOM
@@ -315,4 +318,4 @@ function csvField(v) {
   return /[",]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }
 
-module.exports = { normalizePhone, canonicalPhone, isBsuid, personKey, parseCSV, csvField };
+module.exports = { normalizePhone, canonicalPhone, isBsuid, personKey, displayId, parseCSV, csvField };

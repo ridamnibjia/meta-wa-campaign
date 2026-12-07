@@ -2,7 +2,7 @@
 const express = require('express');
 const multer  = require('multer');
 const { S, log, todayKey } = require('../state');
-const { parseCSV, normalizePhone, csvField } = require('../lib/phone');
+const { parseCSV, normalizePhone, personKey, displayId, csvField } = require('../lib/phone');
 const contacts = require('../services/contacts');
 const { recipientsForRun, progressForRun } = require('../services/messages');
 const { saveCampaignNow, stageRun, campaignBlocker } = require('../services/campaign');
@@ -208,7 +208,7 @@ router.get('/contacts/directory', (req, res) => {
 router.patch('/contacts/directory/:phone', (req, res) => {
   const r = contacts.rename(req.params.phone, req.body?.name);
   if (!r.ok) return res.status(400).json(r);
-  log('info', `Contacts — renamed +${r.contact.phone} to "${r.contact.name}"`);
+  log('info', `Contacts — renamed ${displayId(r.contact.phone)} to "${r.contact.name}"`);
   res.json({ ok: true, contact: shape(r.contact) });
 });
 
@@ -218,7 +218,7 @@ router.patch('/contacts/directory/:phone', (req, res) => {
 router.delete('/contacts/directory/:phone', (req, res) => {
   const r = contacts.remove(req.params.phone);
   if (!r.ok) return res.status(400).json(r);
-  log('info', `Contacts — deleted +${r.phone}${r.stillSuppressed ? ' (their opt-out is kept)' : ''}`);
+  log('info', `Contacts — deleted ${displayId(r.phone)}${r.stillSuppressed ? ' (their opt-out is kept)' : ''}`);
   broadcast();
   res.json({ ok: true, counts: contacts.counts(), stillSuppressed: r.stillSuppressed });
 });
@@ -227,14 +227,16 @@ router.delete('/contacts/directory/:phone', (req, res) => {
 // arrive from outside WhatsApp (a reply, a shop visit) that must never be sent
 // to. Re-enabling is always manual and always explicit — every automatic path
 // into `disabled` is a reason to stay there.
+// `disable`/`enable` carry row keys from the list; `add` is a number typed by hand, the one input read with a country guess (B1).
 router.post('/contacts/directory', (req, res) => {
-  const off = [].concat(req.body.disable || []);
+  const typed = [].concat(req.body.add || []);
+  const off = [...[].concat(req.body.disable || []), ...typed.map(p => normalizePhone(p)).filter(Boolean)];
   const on  = [].concat(req.body.enable  || []);
   const disabled = off.filter(p => contacts.disable(p, 'manual'));
   const enabled  = on.filter(p => contacts.enable(p));
-  const invalid  = [...off, ...on].filter(p => !normalizePhone(p));
+  const invalid  = [...typed.filter(p => !normalizePhone(p)), ...[].concat(req.body.disable || [], on).filter(p => !personKey(p))];
   if (disabled.length) log('info', `Contacts — disabled ${disabled.length} by hand`);
-  if (enabled.length)  log('warn', `Contacts — re-enabled ${enabled.join(', ')} by hand`);
+  if (enabled.length)  log('warn', `Contacts — re-enabled ${enabled.map(displayId).join(', ')} by hand`);
   broadcast();
   res.json({ ok: true, counts: contacts.counts(), disabled: disabled.length, enabled: enabled.length, invalid });
 });

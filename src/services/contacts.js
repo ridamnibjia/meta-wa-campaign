@@ -14,7 +14,8 @@ const { FILES } = require('../config');
 const { db } = require('../lib/db');
 const { log } = require('../state');
 const { readJSON } = require('../lib/store');
-const { normalizePhone } = require('../lib/phone');
+// Every caller hands this module a STORED key (a CSV dialStr, a wa_id, a row's phone): re-guessing a country here filed people under strangers (B1).
+const { personKey } = require('../lib/phone');
 
 const REASONS = ['manual', 'opt_out', 'failed_hard'];
 
@@ -84,7 +85,7 @@ const countsQ     = db.prepare(`
 // a number typed by hand, and refusing it because it is absent from the table
 // would be an odd reading of "this person asked us to stop".
 function isDisabled(phone) {
-  const d = normalizePhone(phone);
+  const d = personKey(phone);
   return !!d && !!isDisabledQ.get(d, d);
 }
 
@@ -113,7 +114,7 @@ const unsuppressQ  = db.prepare('DELETE FROM suppressed WHERE phone = ?');
 const isSuppressed = db.prepare('SELECT 1 AS hit FROM suppressed WHERE phone = ?');
 
 function disable(phone, reason = 'manual', name = null) {
-  const d = normalizePhone(phone);
+  const d = personKey(phone);
   if (!d) return false;
   const why = REASONS.includes(reason) ? reason : 'manual';
   // Already off for the same reason: nothing to write, and nothing to log at
@@ -137,7 +138,7 @@ const enableQ = db.prepare(
 // row and the next CSV upload would turn the contact straight back off, which
 // reads as the app ignoring the operator.
 function enable(phone) {
-  const d = normalizePhone(phone);
+  const d = personKey(phone);
   if (!d) return false;
   const rows = enableQ.run(d).changes;
   const lifted = unsuppressQ.run(d).changes;
@@ -146,7 +147,7 @@ function enable(phone) {
 
 const touchMessaged = db.prepare('UPDATE contacts SET last_messaged = ? WHERE phone = ?');
 const markMessaged = (phone, at = Date.now()) => {
-  const d = normalizePhone(phone);
+  const d = personKey(phone);
   if (d) touchMessaged.run(at, d);
 };
 
@@ -239,7 +240,7 @@ function page({ q = '', status = 'all', limit = 50, offset = 0 } = {}) {
 const renameQ = db.prepare('UPDATE contacts SET name = ? WHERE phone = ?');
 
 function rename(phone, name) {
-  const d = normalizePhone(phone);
+  const d = personKey(phone);
   if (!d) return { ok: false, error: 'That is not a valid phone number.' };
   if (!getRow.get(d)) return { ok: false, error: 'No contact with that number.' };
   const next = String(name || '').trim();
@@ -260,7 +261,7 @@ function rename(phone, name) {
 const deleteQ = db.prepare('DELETE FROM contacts WHERE phone = ?');
 
 function remove(phone) {
-  const d = normalizePhone(phone);
+  const d = personKey(phone);
   if (!d) return { ok: false, error: 'That is not a valid phone number.' };
   if (!deleteQ.run(d).changes) return { ok: false, error: 'No contact with that number.' };
   return { ok: true, phone: d, stillSuppressed: !!isSuppressed.get(d) };
@@ -294,7 +295,7 @@ function migrateOptOuts(files = FILES) {
   // says nothing. That is fine for the count, but an operator staring at
   // "imported 41 of 43" has no way to learn which two did not carry over, so
   // the entries themselves are collected and named below.
-  const unreadable = numbers.filter(n => normalizePhone(n) === null);
+  const unreadable = numbers.filter(n => personKey(n) === null);
   db.exec('BEGIN');
   try {
     for (const n of numbers) if (disable(n, 'opt_out')) imported++;
@@ -318,7 +319,7 @@ function migrateOptOuts(files = FILES) {
 
 module.exports = {
   REASONS, isDisabled, isEnabled, disable, enable, markMessaged,
-  upsertFromCsv, list, disabledRows, counts, getRow: p => getRow.get(normalizePhone(p) || ''),
+  upsertFromCsv, list, disabledRows, counts, getRow: p => getRow.get(personKey(p) || ''),
   page, rename, remove,
   migrateOptOuts,
 };

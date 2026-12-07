@@ -17,7 +17,7 @@ const { fetchAccountInfo } = require('./graph');
 const { QUALITY_RATINGS, adoptQuality } = require('./warmup');
 const inbox = require('./inbox');
 const forward = require('./forward');
-const { personKey } = require('../lib/phone');
+const { personKey, displayId } = require('../lib/phone');
 
 // Another number's traffic (one Meta app, several businesses) must never become our threads or opt-outs (C4).
 const forOurNumber = change => {
@@ -97,12 +97,12 @@ function processEnvelope(body) {
           if (label && label.trim().toLowerCase() === OPT_OUT_LABEL.toLowerCase()) {
             // Campaigns only: someone who opted out and then asks a question still gets an answer.
             if (disable(from, 'opt_out', profileName)) {
-              log('warn', `opt-out — ${from} will be skipped by campaigns from now on`);
+              log('warn', `opt-out — ${displayId(from)} will be skipped by campaigns from now on`);
             }
             // The tap answers a template whose row names the number we DIALED (Brazil/Mexico/Argentina differ).
             const dialed = m.context?.id ? waIdForWamid(m.context.id) : null;
             if (dialed && dialed !== from && disable(dialed, 'opt_out', profileName)) {
-              log('warn', `opt-out — ${dialed} (the number campaigns dial for ${from}) will be skipped too`);
+              log('warn', `opt-out — ${displayId(dialed)} (the number campaigns dial for ${displayId(from)}) will be skipped too`);
             }
           }
           changed = true;

@@ -12,7 +12,7 @@ const { parseRetryCount, RETRY_COUNT_MAX } = require('../lib/errors');
 const diagnostics = require('../services/diagnostics');
 const { replayUnprocessed } = require('../services/ingest');
 const { templateLocked } = require('../services/templates');
-const { normalizePhone } = require('../lib/phone');
+const { normalizePhone, canonicalPhone, isBsuid } = require('../lib/phone');
 const forward = require('../services/forward');
 const { parseRemindMins, REMIND_MAX_MINS } = forward;
 
@@ -59,18 +59,14 @@ router.post('/config', (req, res) => {
     counts[key] = n;
   }
 
-  // Forwarding (Settings › Forwarding). Validated up front with the retries, so
-  // a refusal writes nothing. The number is normalised exactly as a CSV number
-  // is, because the window check reads threads.wa_id, which inbound messages
-  // key on normalizePhone(from) — a number stored in any other shape would
-  // never find its own window. Enabling with no number is refused rather than
-  // quietly ignored: "on" with nowhere to send is a switch that lies.
+  // Forwarding: typed input is read like a CSV cell, but the stored value sent back is kept, never re-guessed (B1).
   const fwd = {};
   if ('forwardTo' in req.body) {
     const raw = String(req.body.forwardTo ?? '').trim();
     if (raw === '') fwd.forwardTo = '';
     else {
-      const n = normalizePhone(raw);
+      const n = isBsuid(raw) ? null
+        : S.config.forwardTo && canonicalPhone(raw) === S.config.forwardTo ? S.config.forwardTo : normalizePhone(raw);
       if (!n) return res.json({ ok: false, error: 'Forwarding number is not a phone number WhatsApp can reach. Type it with its country code, e.g. +91 98xxx xxxxx.' });
       fwd.forwardTo = n;
     }

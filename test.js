@@ -3156,6 +3156,258 @@ testAsync('GET /webhook echoes the challenge as text/plain, and a wrong token is
   }
 });
 
+// ── Who a person is: stored keys are never re-guessed, and username users are people too ──
+console.log('\nidentity — who a person is (B1, BSUIDs, B5, B10, B12, B13, B17)');
+{
+  const { canonicalPhone, personKey } = require('./src/lib/phone');
+  const { processEnvelope } = require('./src/services/ingest');
+  const SG = '6591234567', DK = '4512345678', US = '18605551234', IN = '919000000123', BS = 'US.13491208655302741918';
+  const PHONES = [SG, DK, US, IN];
+  const KEYS = [...PHONES, BS];
+  // The stranger the old code filed each key under: normalizePhone re-applied to a stored key.
+  const wrongKey = k => { const n = normalizePhone(k); return n && n !== k ? n : null; };
+  const everyKey = ks => [...ks, ...ks.map(wrongKey)].filter(Boolean);
+  const wipe = (...keys) => {
+    for (const k of keys) {
+      for (const [t, c] of [['contacts', 'phone'], ['suppressed', 'phone'], ['threads', 'wa_id'], ['messages', 'wa_id']]) {
+        testDb.prepare(`DELETE FROM ${t} WHERE ${c} = ?`).run(k);
+      }
+    }
+  };
+  const suppressedUnder = k => testDb.prepare('SELECT reason FROM suppressed WHERE phone = ?').get(k);
+  const threadOf = k => testDb.prepare('SELECT * FROM threads WHERE wa_id = ?').get(k);
+  const openThread = (k, name, at = Date.now()) =>
+    testDb.prepare('INSERT OR REPLACE INTO threads (wa_id, name, unread, last_inbound_at, last_at) VALUES (?,?,0,?,?)').run(k, name, at, at);
+  const env = (messages, contactsArr = [], statuses = []) => ({
+    object: 'whatsapp_business_account',
+    entry: [{ changes: [{ field: 'messages', value: {
+      messaging_product: 'whatsapp', metadata: { display_phone_number: '15550000000', phone_number_id: CFG.phoneNumberId },
+      contacts: contactsArr, messages, statuses } }] }],
+  });
+  // A bare app with only the routers under test: auth has its own tests, and these are about identity.
+  const withRoutes = async (fn, ...routers) => {
+    const a = express(); a.use(express.json());
+    for (const r of routers) a.use('/api', require(`./src/routes/${r}`));
+    const srv = http.createServer(a);
+    await new Promise(r => srv.listen(0, r));
+    try { return await fn(`http://127.0.0.1:${srv.address().port}/api`); } finally { srv.close(); }
+  };
+  const call = async (url, method = 'GET', body) => {
+    const r = await fetch(url, { method, headers: { 'content-type': 'application/json' }, body: body && JSON.stringify(body) });
+    return { status: r.status, body: await r.json() };
+  };
+  const withCreds = async fn => {
+    const saved = [CFG.accessToken, CFG.phoneNumberId];
+    CFG.accessToken = 'test-token'; CFG.phoneNumberId = 'test-phone';
+    try { return await fn(); } finally { [CFG.accessToken, CFG.phoneNumberId] = saved; }
+  };
+
+  test('B1: canonicalPhone is idempotent, and every normalizePhone answer is already its own person key', () => {
+    const inputs = ['9000000001', '09000000001', '+91 90000-00001', IN, '+65 9123 4567', SG, '+45 1234 5678',
+      '0045 1234 5678', DK, '+1 860 555 1234', US, '1860 123 4567', '+91 1800 123 4567', '0044 20 7946 0958',
+      '00971 50 123 4567', '+0 98765 43210', '+98765 43210', '5511988887777', '+1 (415) 555-0100',
+      '+679 123 4567', '+372 5123 4567', '+354 612 3456', '+960 791 2345', '+64 21 123 4567', '+47 412 34 567',
+      '9.19E+11', '9000000001.0', '12345', '', '   ', 'abc', null, undefined, BS, 'US.ENT.1180000000000000001'];
+    for (const x of inputs) {
+      const c = canonicalPhone(x);
+      if (c !== null) assert.equal(canonicalPhone(c), c, `canonicalPhone(${JSON.stringify(x)}) must be a fixed point — it is how stored keys are re-read`);
+      const k = personKey(x);
+      if (k !== null) assert.equal(personKey(k), k, `personKey(${JSON.stringify(x)}) must be a fixed point`);
+      const n = normalizePhone(x);
+      if (n !== null) assert.equal(personKey(n), n, `normalizePhone(${JSON.stringify(x)}) = ${n} must survive being read back as a stored key unchanged`);
+    }
+    assert.notEqual(normalizePhone(SG), SG,
+      'normalizePhone re-guesses India onto a stored Singapore key — which is why it must only ever see human input');
+  });
+
+  test('B1: disable / isDisabled / enable / remove / rename / markMessaged act on the stored key, never a re-guessed one', () => {
+    try {
+      for (const k of KEYS) {
+        wipe(k, wrongKey(k));
+        assert.equal(contacts.disable(k, 'opt_out', 'Asha'), true, `${k}: an opt-out must be recorded, not dropped as unreadable`);
+        assert.equal(contacts.isDisabled(k), true, `${k}: and read back under the same key, or the person keeps getting campaigns`);
+        assert.equal(suppressedUnder(k)?.reason, 'opt_out', `${k}: the suppression is filed under the key itself`);
+        if (wrongKey(k)) assert.equal(suppressedUnder(wrongKey(k)), undefined, `${k}: never under ${wrongKey(k)}, a stranger`);
+        assert.equal(contacts.getRow(k)?.phone, k, `${k}: getRow finds the row it just wrote`);
+        contacts.markMessaged(k, 1234);
+        assert.equal(contacts.getRow(k).last_messaged, 1234, `${k}: the last-messaged stamp lands on the right person`);
+        assert.equal(contacts.rename(k, 'Rahul').ok, true, `${k}: a stored key is a valid key to rename`);
+        assert.equal(contacts.enable(k), true, `${k}: a manual re-enable reaches the row it is about`);
+        assert.equal(contacts.isDisabled(k), false, `${k}: and lifts the suppression it is about`);
+        contacts.disable(k, 'opt_out');
+        const r = contacts.remove(k);
+        assert.equal(r.ok, true, `${k}: delete finds the row`);
+        assert.equal(r.phone, k);
+        assert.equal(r.stillSuppressed, true, `${k}: and reports the opt-out it keeps`);
+      }
+    } finally { wipe(...everyKey(KEYS)); }
+  });
+
+  test('B1: a CSV contact Meta reports undeliverable is switched off on THEIR row, whatever their country', () => {
+    const { contacts: parsed } = parseCSV(Buffer.from(
+      'Name,Phone\nAsha,+65 9123 4567\nRahul,+45 1234 5678\nMarco,+1 860 555 1234\nSarah,+91 90000 00123\n'));
+    assert.deepEqual(parsed.map(c => c.dialStr), PHONES, 'the CSV half was already right — a + names the country');
+    try {
+      contacts.upsertFromCsv(parsed);
+      for (const c of parsed) {
+        suppressIfPermanent(c.dialStr, 131026, c.name);
+        assert.equal(contacts.getRow(c.dialStr).enabled, 0, `${c.dialStr}: the contact row the CSV wrote is the one switched off`);
+        assert.equal(contacts.isDisabled(c.dialStr), true, `${c.dialStr}: so the next campaign skips them`);
+      }
+    } finally { wipe(...everyKey(PHONES)); }
+  });
+
+  test('B1: an opt-out tap answering a template is recorded under the number that template was sent to', () => {
+    try {
+      for (const k of PHONES) {
+        wipe(k, wrongKey(k), BS);
+        recordOutbound({ wamid: `wamid.ID-OUT-${k}`, waId: k, name: 'Asha', body: 'Diwali offer' });
+        processEnvelope(env([{ id: `wamid.ID-TAP-${k}`, from_user_id: BS, timestamp: '1765100000', type: 'button',
+          button: { text: OPT_OUT_LABEL }, context: { id: `wamid.ID-OUT-${k}` } }], [{ user_id: BS, profile: { name: 'Asha' } }]));
+        assert.equal(contacts.isDisabled(k), true, `${k}: waIdForWamid hands back a stored key, and it must be used as-is`);
+        if (wrongKey(k)) assert.equal(suppressedUnder(wrongKey(k)), undefined, `${k}: not ${wrongKey(k)}, who never asked`);
+        assert.equal(contacts.isDisabled(BS), true, 'and the username identity that tapped is suppressed too');
+      }
+    } finally {
+      wipe(...everyKey(PHONES), BS);
+      testDb.prepare("DELETE FROM messages WHERE wamid LIKE 'wamid.ID-%'").run();
+    }
+  });
+
+  test('B1: a 131026 delivery failure switches off the number the message was actually sent to', () => {
+    try {
+      for (const k of PHONES) {
+        wipe(k, wrongKey(k));
+        recordOutbound({ wamid: `wamid.ID-FAIL-${k}`, waId: k, name: 'Rahul', body: 'Diwali offer' });
+        processEnvelope(env([], [], [{ id: `wamid.ID-FAIL-${k}`, status: 'failed', timestamp: '1765100001',
+          recipient_id: k, errors: [{ code: 131026, title: 'Message undeliverable' }] }]));
+        assert.equal(contacts.isDisabled(k), true, `${k}: the suppression lands on the person Meta could not reach`);
+        if (wrongKey(k)) assert.equal(suppressedUnder(wrongKey(k)), undefined, `${k}: not on ${wrongKey(k)}`);
+      }
+    } finally {
+      wipe(...everyKey(PHONES));
+      testDb.prepare("DELETE FROM messages WHERE wamid LIKE 'wamid.ID-%'").run();
+    }
+  });
+
+  testAsync('B1: the inbox routes open, mark and search the conversation in the URL, never a re-guessed one', async () => {
+    try {
+      await withRoutes(async api => {
+        for (const k of KEYS) {
+          wipe(k, wrongKey(k));
+          openThread(k, 'Marco');
+          testDb.prepare("INSERT INTO messages (wamid, wa_id, dir, type, body, at) VALUES (?, ?, 'in', 'text', 'hello there', ?)")
+            .run(`wamid.ID-IN-${k}`, k, Date.now());
+          const id = encodeURIComponent(k);
+          const t = await call(`${api}/inbox/${id}`);
+          assert.equal(t.status, 200, `${k}: GET /inbox/:waId must find the thread it was linked from`);
+          assert.equal(t.body.waId, k);
+          const u = await call(`${api}/inbox/${id}/unread`, 'POST');
+          assert.equal(u.status, 200, `${k}: mark-unread must reach the same thread`);
+          assert.equal(threadOf(k).unread, 1);
+          const s = await call(`${api}/inbox/search?q=hello&waId=${id}`);
+          assert.equal(s.body.scope, k, `${k}: a scoped search stays inside this conversation`);
+          assert.ok(s.body.messages.length >= 1 && s.body.messages.every(m => m.waId === k));
+          if (wrongKey(k)) assert.equal(threadOf(wrongKey(k)), undefined, `${k}: nothing is created under ${wrongKey(k)}`);
+        }
+      }, 'inbox');
+    } finally {
+      wipe(...everyKey(KEYS));
+      testDb.prepare("DELETE FROM messages WHERE wamid LIKE 'wamid.ID-%'").run();
+    }
+  });
+
+  testAsync('B1: an inbox reply and a file are sent to the number in the thread, not to a stranger in India', async () => {
+    const before = global.fetch;
+    const sent = [];
+    // Only Graph is stubbed: the test's own calls to the local routes still go out for real.
+    global.fetch = async (url, opts) => {
+      if (!String(url).startsWith('https://graph.facebook.com/')) return before(url, opts);
+      sent.push(JSON.parse(opts.body));
+      return { ok: true, headers: new Map(), json: async () => ({ messages: [{ id: `wamid.ID-R${sent.length}` }] }) };
+    };
+    const asset = saveUpload({ buffer: Buffer.from(`%PDF-1.7 identity ${Math.random()}`),
+      originalname: 'price-list.pdf', mimetype: 'application/pdf' }).asset;
+    testDb.prepare('UPDATE media_assets SET media_id = ?, media_id_at = ? WHERE id = ?').run(`mid-${asset.id}`, Date.now(), asset.id);
+    try {
+      await withCreds(() => withRoutes(async api => {
+        for (const k of PHONES) {
+          wipe(k, wrongKey(k));
+          openThread(k, 'Sarah');
+          const r = await call(`${api}/inbox/${encodeURIComponent(k)}/reply`, 'POST', { text: 'on my way' });
+          assert.equal(r.status, 200, `${k}: ${r.body.error}`);
+          assert.equal(sent.at(-1).to, k, `${k}: the reply is POSTed to the customer, not to ${wrongKey(k) || 'nobody'}`);
+          const m = await call(`${api}/inbox/${encodeURIComponent(k)}/media`, 'POST', { assetId: asset.id });
+          assert.equal(m.status, 200, `${k}: ${m.body.error}`);
+          assert.equal(sent.at(-1).to, k, `${k}: and so is the file`);
+        }
+      }, 'inbox'));
+    } finally {
+      global.fetch = before;
+      wipe(...everyKey(PHONES));
+      testDb.prepare("DELETE FROM messages WHERE wamid LIKE 'wamid.ID-R%'").run();
+    }
+  });
+
+  testAsync('B1: the forwarding number is stored canonical, a re-save of the stored value keeps it, and its window is found', async () => {
+    const saved = { ...S.config };
+    try {
+      await withRoutes(async api => {
+        for (const [typed, k] of [['+65 9123 4567', SG], ['+45 1234 5678', DK], ['+1 860 555 1234', US], ['+91 90000 00123', IN]]) {
+          S.config.forwardTo = '';
+          const a = await call(`${api}/config`, 'POST', { forwardTo: typed });
+          assert.equal(a.body.ok, true, `${typed}: ${a.body.error}`);
+          assert.equal(S.config.forwardTo, k, `${typed}: typed with its country code, stored as Meta's wa_id`);
+          const b = await call(`${api}/config`, 'POST', { forwardTo: k });
+          assert.equal(b.body.ok, true, `${k}: re-saving the stored value must not be refused — ${b.body.error}`);
+          assert.equal(S.config.forwardTo, k, `${k}: re-saving the stored value must not re-guess a country onto it`);
+          wipe(k, wrongKey(k));
+          openThread(k, 'Mirror');
+          assert.equal(require('./src/services/forward').windowState().open, true,
+            `${k}: the mirror's own thread is found, so its window opens`);
+        }
+        const r = await call(`${api}/config`, 'POST', { forwardTo: BS });
+        assert.equal(r.body.ok, false, 'a username ID is not a phone the owner can forward to');
+        assert.match(r.body.error, /country code/i, 'and the refusal names the fix');
+      }, 'settings');
+    } finally {
+      Object.assign(S.config, saved);
+      saveCampaignNow();
+      wipe(...everyKey(PHONES));
+    }
+  });
+
+  testAsync('B1: the directory buttons act on the row key; the typed box is the one place a guess is made', async () => {
+    try {
+      await withRoutes(async api => {
+        for (const k of PHONES) {
+          wipe(k, wrongKey(k));
+          contacts.upsertFromCsv([{ dialStr: k, name: 'Asha' }]);
+          const off = await call(`${api}/contacts/directory`, 'POST', { disable: [k] });
+          assert.equal(off.body.disabled, 1, `${k}: the Disable button reaches its own row`);
+          assert.equal(contacts.getRow(k).enabled, 0);
+          if (wrongKey(k)) assert.equal(suppressedUnder(wrongKey(k)), undefined, `${k}: and nobody else`);
+          const on = await call(`${api}/contacts/directory`, 'POST', { enable: [k] });
+          assert.equal(on.body.enabled, 1, `${k}: so does Re-enable`);
+          const ren = await call(`${api}/contacts/directory/${k}`, 'PATCH', { name: 'Asha R' });
+          assert.equal(ren.status, 200, `${k}: rename finds the row`);
+          const del = await call(`${api}/contacts/directory/${k}`, 'DELETE');
+          assert.equal(del.status, 200, `${k}: delete finds the row`);
+        }
+        wipe(IN);
+        const typed = await call(`${api}/contacts/directory`, 'POST', { add: ['90000 00123'] });
+        assert.equal(typed.body.disabled, 1, 'a number typed by hand is read as human input');
+        assert.equal(contacts.isDisabled(IN), true, 'with the India guess the CSV parser makes, for a bare 10 digits');
+        const sg = await call(`${api}/contacts/directory`, 'POST', { add: ['+65 9123 4567'] });
+        assert.equal(sg.body.disabled, 1);
+        assert.equal(contacts.isDisabled(SG), true, 'and a typed + names the country');
+        const bad = await call(`${api}/contacts/directory`, 'POST', { add: ['hello'] });
+        assert.deepEqual(bad.body.invalid, ['hello'], 'and anything unreadable is handed back, not silently dropped');
+      }, 'contacts');
+    } finally { wipe(...everyKey(PHONES)); }
+  });
+}
+
 console.log('\nreply');
 const stubGraph = (impl) => {
   const before = global.fetch;

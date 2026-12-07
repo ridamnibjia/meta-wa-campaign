@@ -189,9 +189,9 @@ function Contacts() {
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <Input className="h-8 w-48 font-mono text-xs" placeholder="+91 98765 43210" value={add}
                  onChange={e => setAdd(e.target.value)}
-                 onKeyDown={e => { if (e.key === 'Enter' && add) { edit({ disable: [add] }, 'Added to the disabled list.'); setAdd(''); } }} />
+                 onKeyDown={e => { if (e.key === 'Enter' && add) { edit({ add: [add] }, 'Added to the disabled list.'); setAdd(''); } }} />
           <Button size="sm" variant="outline" disabled={!add || busy}
-                  onClick={() => { edit({ disable: [add] }, 'Added to the disabled list.'); setAdd(''); }}>
+                  onClick={() => { edit({ add: [add] }, 'Added to the disabled list.'); setAdd(''); }}>
             Disable a number
           </Button>
           <span className="ml-auto flex items-center gap-3">

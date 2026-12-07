@@ -1,7 +1,10 @@
 'use strict';
 const express = require('express');
 const inbox = require('../services/inbox');
-const { normalizePhone } = require('../lib/phone');
+const { personKey } = require('../lib/phone');
+
+// The :waId in these URLs is a thread key the UI was handed, never typed: read as stored, never re-guessed (B1).
+const keyOf = raw => personKey(raw) || String(raw ?? '');
 const { broadcast } = require('../services/status');
 
 const router = express.Router();
@@ -13,14 +16,14 @@ router.get('/inbox', (req, res) => res.json(inbox.summary({ all: req.query.all =
 // Mounted BEFORE /inbox/:waId, or ":waId" would swallow "search" as a phone
 // number and answer with a 404 for a conversation nobody asked about.
 router.get('/inbox/search', (req, res) => {
-  const waId = req.query.waId ? (normalizePhone(req.query.waId) || req.query.waId) : null;
+  const waId = req.query.waId ? keyOf(req.query.waId) : null;
   res.json(inbox.search(req.query.q, { waId, limit: req.query.limit }));
 });
 
 // `before` is the cursor from the previous page. Without it you get the newest
 // 30 — which is what opening a conversation means.
 router.get('/inbox/:waId', (req, res) => {
-  const waId = normalizePhone(req.params.waId) || req.params.waId;
+  const waId = keyOf(req.params.waId);
   const t = inbox.thread(waId, { before: req.query.before || null, limit: req.query.limit });
   if (!t) return res.status(404).json({ error: 'No conversation with that number' });
   // Only when the newest page was asked for. Paging backwards through history
@@ -37,7 +40,7 @@ router.get('/inbox/:waId', (req, res) => {
 // this succeeds: the GET above re-reads the newest page on every inbox push,
 // and that would clear the flag the operator has just set.
 router.post('/inbox/:waId/unread', (req, res) => {
-  const waId = normalizePhone(req.params.waId) || req.params.waId;
+  const waId = keyOf(req.params.waId);
   const r = inbox.markUnread(waId);
   if (!r) return res.status(404).json({ ok: false, error: 'No conversation with that number' });
   if (r.ok) broadcast();   // the nav badge is part of campaign state
@@ -45,7 +48,7 @@ router.post('/inbox/:waId/unread', (req, res) => {
 });
 
 router.post('/inbox/:waId/reply', async (req, res) => {
-  const waId = normalizePhone(req.params.waId) || req.params.waId;
+  const waId = keyOf(req.params.waId);
   const r = await inbox.sendReply(waId, req.body?.text);
   res.status(r.ok ? 200 : 400).json(r);
 });
@@ -55,7 +58,7 @@ router.post('/inbox/:waId/reply', async (req, res) => {
 // now runs the risk classifier. Two upload endpoints would be two places to keep
 // those guarantees in step, and the second one is always the one that drifts.
 router.post('/inbox/:waId/media', async (req, res) => {
-  const waId = normalizePhone(req.params.waId) || req.params.waId;
+  const waId = keyOf(req.params.waId);
   const assetId = Number(req.body?.assetId);
   if (!Number.isInteger(assetId) || assetId <= 0) {
     return res.status(400).json({ ok: false, error: 'Pick a file to send.' });
