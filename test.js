@@ -452,13 +452,29 @@ console.log('\nB18 — template category and quality, and account bans, are acte
     saveTemplateRow({ name, displayName: 'B18', language: 'en_US', category: 'UTILITY', headerFormat: null,
                       headerText: null, headerAssetId: null, bodyText: 'Hi {{1}}', varCount: 1 });
     const restore = adopt(name, 'en_US', 'UTILITY');
+    const savedWaba = CFG.wabaId; CFG.wabaId = 'b18-ours';
     try {
       const lines = said(() => send('template_category_update', { message_template_id: 1, message_template_name: name,
-        message_template_language: 'en-US', previous_category: 'UTILITY', new_category: 'MARKETING' }));
+        message_template_language: 'en-US', previous_category: 'UTILITY', new_category: 'MARKETING' }, 'b18-ours'));
       assert.equal(S.config.templateCategory, 'MARKETING', 'Meta now bills it as marketing, so the estimate and the MM API routing must follow');
       assert.equal(getTemplateRow(name, 'en_US').category, 'MARKETING');
       assert.ok(lines.some(l => l.level === 'warn' && /UTILITY.*MARKETING/.test(l.msg) && l.msg.includes(name)), 'the operator is told, with both categories');
-    } finally { restore(); }
+    } finally { restore(); CFG.wabaId = savedWaba; }
+  });
+
+  test('a recategorisation from an account this server cannot confirm is said, never applied', () => {
+    const name = `b18_unproven_${Date.now().toString(36)}`;
+    saveTemplateRow({ name, displayName: 'B18', language: 'en', category: 'UTILITY', headerFormat: null,
+                      headerText: null, headerAssetId: null, bodyText: 'Hi {{1}}', varCount: 1 });
+    const restore = adopt(name, 'en', 'UTILITY');
+    const savedWaba = CFG.wabaId; CFG.wabaId = '';
+    try {
+      const lines = said(() => send('template_category_update', { message_template_name: name, message_template_language: 'en',
+        previous_category: 'UTILITY', new_category: 'MARKETING' }, 'someone-else'));
+      assert.equal(S.config.templateCategory, 'UTILITY', 'with WABA_ID unknown, another business\'s template of the same name must not reprice ours');
+      assert.equal(getTemplateRow(name, 'en').category, 'UTILITY');
+      assert.ok(lines.some(l => l.msg.includes(name) && /WABA_ID/.test(l.msg)), 'the notice is still said, with what to set so it can be applied');
+    } finally { restore(); CFG.wabaId = savedWaba; }
   });
 
   test('an announced recategorisation names its date and changes nothing yet', () => {

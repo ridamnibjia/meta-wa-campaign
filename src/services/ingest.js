@@ -27,6 +27,8 @@ const forOurNumber = change => {
   return !id || !CFG.phoneNumberId || String(id) === String(CFG.phoneNumberId);
 };
 const forOurAccount = entry => !entry.id || !CFG.wabaId || String(entry.id) === String(CFG.wabaId);
+// Writing state on an account notice needs a positive match; forOurAccount lets an unknown account through to be said.
+const provenOurs = entry => !!CFG.wabaId && !!entry.id && String(entry.id) === String(CFG.wabaId);
 
 // 10000 → "10,000"; "UNLIMITED" / "TIER_2K" read as words.
 const limitWords = l => (typeof l === 'number' || /^\d+$/.test(String(l)) ? Number(l).toLocaleString()
@@ -57,7 +59,7 @@ const CATEGORIES = ['MARKETING', 'UTILITY', 'AUTHENTICATION'];
 const setCategory = db.prepare("UPDATE templates SET category = ? WHERE name = ? AND (? = '' OR replace(lower(language), '-', '_') = ?)");
 
 // An announced change is only said; a finished one moves the stored row and, for the template being sent, the cost and routing.
-function onCategory(v) {
+function onCategory(v, apply) {
   const name = v.message_template_name, lang = langKey(v.message_template_language);
   const label = `template "${name}"${v.message_template_language ? ` (${v.message_template_language})` : ''}`;
   if (v.correct_category && v.category_update_timestamp) {
@@ -67,6 +69,11 @@ function onCategory(v) {
   }
   const next = String(v.new_category || '').toUpperCase();
   if (!name || !CATEGORIES.includes(next)) return;
+  if (!apply) {
+    log('warn', `${label} was moved by Meta from ${v.previous_category || 'its old category'} to ${next} — not applied here: `
+      + 'set WABA_ID in .env so this server can tell a notice for its own account from another business\'s');
+    return;
+  }
   setCategory.run(next, name, lang, lang);
   const sending = S.config.templateName === name && (!lang || langKey(S.config.templateLanguage) === lang);
   if (sending && S.config.templateCategory !== next) {
@@ -166,7 +173,7 @@ function processEnvelope(body) {
       // Meta moved a template to another category (needs the template_category_update subscription).
       if (change.field === 'template_category_update') {
         if (!accountOk) continue;
-        attempt('template category', () => onCategory(change.value || {}));
+        attempt('template category', () => onCategory(change.value || {}, provenOurs(entry)));
         continue;
       }
 
