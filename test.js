@@ -11528,9 +11528,16 @@ console.log('\na Reset that lands mid-send');
   // ── A rate limit that does not clear must not own the campaign ──────────────
   // 4 / 80007 / 130429 are limits on the ACCOUNT, so walking on to the next contact only meets them again,
   // and handing this contact to the ladder punished one person for the account's pace. The loop parks instead.
+  testAsync('a wait whose time has already passed still gives the event loop a turn', async () => {
+    const { sleepUntil } = require('./src/services/campaign');
+    let ran = false;
+    setTimeout(() => { ran = true; }, 0);
+    await sleepUntil(Date.now() - 1);
+    assert.ok(ran, 'a stubbed send never yields, so a wait that returns on a microtask spins the loop and starves every timer, Stop included');
+  });
   testAsync('a rate limit that never clears parks the campaign, never the contact', async () => {
     const savedFloor = M.BACKOFF.rateFloorMs;
-    M.BACKOFF.rateFloorMs = 5;   // a real timer: a zero wait never yields to the event loop
+    M.BACKOFF.rateFloorMs = 0;   // the deadline has passed before the loop waits: the case that used to spin without yielding
     const to = [];
     try {
       await withLoop(async (u, o) => {

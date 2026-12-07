@@ -1375,6 +1375,15 @@ code is one line. The long reasons live here.
   time zone.** "a rolling park wakes at IST midnight when that comes first"
   compares against `nextIstMidnight`, which adds two minutes of slack. Run the
   suite again after 00:02 before treating it as a regression.
+- **Every wait in the loop must yield, even one whose time has passed.** A test's
+  stubbed `fetch` is an `async` function, so it resolves on the microtask queue
+  and never gives timers a turn. The rate-limit park computes its deadline before
+  a synchronous fsync and a broadcast; when those outlast a short floor,
+  `sleepUntil` used to return without awaiting anything, and the loop spun on
+  microtasks forever — the test's own `until`, the Stop and the teardown never
+  ran, and the suite hung under load while passing on a quiet machine.
+  `sleepUntil` now awaits `sleep(0)` for a deadline already past (or NaN), and
+  there is a test that a past deadline lets a queued timer fire.
 - **A timing assertion must out-margin the wait it measures.** `sleepUntil`
   polls once a second, so "Stop answered within 1.5 s" failed one run in
   twenty under load. The budget is 2.5 s, which still proves Stop is not ignored.

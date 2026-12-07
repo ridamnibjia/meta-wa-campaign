@@ -590,6 +590,8 @@ function wouldTryAgain(result, row) {
 // after clicking Stop reads as the button having failed.
 // `wake` is asked each slice too: a retry wait ends early when the queue grows a sooner deadline.
 async function sleepUntil(at, wake = null) {
+  // A deadline already past (or NaN) still yields one turn: otherwise a loop whose awaits are all microtasks starves every timer.
+  if (!(Date.now() < at)) { await sleep(0); return; }
   while (Date.now() < at) {
     if (flags.stopFlag || flags.pauseFlag) return;
     if (wake && wake()) return;
@@ -1238,7 +1240,7 @@ function stageRun(contacts, label = S.config.templateName) {
 
 module.exports = {
   CONTACT_FIELDS, buildParams, missingParams, missingExtras, paramSet, testSendBlocker, TEST_SENDS_PER_HOUR, snapshotRunParams, sendTemplate, stageRun, suppressIfPermanent,
-  startLoop, saveCampaign, saveCampaignNow, clearCampaignFile, loadCampaign, resumeIfInterrupted,
+  startLoop, sleepUntil, saveCampaign, saveCampaignNow, clearCampaignFile, loadCampaign, resumeIfInterrupted,
   campaignActive, campaignBlocker, scheduleRetry, handleDeliveryFailure, RETRY_BACKOFF_MS,
   RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition,
   USER_PAUSE, RATE_LIMIT_RETRIES, BACKOFF, rateWait, refreshQuality, headerPreflight, forgetHeaderFaults,
