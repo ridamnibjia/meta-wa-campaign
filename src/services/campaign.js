@@ -7,11 +7,11 @@ const { isDisabled, disable, markMessaged, getRow } = require('./contacts');
 const { effectiveCap, markWarmupDay, capWindow, capCount, warmupDay,
         QUALITY_RATINGS, adoptQuality } = require('./warmup');
 const { recordOutbound, funnelForRun, startRun, buildRun, nextPending,
-        recordRecipientSent, recordRecipientSkipped, recordRecipientRetry, recordRecipientStopped,
+        recordRecipientSkipped, recordRecipientRetry, recordRecipientStopped,
         requeueFailedRecipient, recipientFor, runExists, discardUnstartedRun, runStopped,
         nextRetryForRun, progressForRun, senderThrottleUntil, slotFreesAt,
         finishEstimate, runLabelOf, runParams, setRunParams, callbackTag, claimHeldFor,
-        testSendsSince } = require('./messages');
+        testSendsSince, recordCampaignSend } = require('./messages');
 const { paramsFor, extraComponents, renderBody } = require('./templates');
 const { explainError, skipDisposition, haltsCampaign, disableReasonFor, requestNeverSent, retryAfterMs,
         BREAKER_RUN, tripsBreaker, META_ERRORS,
@@ -1014,16 +1014,10 @@ async function campaignLoop() {
     if (result.ok) {
       markWarmupDay();
       markMessaged(contact.dialStr);
-      // The recipient row is stamped BEFORE the message row. If the process
-      // dies between them the worst case is a message with no queue entry —
-      // visible in the thread, counted by countsForRun. The other order would
-      // leave a sent message the queue still considers pending, and the resume
-      // would message that person twice.
-      recordRecipientSent(runId, contact.dialStr, result.messageId);
-      const early = recordOutbound({ wamid: result.messageId, waId: contact.dialStr, name: contact.name,
-                       body: renderBody(S.config.templateBody, result.params)
-                             ?? `[template: ${S.config.templateName}]`,
-                       runId, assetId: result.assetId });
+      // One transaction for the queue stamp and the message row; the window left is Meta's accept before it commits.
+      const early = recordCampaignSend({ runId, phone: contact.dialStr, wamid: result.messageId, name: contact.name,
+                       body: renderBody(S.config.templateBody, result.params) ?? `[template: ${S.config.templateName}]`,
+                       assetId: result.assetId });
       if (early) handleDeliveryFailure(early);   // its failure webhook beat this send's response
       // Re-read rather than a count plus one: the message row is already written,
       // and asking again is what keeps this line and the cap check reading the
@@ -1108,9 +1102,9 @@ async function campaignLoop() {
 // ── Restart recovery ───────────────────────────────────────────────────────────
 // A campaign interrupted mid-flight resumes on its own, and the point it
 // resumes at is a QUERY over what was actually sent — not a counter that a
-// crash can leave ahead of reality. The recipient row is stamped before the
-// message row, so the worst case is a row still marked pending for a send that
-// did go out, which costs one duplicate message. The old failure mode was the
+// crash can leave ahead of reality. The queue stamp and the message row commit
+// together, so the worst case is a crash between Meta's accept and that commit:
+// the row still reads pending for a send that did go out — one duplicate. The old failure mode was the
 // opposite and far worse: an index too high silently skipped people, and
 // nothing downstream could tell.
 //

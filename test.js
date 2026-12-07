@@ -11287,6 +11287,20 @@ console.log('\nsend pipeline — params, ambiguous sends, account faults, test s
       M.S.config.mmLite = saved.mm; M.S.config.templateCategory = saved.cat;
     }
   });
+
+  // ── A15: the queue stamp and the message row land together or not at all ──────
+  test('a send is recorded in one transaction: if the message row fails, the queue stamp rolls back', () => {
+    const run = M.startRun('one-tx');
+    M.buildRun(run, [{ dialStr: '919000044801', name: 'Marco' }]);
+    assert.throws(() => M.recordCampaignSend({ runId: run, phone: '919000044801', wamid: 'wamid.tx.1', name: 'Marco',
+                                               body: 'x', assetId: 987654 }), /FOREIGN KEY/,
+      'an asset id nothing points to fails the message insert');
+    const row = M.recipientFor(run, '919000044801');
+    assert.equal(row.wamid, null, 'stamped alone, the queue called a person sent whom no thread shows; now neither is written');
+    M.tx(() => M.recordCampaignSend({ runId: run, phone: '919000044801', wamid: 'wamid.tx.2', name: 'Marco', body: 'x' }));
+    assert.equal(M.recipientFor(run, '919000044801').wamid, 'wamid.tx.2', 'and it nests inside a caller\'s transaction');
+    assert.ok(M.db.prepare('SELECT 1 FROM messages WHERE wamid = ?').get('wamid.tx.2'));
+  });
 }
 
 // ── Campaign retries: honest status, real dates, final Stop ────────────────────

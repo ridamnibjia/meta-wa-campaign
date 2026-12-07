@@ -522,15 +522,21 @@ const upsertOutThread = db.prepare(`
 // the COMMIT, so the row the held status is about already exists.
 function recordOutbound({ wamid, waId, name, type = 'template', body = null, at = Date.now(), runId = null,
                           assetId = null, test = false }) {
-  db.exec('BEGIN');
-  try {
+  tx(() => {
     insertOut.run(wamid, waId, type, body, at, runId, assetId ?? null, test ? 1 : 0);
     upsertOutThread.run(waId, name || waId, at);
-    db.exec('COMMIT');
-  } catch (e) {
-    db.exec('ROLLBACK');
-    throw e;
-  }
+  });
+  return claimHeld(wamid);
+}
+
+// A campaign send's queue stamp and message row, in one transaction: no crash can leave one without the other.
+// Held statuses are claimed after it commits, so the row they are about exists.
+function recordCampaignSend({ runId, phone, wamid, name, body, assetId = null, at = Date.now() }) {
+  tx(() => {
+    markSent.run(wamid, at, runId, phone);
+    insertOut.run(wamid, phone, 'template', body, at, runId, assetId ?? null, 0);
+    upsertOutThread.run(phone, name || phone, at);
+  });
   return claimHeld(wamid);
 }
 
@@ -1405,7 +1411,7 @@ module.exports = {
   applyStatus, STATUS_RANK, countsForRun, listRuns, runDetail,
   recordEnvelope, markEnvelopeProcessed, unprocessedWebhookCount,
   startRun, restampRun, runTemplate, runParams, setRunParams, filesForRun, recordOutbound,
-  callbackTag, claimHeldFor, tx,
+  callbackTag, claimHeldFor, tx, recordCampaignSend,
   buildRun, nextPending, recordRecipientSent, recordRecipientSkipped,
   recordRecipientRetry, recordRecipientStopped, requeueFailedRecipient, recipientFor, runExists,
   discardUnstartedRun, runWalked, closeOutRun, runStopped,
