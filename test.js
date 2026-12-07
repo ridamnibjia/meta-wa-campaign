@@ -433,6 +433,46 @@ console.log('\nfetchTemplates — pagination');
   });
 }
 
+console.log('\nB16 — a template deleted at Meta lets go of its header file');
+{
+  const { deleteTemplate } = require('./server');
+  const withMetaDelete = async (answer, fn) => {
+    const savedToken = CFG.accessToken, savedWaba = CFG.wabaId, real = global.fetch;
+    CFG.accessToken = 'test-token'; CFG.wabaId = 'test-waba-b16';
+    global.fetch = async () => ({ ok: true, status: 200, json: async () => answer });
+    try { return await fn(); } finally { global.fetch = real; CFG.accessToken = savedToken; CFG.wabaId = savedWaba; }
+  };
+  const seed = tag => {
+    const up = saveUpload({ originalname: `b16-${tag}.pdf`, mimetype: 'application/pdf',
+                            buffer: Buffer.from(`%PDF-1.4 b16 ${tag} ${Date.now()}`), size: 40 });
+    assert.equal(up.ok, true, up.error);
+    const name = `b16_${tag}_${Date.now()}`;
+    for (const language of ['en', 'hi']) {
+      saveTemplateRow({ name, displayName: 'B16', language, category: 'MARKETING', headerFormat: 'DOCUMENT',
+                        headerText: null, headerAssetId: up.asset.id, bodyText: 'Hi {{1}}', varCount: 1 });
+    }
+    return { name, assetId: up.asset.id };
+  };
+
+  testAsync('after Meta confirms the delete, every language row goes and the file can be deleted', async () => {
+    const { name, assetId } = seed('ok');
+    const r = await withMetaDelete({ success: true }, () => deleteTemplate(name));
+    assert.equal(r.ok, true, r.error);
+    assert.ok(!getTemplateRow(name, 'en'), 'Meta deleted every language variant, so the local memory of each goes too');
+    assert.ok(!getTemplateRow(name, 'hi'));
+    const del = deleteAsset(assetId);
+    assert.equal(del.ok, true, `a template that no longer exists must not hold its file "in use" forever: ${del.error}`);
+  });
+
+  testAsync('when Meta refuses the delete, the rows and the file reference stay', async () => {
+    const { name, assetId } = seed('refused');
+    const r = await withMetaDelete({ error: { code: 100, message: 'nope' } }, () => deleteTemplate(name));
+    assert.equal(r.ok, false);
+    assert.ok(getTemplateRow(name, 'en'), 'the template still exists at Meta, so its local row is still the truth');
+    assert.equal(deleteAsset(assetId).ok, false, 'and its header file is still referenced');
+  });
+}
+
 console.log('\ntemplate row memory');
 test('a saved template row round-trips its header asset link', () => {
   const name = `plan_test_${Date.now()}`;

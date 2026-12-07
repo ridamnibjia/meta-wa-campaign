@@ -485,6 +485,9 @@ const getTemplateRow = (name, language = null) =>
 // Meta's DELETE takes a template *name* and removes every language variant of
 // it. There is no undo and no way to reuse the name for 30 days, so the caller
 // is expected to have confirmed with the operator first.
+// Meta's delete by name removes every language, so the local rows go with it and stop holding their header files (B16).
+const dropTemplateRows = db.prepare('DELETE FROM templates WHERE name = ?');
+
 async function deleteTemplate(name) {
   if (!name) return { ok: false, error: 'Template name is required' };
   if (!CFG.accessToken) return { ok: false, error: 'Access Token not configured' };
@@ -502,7 +505,8 @@ async function deleteTemplate(name) {
       log('error', `Could not delete template "${name}" [${code}] ${data.error.message}`);
       return { ok: false, error: data.error.error_user_msg || data.error.message, hint };
     }
-    log('warn', `Template "${name}" deleted from Meta — every language variant is gone`);
+    const rows = dropTemplateRows.run(name).changes;
+    log('warn', `Template "${name}" deleted from Meta — every language variant is gone${rows ? '; its header file is free to delete' : ''}`);
     // The deleted template cannot be the active one any more; clearing the
     // status is what stops /api/start from launching against a ghost.
     if (S.config.templateName === name) S.config.templateStatus = 'NOT_FOUND';
