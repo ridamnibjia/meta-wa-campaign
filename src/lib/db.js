@@ -250,6 +250,20 @@ CREATE TABLE IF NOT EXISTS forward_reminders (
   window_start INTEGER PRIMARY KEY,
   sent_at      INTEGER NOT NULL
 );
+
+-- Who did what: one row per state-changing request or export, secrets redacted (C9).
+CREATE TABLE IF NOT EXISTS audit_log (
+  id      INTEGER PRIMARY KEY,
+  at      INTEGER NOT NULL,
+  session TEXT,
+  ip      TEXT,
+  device  TEXT,
+  action  TEXT NOT NULL,
+  target  TEXT,
+  status  INTEGER,
+  detail  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log (at);
 `;
 
 // SQLite has no ALTER TABLE … ADD COLUMN IF NOT EXISTS, and openDb runs on

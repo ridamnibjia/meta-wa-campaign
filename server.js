@@ -9,7 +9,7 @@ const fs         = require('fs');
 const path       = require('path');
 const { Server } = require('socket.io');
 
-const { CFG, PUBLIC_DIR } = require('./src/config');
+const { CFG, PUBLIC_DIR, FILES, MEDIA_DIR, UPLOAD_DIR } = require('./src/config');
 const { S, setIO, log }   = require('./src/state');
 const auth   = require('./src/middleware/auth');
 const routes = require('./src/routes');
@@ -32,9 +32,10 @@ app.set('trust proxy', 1);
 // ── CORS ───────────────────────────────────────────────────────────────────────
 // Same-origin by default: express serves the frontend itself. FRONTEND_URL is
 // only for the (optional) split deployment where the UI lives on Pages.
-const allowedOrigins = CFG.frontendUrl
-  ? [CFG.frontendUrl, 'http://localhost:3000', 'http://127.0.0.1:3000', 'http://localhost:5500']
-  : null;
+// Localhost origins only while developing: in production they let any local process ride the session (C16).
+const DEV_ORIGINS = process.env.NODE_ENV === 'development'
+  ? ['http://localhost:3000', 'http://127.0.0.1:3000', 'http://localhost:5500'] : [];
+const allowedOrigins = CFG.frontendUrl ? [CFG.frontendUrl, ...DEV_ORIGINS] : null;
 
 app.use((req, res, next) => {
   const origin = req.headers.origin;
@@ -137,6 +138,13 @@ if (!CFG.phoneNumberId) console.warn('[WARN] PHONE_NUMBER_ID not set in .env');
 if (!CFG.appSecret)     console.warn('[WARN] APP_SECRET not set — /webhook will REJECT every POST from Meta');
 if (!CFG.appPassword)   console.warn('[WARN] APP_PASSWORD not set — the API is LOCKED until you set one in .env');
 {
+  const weak = auth.passwordWeakness();
+  if (weak) console.warn(`[WARN] ${weak}`);
+}
+if (!/^(127\.|::1$|localhost$)/.test(String(CFG.bindHost))) {
+  console.warn(`[WARN] Listening on ${CFG.bindHost}: X-Forwarded-For is trusted, so expose this port only through your proxy or tunnel`);
+}
+{
   const pending = unprocessedWebhookCount();
   if (pending > 0) console.warn(`[WARN] ${pending} webhook event(s) recorded but never processed — check the logs around when they arrived`);
 }
@@ -153,6 +161,14 @@ if (!CFG.appPassword)   console.warn('[WARN] APP_PASSWORD not set — the API is
 // unconditionally at require-time would rename the repo's own inbox.json and
 // msg-index.json the moment `npm test` loaded this file.
 if (require.main === module) {
+  // Customer data is this user's alone: tighten what exists, and new files are created 0600 / dirs 0700 (C15).
+  process.umask(0o077);
+  for (const f of [FILES.db, `${FILES.db}-wal`, `${FILES.db}-shm`, FILES.campaign, FILES.warmup]) {
+    try { if (fs.existsSync(f)) fs.chmodSync(f, 0o600); } catch (e) { console.warn(`[WARN] could not tighten ${f}: ${e.message}`); }
+  }
+  for (const d of [MEDIA_DIR, UPLOAD_DIR]) {
+    try { if (fs.existsSync(d)) fs.chmodSync(d, 0o700); } catch (e) { console.warn(`[WARN] could not tighten ${d}: ${e.message}`); }
+  }
   // A stray rejection is logged, not fatal: the queue and webhooks are on disk, but a dead process sends nothing.
   process.on('unhandledRejection', e => log('error', `unhandled rejection (kept running): ${e?.stack || e}`));
   migrateJsonToSql(undefined, undefined, { templateName: S.config.templateName || null });

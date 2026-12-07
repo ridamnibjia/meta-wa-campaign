@@ -2,33 +2,29 @@
 const crypto = require('crypto');
 const { CFG } = require('../config');
 const { log }  = require('../state');
+const audit = require('../services/audit');
 
-// ── Why this exists ────────────────────────────────────────────────────────────
-// This app is served on a public URL through a Cloudflare Tunnel and holds a
-// Meta access token that can spend money and message customers. Anyone who
-// guessed the hostname could previously start a campaign. So it fails closed:
-// no password configured means the API is unavailable, never "open".
+// Fails closed: this URL is public and holds a token that spends money, so no password means locked, never open.
 
-const SESSION_COOKIE = 'wa_session';
-const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const SESSION_COOKIE  = 'wa_session';
+const SESSION_TTL_MS  = 7 * 24 * 60 * 60 * 1000;    // absolute lifetime
+const SESSION_IDLE_MS = 12 * 60 * 60 * 1000;        // a forgotten tab signs itself out (C10)
 
-// In memory on purpose. A restart logs the operator out, which is the correct
-// trade: persisting session tokens to disk would put a credential-equivalent
-// next to the data files, for the convenience of not typing a password after a
-// deploy.
-const sessions = new Map();   // token → expiry timestamp
+// In memory on purpose: a restart logging everyone out beats a credential-equivalent file beside the data.
+const sessions = new Map();   // token → { expiresAt, lastSeen, label, ip, device, createdAt }
 
-// Brute-force ceiling. One operator with one password does not need 10 attempts
-// per quarter hour, and an attacker needs far more than that to be useful.
-const MAX_ATTEMPTS  = 10;
+// Brute-force ceilings: per caller, and a global slowdown so many callers cannot share one budget (C2).
+const MAX_ATTEMPTS      = 10;
 const ATTEMPT_WINDOW_MS = 15 * 60 * 1000;
-const attempts = new Map();   // ip → { count, resetAt }
+const MAX_TRACKED       = 10000;
+const GLOBAL_SLOW_AFTER = 50;
+const GLOBAL_DELAY_MS   = 2000;
+const attempts = new Map();   // caller key → { count, resetAt }
+let globalFails = { count: 0, resetAt: 0 };
 
 const isConfigured = () => !!CFG.appPassword;
 
-// Compare digests, not raw strings: timingSafeEqual needs equal-length buffers,
-// and hashing first guarantees that regardless of what was typed. Comparing with
-// === would leak the password's length and prefix through timing.
+// Digests, not raw strings: equal-length buffers for timingSafeEqual, and no length or prefix leak.
 function checkPassword(input) {
   if (!isConfigured()) return false;
   const a = crypto.createHash('sha256').update(String(input ?? '')).digest();
@@ -36,63 +32,106 @@ function checkPassword(input) {
   return crypto.timingSafeEqual(a, b);
 }
 
-// Both maps are swept on write rather than on a timer. This URL is public and
-// gets scanned: without a sweep, `attempts` grew one permanent entry per source
-// IP that ever probed /api/login, and `sessions` kept every expired token until
-// somebody happened to present it again. Neither is large per entry, and neither
-// had anything at all that removed them — which is the shape of a leak that only
-// shows up as an OOM months into an uptime.
-//
-// Sweeping on write is enough because both maps only grow on write, and the work
-// is proportional to what is already there rather than to the request.
-//
-// RATE-LIMITED to once per window, and that matters under exactly the traffic
-// this exists for. Sweeping on every first-sighting of an IP is O(n) per new IP,
-// so a scan from many distinct addresses — which is what a botnet probing a
-// public hostname looks like — made the defence O(n²) in the number of probes
-// and turned the rate limiter into the cheapest way to burn this server's CPU.
-// Entries only expire on a clock, so sweeping more often than the window cannot
-// find anything a once-per-window sweep would miss; it can only cost more.
-const SWEEP_EVERY_MS = 60 * 1000;
-const lastSweep = new Map();   // map → timestamp of its last sweep
-
-function sweep(map, expiryOf, now) {
-  if (now - (lastSweep.get(map) || 0) < SWEEP_EVERY_MS) return;
-  lastSweep.set(map, now);
-  for (const [k, v] of map) if (now > expiryOf(v)) map.delete(k);
+// A sentence when APP_PASSWORD is weak enough to be guessed; null when it is fine.
+function passwordWeakness(pw = CFG.appPassword) {
+  if (!pw) return null;
+  if (pw.length < 12) return `APP_PASSWORD is ${pw.length} characters — use at least 12 (a passphrase of four random words is ideal)`;
+  if (/^(.)\1+$/.test(pw) || /^(password|admin|changeme|whatsapp|letmein)/i.test(pw)) return 'APP_PASSWORD is a commonly guessed password — choose a random passphrase';
+  return null;
 }
 
-function rateLimited(ip) {
-  const now = Date.now();
-  const rec = attempts.get(ip);
+// Swept at most once a minute: sweeping per new caller made a many-address scan O(n²).
+const SWEEP_EVERY_MS = 60 * 1000;
+const lastSweep = new Map();
+function sweep(map, expired, now, force = false) {
+  if (!force && now - (lastSweep.get(map) || 0) < SWEEP_EVERY_MS) return;
+  lastSweep.set(map, now);
+  for (const [k, v] of map) if (expired(v, now)) map.delete(k);
+}
+
+// IPv6 callers rotate inside their /64, so the /64 is the caller.
+function callerKey(ip) {
+  const s = String(ip || 'unknown');
+  if (!s.includes(':') || s.startsWith('::ffff:')) return s;
+  return s.split(':').slice(0, 4).join(':') + '::/64';
+}
+
+function rateLimited(ip, now = Date.now()) {
+  const key = callerKey(ip);
+  const rec = attempts.get(key);
   if (!rec || now > rec.resetAt) {
-    sweep(attempts, r => r.resetAt, now);
-    attempts.set(ip, { count: 1, resetAt: now + ATTEMPT_WINDOW_MS });
+    sweep(attempts, (r, t) => t > r.resetAt, now);
+    if (attempts.size >= MAX_TRACKED) {
+      sweep(attempts, (r, t) => t > r.resetAt, now, true);
+      // Still full: drop the oldest, so the map is bounded however many addresses probe it.
+      for (const k of attempts.keys()) { if (attempts.size < MAX_TRACKED) break; attempts.delete(k); }
+    }
+    attempts.set(key, { count: 1, resetAt: now + ATTEMPT_WINDOW_MS });
     return false;
   }
   rec.count += 1;
   return rec.count > MAX_ATTEMPTS;
 }
+const clearAttempts = ip => attempts.delete(callerKey(ip));
 
-const clearAttempts = ip => attempts.delete(ip);
+function noteGlobalFailure(now = Date.now()) {
+  if (now > globalFails.resetAt) globalFails = { count: 0, resetAt: now + ATTEMPT_WINDOW_MS };
+  globalFails.count += 1;
+  return globalFails.count > GLOBAL_SLOW_AFTER;
+}
 
-function createSession() {
+// A short, stable name for a session that reveals nothing of the token.
+const labelOf = token => 'S-' + crypto.createHash('sha256').update(token).digest('hex').slice(0, 6);
+
+// "Chrome on Android" is enough to recognise your own device; the raw user agent is not kept.
+function deviceOf(ua = '') {
+  const s = String(ua);
+  const browser = /Edg\//.test(s) ? 'Edge' : /OPR\//.test(s) ? 'Opera' : /Firefox\//.test(s) ? 'Firefox'
+    : /Chrome\//.test(s) ? 'Chrome' : /Safari\//.test(s) ? 'Safari' : /curl|node|undici/i.test(s) ? 'script' : 'browser';
+  const os = /Android/.test(s) ? 'Android' : /iPhone|iPad|iOS/.test(s) ? 'iOS' : /Windows/.test(s) ? 'Windows'
+    : /Mac OS X|Macintosh/.test(s) ? 'macOS' : /Linux/.test(s) ? 'Linux' : '';
+  return os ? `${browser} on ${os}` : browser;
+}
+
+function createSession(meta = {}) {
   const now = Date.now();
-  sweep(sessions, expiry => expiry, now);
+  sweep(sessions, (v, t) => t > v.expiresAt || t - v.lastSeen > SESSION_IDLE_MS, now);
   const token = crypto.randomBytes(32).toString('hex');
-  sessions.set(token, now + SESSION_TTL_MS);
+  sessions.set(token, { expiresAt: now + SESSION_TTL_MS, lastSeen: now, createdAt: now,
+                        label: labelOf(token), ip: meta.ip ?? null, device: meta.device ?? null });
   return token;
 }
 
-function validSession(token) {
-  if (!token) return false;
-  const expiry = sessions.get(token);
-  if (!expiry) return false;
-  if (Date.now() > expiry) { sessions.delete(token); return false; }
-  return true;
+// Valid means inside both the absolute lifetime and the idle limit; a valid use extends only the idle clock.
+function getSession(token, now = Date.now()) {
+  if (!token) return null;
+  const s = sessions.get(token);
+  if (!s) return null;
+  if (now > s.expiresAt || now - s.lastSeen > SESSION_IDLE_MS) { destroySession(token); return null; }
+  s.lastSeen = now;
+  return s;
+}
+const validSession = token => !!getSession(token);
+
+// Live sockets per session, so signing out also cuts the stream of customer messages (C10).
+const socketsBySession = new Map();   // token → Set<socket>
+function destroySession(token) {
+  const had = sessions.delete(token);
+  for (const sock of socketsBySession.get(token) || []) { try { sock.disconnect(true); } catch { /* already gone */ } }
+  socketsBySession.delete(token);
+  return had;
 }
 
-const destroySession = token => sessions.delete(token);
+function revokeOthers(keepToken) {
+  let n = 0;
+  for (const token of [...sessions.keys()]) if (token !== keepToken && destroySession(token)) n++;
+  return n;
+}
+
+// A session that expired while its socket stayed open is closed within a minute.
+setInterval(() => {
+  for (const token of [...socketsBySession.keys()]) if (!getSession(token)) destroySession(token);
+}, 60 * 1000).unref();
 
 // Never throws: a malformed cookie on the unauthenticated socket handshake crashed the process (C1).
 const MAX_COOKIE_HEADER = 8192;
@@ -108,17 +147,13 @@ function readCookie(req, name) {
   return null;
 }
 
+// cloudflared terminates TLS, so x-forwarded-proto is the honest signal; sameSite strict is the CSRF defence.
 function cookieOptions(req) {
-  // cloudflared terminates TLS and forwards over plain HTTP, so req.secure is
-  // false in production; x-forwarded-proto is the honest signal. sameSite
-  // 'strict' is the primary CSRF defence — a cross-site POST carries no cookie.
   const https = req.secure || req.get('x-forwarded-proto') === 'https';
   return { httpOnly: true, sameSite: 'strict', secure: https, maxAge: SESSION_TTL_MS, path: '/' };
 }
 
-// Belt and braces alongside sameSite: reject state-changing requests that
-// announce an origin we do not serve. Same-origin browser requests either omit
-// Origin or send our own.
+// Backstop to sameSite: a state-changing request that names a foreign origin is refused.
 function originAllowed(req) {
   const origin = req.get('origin');
   if (!origin) return true;
@@ -131,6 +166,8 @@ function originAllowed(req) {
 }
 
 const UNSAFE = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const ipOf = req => req.ip || req.socket?.remoteAddress || 'unknown';
+const actorOf = (s, req) => ({ label: s?.label ?? null, ip: ipOf(req), device: s?.device ?? deviceOf(req.get?.('user-agent')) });
 
 function requireAuth(req, res, next) {
   if (!isConfigured()) {
@@ -142,20 +179,23 @@ function requireAuth(req, res, next) {
   if (UNSAFE.has(req.method) && !originAllowed(req)) {
     return res.status(403).json({ error: 'Cross-origin request refused' });
   }
-  if (!validSession(readCookie(req, SESSION_COOKIE))) {
-    return res.status(401).json({ error: 'Not signed in', authRequired: true });
-  }
+  const token = readCookie(req, SESSION_COOKIE);
+  const s = getSession(token);
+  if (!s) return res.status(401).json({ error: 'Not signed in', authRequired: true });
+  req.sessionToken = token;
+  req.actor = actorOf(s, req);
   next();
 }
 
-// socket.io hands us the raw handshake, which carries the same cookie header.
-// Without this check the password would be decorative: a stranger could open a
-// socket and stream campaign state, logs and inbound customer messages.
+// The handshake carries the same cookie; without this the password would be decorative.
 function socketAuth(socket, next) {
   try {
     if (!isConfigured()) return next(new Error('APP_PASSWORD not configured'));
     const token = readCookie({ headers: socket?.handshake?.headers }, SESSION_COOKIE);
     if (!validSession(token)) return next(new Error('Not signed in'));
+    if (!socketsBySession.has(token)) socketsBySession.set(token, new Set());
+    socketsBySession.get(token).add(socket);
+    socket.on?.('disconnect', () => socketsBySession.get(token)?.delete(socket));
   } catch {
     // Pre-auth input must never reach the process: refuse, never throw.
     return next(new Error('Not signed in'));
@@ -163,47 +203,56 @@ function socketAuth(socket, next) {
   next();
 }
 
+const safeRecord = entry => { try { audit.record(entry); } catch (e) { log('warn', `audit entry not written: ${e.message}`); } };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
 function mount(app) {
-  app.post('/api/login', (req, res) => {
+  app.post('/api/login', async (req, res) => {
     if (!isConfigured()) {
       return res.status(503).json({ ok: false, error: 'APP_PASSWORD is not set on the server.', setupRequired: true });
     }
-    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const ip = ipOf(req);
+    const who = actorOf(null, req);
     if (rateLimited(ip)) {
       log('warn', `login blocked — too many attempts from ${ip}`);
+      safeRecord({ actor: who, action: 'Login blocked (too many attempts)', status: 429 });
       return res.status(429).json({ ok: false, error: 'Too many attempts. Wait 15 minutes and try again.' });
     }
     if (!checkPassword(req.body?.password)) {
       log('warn', `failed login from ${ip}`);
+      safeRecord({ actor: who, action: 'Failed login', status: 401 });
+      if (noteGlobalFailure()) await sleep(GLOBAL_DELAY_MS);
       return res.status(401).json({ ok: false, error: 'Wrong password' });
     }
     clearAttempts(ip);
-    res.cookie(SESSION_COOKIE, createSession(), cookieOptions(req));
+    const token = createSession({ ip, device: who.device });
+    res.cookie(SESSION_COOKIE, token, cookieOptions(req));
     log('info', `signed in from ${ip}`);
+    safeRecord({ actor: actorOf(sessions.get(token), req), action: 'Signed in', status: 200 });
     res.json({ ok: true });
   });
 
   app.post('/api/logout', (req, res) => {
-    destroySession(readCookie(req, SESSION_COOKIE));
+    const token = readCookie(req, SESSION_COOKIE);
+    const s = sessions.get(token);
+    if (s) safeRecord({ actor: actorOf(s, req), action: 'Signed out', status: 200 });
+    destroySession(token);
     res.clearCookie(SESSION_COOKIE, { path: '/' });
     res.json({ ok: true });
   });
 
-  // The login screen calls this to decide what to render. It deliberately
-  // reveals only whether a password exists and whether this caller is signed
-  // in — never anything about the password itself.
-  app.get('/api/session', (req, res) => res.json({
-    authenticated: isConfigured() && validSession(readCookie(req, SESSION_COOKIE)),
-    setupRequired: !isConfigured(),
-  }));
+  // Reveals only whether a password exists and who this caller is — never anything about the password.
+  app.get('/api/session', (req, res) => {
+    const s = isConfigured() ? getSession(readCookie(req, SESSION_COOKIE)) : null;
+    res.json({ authenticated: !!s, setupRequired: !isConfigured(), label: s?.label ?? null, device: s?.device ?? null });
+  });
 }
 
 module.exports = {
-  mount, requireAuth, socketAuth, checkPassword, isConfigured,
-  createSession, validSession, destroySession, readCookie, SESSION_COOKIE,
-  // Exported for server.js's socket.io allowRequest (2.7): CORS headers are
-  // never consulted for a WebSocket upgrade or a bare polling GET, so the
-  // same origin check requireAuth uses for a state-changing POST has to be
-  // run again at the transport layer, not just left to cors.origin.
+  mount, requireAuth, socketAuth, checkPassword, isConfigured, passwordWeakness,
+  createSession, validSession, getSession, destroySession, revokeOthers, readCookie, SESSION_COOKIE,
+  deviceOf, callerKey, UNSAFE, SESSION_IDLE_MS,
+  // socket.io's allowRequest reuses this: CORS never applies to a WebSocket upgrade.
   originAllowed,
+  _reset: () => { attempts.clear(); globalFails = { count: 0, resetAt: 0 }; },
 };

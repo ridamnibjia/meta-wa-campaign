@@ -7,6 +7,10 @@ function mount(app) {
 
   const api = express.Router();
   api.use(requireAuth);
+  // Behind the gate, ahead of every router: no state-changing route can be added without being recorded.
+  const audit = require('./audit');
+  api.use(audit.trail);
+  api.use(audit.router);
   api.use(require('./settings'));
   api.use(require('./contacts'));
   api.use(require('./templates'));

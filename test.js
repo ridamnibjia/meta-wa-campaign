@@ -2611,14 +2611,14 @@ test('nodeVersionOk — 22.5 and above accepted, anything below rejected', () =>
 test('the schema creates every table', () => {
   const d = openDb(':memory:');
   const names = d.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map(r => r.name);
-  assert.deepEqual(names, ['campaign_runs', 'contacts', 'csv_uploads', 'forward_reminders', 'forwards', 'media', 'media_assets',
+  assert.deepEqual(names, ['audit_log', 'campaign_runs', 'contacts', 'csv_uploads', 'forward_reminders', 'forwards', 'media', 'media_assets',
                            'messages', 'run_recipients', 'suppressed', 'templates', 'threads',
                            'webhook_events']);
 });
 test('the schema creates the thread and run indexes', () => {
   const d = openDb(':memory:');
   const names = d.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'idx_%' ORDER BY name").all().map(r => r.name);
-  assert.deepEqual(names, ['idx_contacts_enabled', 'idx_forwards_pending', 'idx_forwards_sent', 'idx_messages_asset', 'idx_messages_cap',
+  assert.deepEqual(names, ['idx_audit_at', 'idx_contacts_enabled', 'idx_forwards_pending', 'idx_forwards_sent', 'idx_messages_asset', 'idx_messages_cap',
                            'idx_messages_run', 'idx_messages_thread',
                            'idx_run_recipients_pending', 'idx_run_recipients_retry',
                            'idx_run_recipients_seq', 'idx_webhook_unprocessed']);
@@ -6637,6 +6637,16 @@ test('maskPhones hides +numbers and bare 10–13 digit runs, and leaves Meta ids
   assert.equal(maskPhones('[131049] failed after 3 tries, ₹0.8631 each'), '[131049] failed after 3 tries, ₹0.8631 each');
   assert.equal(maskPhones('wamid.HBgMOTE5MDAwMDAwMTIzFQIAERgS'), 'wamid.HBgMOTE5MDAwMDAwMTIzFQIAERgS', 'ids are not numbers');
   assert.equal(maskPhones(null), '');
+  // Shapes an automated review found leaking through the first version of the pattern.
+  for (const [input, digits] of [
+    ['wa.me/919000000123', '919000000123'], ['tel:919000000123', '919000000123'],
+    ['+91 90000 00123', '9000000123'], ['+1 (860) 555-1234', '8605551234'],
+    ['from 65912345 (8-digit)', '65912345'], ['wa_id 49151234567890', '49151234567890'],
+    ['dash-separated: 919000000123-x', '919000000123'],
+  ]) assert.ok(!maskPhones(input).includes(digits), `masked: ${input} -> ${maskPhones(input)}`);
+  assert.equal(maskPhones('PHONE_NUMBER_ID=123456789012345'), 'PHONE_NUMBER_ID=123456789012345', 'a labelled id stays copyable');
+  assert.equal(maskPhones('phone number id: 123456789012345'), 'phone number id: 123456789012345');
+  assert.equal(maskPhones('app 1234567890123456'), 'app 1234567890123456', '16+ digits are Meta ids, never phone numbers');
 });
 test('log() masks what it stores, broadcasts and prints — the raw number never leaves the process', () => {
   const { log, S: St } = require('./src/state');
@@ -6649,6 +6659,105 @@ test('log() masks what it stores, broadcasts and prints — the raw number never
   assert.doesNotMatch(last, /9000000777/, 'the live log the dashboard shows');
   assert.doesNotMatch(printed, /9000000777/, 'the server log on disk');
   assert.match(last, /\+9190•+777/, 'still enough to tell two people apart');
+});
+
+console.log('\nC9/C10/C2 — who did what, sessions that end, a login limiter that cannot be dodged');
+testAsync('the audit trail records logins, every state change and every export — with the session, device and IP — and never a secret', async () => {
+  const authm = require('./src/middleware/auth');
+  authm._reset();
+  const savedPw = CFG.appPassword, savedTok = CFG.accessToken;
+  CFG.appPassword = 'correct horse battery';
+  const s = http.createServer(app);
+  await new Promise(r => s.listen(0, '127.0.0.1', r));
+  const ua = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36';
+  const newest = () => testDb.prepare('SELECT * FROM audit_log ORDER BY id DESC LIMIT 1').get();
+  try {
+    const base = `http://127.0.0.1:${s.address().port}`;
+    const bad = await fetch(`${base}/api/login`, { method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': ua },
+      body: JSON.stringify({ password: 'wrong' }) });
+    assert.equal(bad.status, 401);
+    assert.equal(newest().action, 'Failed login', 'a wrong password is evidence worth keeping');
+    assert.equal(newest().device, 'Chrome on Android');
+
+    const login = await fetch(`${base}/api/login`, { method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': ua },
+      body: JSON.stringify({ password: 'correct horse battery' }) });
+    const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+    const signedIn = newest();
+    assert.equal(signedIn.action, 'Signed in');
+    assert.match(signedIn.session, /^S-[0-9a-f]{6}$/, 'a session label that names the device without revealing the token');
+    const sess = await (await fetch(`${base}/api/session`, { headers: { cookie } })).json();
+    assert.equal(sess.label, signedIn.session, 'the screen can tell the operator which entries are "this device"');
+
+    const before = testDb.prepare('SELECT count(*) n FROM audit_log').get().n;
+    await fetch(`${base}/api/state`, { headers: { cookie } });
+    assert.equal(testDb.prepare('SELECT count(*) n FROM audit_log').get().n, before, 'an ordinary read is not an event');
+
+    await fetch(`${base}/api/config`, { method: 'POST', headers: { 'content-type': 'application/json', cookie },
+      body: JSON.stringify({ accessToken: 'EAAsecret-should-never-be-stored', delaySec: 'abc' }) });
+    const cfg = newest();
+    assert.equal(cfg.action, 'Changed settings');
+    assert.equal(cfg.session, signedIn.session, 'attributed to the session that did it');
+    assert.doesNotMatch(cfg.detail, /EAAsecret/, 'a token typed into Settings must never be written to the audit table');
+    assert.match(cfg.detail, /\[redacted\]/);
+    assert.match(cfg.detail, /refused/, 'a refused change is recorded as refused, not as a success');
+
+    await fetch(`${base}/api/contacts/directory/export.csv`, { headers: { cookie } });
+    assert.equal(newest().action, 'Downloaded the contact list', 'an export carries the whole list out of the building');
+
+    const listed = await (await fetch(`${base}/api/audit?limit=3`, { headers: { cookie } })).json();
+    assert.equal(listed.entries.length, 3);
+    assert.equal(listed.entries[0].action, 'Downloaded the contact list', 'newest first');
+
+    await fetch(`${base}/api/logout`, { method: 'POST', headers: { cookie } });
+    assert.equal(newest().action, 'Signed out');
+  } finally { s.close(); CFG.appPassword = savedPw; CFG.accessToken = savedTok; authm._reset(); }
+});
+test('sessions end after 12 idle hours as well as after 7 days, and a valid use extends only the idle clock', () => {
+  const authm = require('./src/middleware/auth');
+  const realNow = Date.now;
+  const t0 = realNow();
+  try {
+    Date.now = () => t0;
+    const tok = authm.createSession({ ip: '203.0.113.9', device: 'Firefox on Windows' });
+    Date.now = () => t0 + authm.SESSION_IDLE_MS - 1000;
+    assert.equal(authm.validSession(tok), true, 'used just inside the idle limit');
+    Date.now = () => t0 + 2 * authm.SESSION_IDLE_MS - 2000;
+    assert.equal(authm.validSession(tok), true, 'each use restarts the idle clock');
+    Date.now = () => t0 + 3 * authm.SESSION_IDLE_MS;
+    assert.equal(authm.validSession(tok), false, 'a forgotten tab signs itself out');
+    Date.now = () => t0;
+    const tok2 = authm.createSession();
+    for (let h = 11; h < 7 * 24; h += 11) { Date.now = () => t0 + h * 3600 * 1000; authm.validSession(tok2); }
+    Date.now = () => t0 + (7 * 24 + 1) * 3600 * 1000;
+    assert.equal(authm.validSession(tok2), false, 'constant use still ends at the absolute 7-day limit');
+  } finally { Date.now = realNow; }
+});
+test('signing out closes that session\'s live sockets, and "sign out every other device" leaves only this one', () => {
+  const authm = require('./src/middleware/auth');
+  const savedPw = CFG.appPassword;
+  CFG.appPassword = 'correct horse battery';
+  try {
+    const mine = authm.createSession(), other = authm.createSession();
+    let closed = 0;
+    const fakeSocket = tok => ({ handshake: { headers: { cookie: `wa_session=${tok}` } }, on() {}, disconnect() { closed++; } });
+    authm.socketAuth(fakeSocket(other), () => {});
+    authm.socketAuth(fakeSocket(other), () => {});
+    assert.ok(authm.revokeOthers(mine) >= 1, 'every other session in the map is signed out');
+    assert.equal(closed, 2, 'a stolen session stops streaming customer messages the moment it is revoked');
+    assert.equal(authm.validSession(other), false);
+    assert.equal(authm.validSession(mine), true, 'the device that pressed the button stays signed in');
+    authm.destroySession(mine);
+  } finally { CFG.appPassword = savedPw; }
+});
+test('the login limiter keys IPv6 callers by /64, and APP_PASSWORD strength is checked', () => {
+  const authm = require('./src/middleware/auth');
+  assert.equal(authm.callerKey('2001:db8:1:2:aaaa::1'), authm.callerKey('2001:db8:1:2:bbbb::9'),
+    'rotating addresses inside one /64 is one caller');
+  assert.notEqual(authm.callerKey('2001:db8:1:2::1'), authm.callerKey('2001:db8:1:3::1'));
+  assert.equal(authm.callerKey('203.0.113.7'), '203.0.113.7');
+  assert.match(authm.passwordWeakness('short'), /at least 12/);
+  assert.match(authm.passwordWeakness('passwordpassword'), /commonly guessed/);
+  assert.equal(authm.passwordWeakness('tidy-lantern-orbit-mango'), null);
 });
 
 console.log('\nsecurity headers');
@@ -10692,7 +10801,10 @@ console.log('\ndeployment files');
 test('.dockerignore keeps secrets and customer data out of image layers', () => {
   const lines = fsx.readFileSync(pathx.join(__dirname, '.dockerignore'), 'utf8')
     .split('\n').map(s => s.trim()).filter(s => s && !s.startsWith('#'));
-  for (const must of ['.env*', '*.db', '*.db-wal', '.git', '*.csv', 'media/', 'uploads/', 'docs/', 'campaign.json', 'warmup.json', 'Thumbs.db'])
+  // "**/" because a bare pattern only matches the build root: a nested .env or worktree was copied in (C13).
+  for (const must of ['**/.env*', '**/*.db', '**/*.db-wal', '**/.git', '**/*.csv', '**/campaign.json', '**/warmup.json', '**/Thumbs.db'])
+    assert.ok(lines.includes(must), `${must} must stay out of the image at any depth — COPY . . ignores .gitignore`);
+  for (const must of ['media/', 'uploads/', 'docs/', '.worktrees/'])
     assert.ok(lines.includes(must), `${must} must stay out of the image — COPY . . ignores .gitignore`);
 });
 test('the image runs as a non-root user and binds all interfaces inside the container', () => {
