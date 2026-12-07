@@ -10006,7 +10006,9 @@ console.log('\na Reset that lands mid-send');
   // again instead of spending a probe the moment the process comes back.
   testAsync('the 131048 park survives a restart — derived from the queue, not remembered', async () => {
     let sends = 0;
-    await withLoop(async () => graphOk(`wamid.t48r.${++sends}`), async h => {
+    // Only sends are counted: the boot's quality re-read is not a probe.
+    await withLoop(async u => (String(u).endsWith('/messages') ? graphOk(`wamid.t48r.${++sends}`)
+                                                               : { ok: true, headers: new Map(), json: async () => ({}) }), async h => {
       const { S, flags } = h.M;
       const p = ['919000032121', '919000032122'];
       const run = h.stage(p.map(dialStr => ({ dialStr, name: 'Rahul' })), 'throttle-restart');
@@ -10464,7 +10466,9 @@ test('a restart resumes the loop\'s own pause and respects the operator\'s', () 
 // injected so the suite never waits the real ten seconds.
 testAsync('Stop, Pause or Reset inside the restart grace window is honoured; left alone, it resumes', async () => {
   let sends = 0;
-  await withLoop(async () => graphOk(`wamid.grace.${++sends}`), async h => {
+  // Only sends are counted: the boot now asks Meta for the quality rating first, and that read is not a message.
+  await withLoop(async u => (String(u).endsWith('/messages') ? graphOk(`wamid.grace.${++sends}`)
+                                                             : { ok: true, headers: new Map(), json: async () => ({}) }), async h => {
     const { S, flags } = h.M;
     // A fresh run per action: Stop and Reset now close the queue they end
     // (Stop is final), so the next boot over the same run would find nobody
@@ -11408,6 +11412,76 @@ console.log('\nsend pipeline — params, ambiguous sends, account faults, test s
       assert.equal(flags.pauseFlag, true, 'Resume is how the operator says it is fixed');
       assert.equal(flags.running, false, 'no loop was started into a fault every contact would hit');
       assert.equal(sends, 0);
+    });
+  });
+
+  // ── A7 / A8: the quality hold holds, and survives a restart ──────────────────
+  const withWarmup = async (fn) => {
+    const saved = { days: [...M.W.days], held: [...(M.W.heldDays || [])], enabled: M.W.enabled, wq: M.W.quality,
+                    q: M.S.quality, cap: M.S.config.dailyCap };
+    const file = fss.existsSync(filesS.warmup) ? fss.readFileSync(filesS.warmup) : null;
+    try { M.W.enabled = true; M.S.config.dailyCap = 0; await fn(); } finally {
+      Object.assign(M.W, { days: saved.days, heldDays: saved.held, enabled: saved.enabled, quality: saved.wq });
+      M.S.quality = saved.q; M.S.config.dailyCap = saved.cap;
+      if (file) fss.writeFileSync(filesS.warmup, file); else fss.rmSync(filesS.warmup, { force: true });
+    }
+  };
+  const pastDays = n => Array.from({ length: n }, (_, i) => `2026-0${1 + Math.floor(i / 28)}-${String(1 + (i % 28)).padStart(2, '0')}`);
+
+  testAsync('a number that is RED every day holds its rung — 20, 20, 20 — instead of climbing a day behind', () => withWarmup(() => {
+    M.W.days = pastDays(3); M.W.heldDays = pastDays(3); M.S.quality = 'RED';
+    assert.equal(M.warmupCap(), 20, 'three days sent while RED climbed nothing: it read 100 here, one rung behind a ladder still climbing');
+    M.S.quality = 'GREEN';
+    assert.equal(M.warmupCap(), 20, 'and recovering starts the climb from where it held');
+    M.W.days = pastDays(5); M.W.heldDays = pastDays(5).slice(3);
+    assert.equal(M.warmupCap(), 250, 'only the three good days count');
+  }));
+
+  testAsync('a send made while the rating is RED or YELLOW marks the day held, even after the day\'s first send', () => withWarmup(() => {
+    const today = M.todayKey();
+    M.W.days = pastDays(2); M.W.heldDays = []; M.S.quality = 'GREEN';
+    M.markWarmupDay();
+    assert.ok(!M.W.heldDays.includes(today));
+    M.S.quality = 'YELLOW';
+    M.markWarmupDay();
+    assert.ok(M.W.heldDays.includes(today), 'quality slipped mid-day: tomorrow must not count today as a good day');
+    assert.deepEqual(JSON.parse(fss.readFileSync(filesS.warmup)).heldDays, [today], 'and it is on disk');
+  }));
+
+  testAsync('the last real quality rating is saved and restored; an unknown rating never graduates a held number', () => withWarmup(() => {
+    M.S.quality = null; M.W.quality = null;
+    M.adoptQuality('RED');
+    assert.equal(JSON.parse(fss.readFileSync(filesS.warmup)).quality, 'RED', 'a restart used to forget a RED and lift the hold');
+    M.S.quality = null;
+    M.loadQuality();
+    assert.equal(M.S.quality, 'RED');
+    M.W.days = pastDays(8); M.W.heldDays = pastDays(8).slice(0, 1); M.S.quality = null;
+    assert.notEqual(M.warmupCap(), null, 'seven good days, but a number that has been held and whose rating is unknown stays on the ladder');
+    M.S.quality = 'GREEN';
+    assert.equal(M.warmupCap(), null, 'a GREEN answer graduates it');
+  }));
+
+  testAsync('boot-resume re-reads the quality rating before its first send', async () => {
+    let seen = null;
+    await withLoop(async u => {
+      if (String(u).includes('fields=')) return { ok: true, headers: new Map(), json: async () => ({ quality_rating: 'RED' }) };
+      if (String(u).endsWith('/messages')) { seen ??= { q: M.S.quality, cap: M.effectiveCap() }; return graphOk('wamid.a8.boot'); }
+      return { ok: true, headers: new Map(), json: async () => ({}) };
+    }, async h => {
+      const { S } = h.M;
+      await withWarmup(async () => {
+        h.M.W.days = pastDays(3); h.M.W.heldDays = []; S.quality = 'GREEN';
+        const run = h.stage([{ dialStr: '919000045201', name: 'Asha' }], 'a8-boot');
+        Object.assign(S, { currentRunId: run, phase: 'running', pauseReason: null });
+        h.M.saveCampaignNow();
+        Object.assign(S, { currentRunId: null, phase: 'idle', pauseReason: null });
+        h.M.resumeIfInterrupted({ graceMs: 20 });
+        assert.ok(await h.until(() => seen));
+        assert.equal(seen.q, 'RED', 'the number went RED while the server was down');
+        assert.equal(seen.cap, 100, 'so the first send after the restart is on the held rung, not 250');
+        h.M.flags.stopFlag = true;
+        await h.until(() => !h.M.flags.running);
+      });
     });
   });
 }

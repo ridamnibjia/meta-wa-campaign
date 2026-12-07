@@ -10,10 +10,12 @@ const { sentSince, sendingDays } = require('./messages');
 // volume Meta's own guidance tolerates: one rung per *sending* day, and only
 // while quality holds. Persisted because the whole point is spanning days.
 const WARMUP_PLAN = [20, 50, 100, 250, 500, 1000];
+// heldDays: sending days with a RED or YELLOW rating, which climb nothing. quality: the last real rating, so a restart keeps a hold.
 const W = Object.assign(
-  { enabled: true, days: [] },              // ISO dates on which at least one message was accepted
+  { enabled: true, days: [], heldDays: [], quality: null },   // days: ISO dates on which at least one message was accepted
   readJSON(FILES.warmup, {})
 );
+const HELD_RATINGS = ['RED', 'YELLOW'];
 
 const saveWarmup = () => writeJSON(FILES.warmup, W);
 
@@ -24,10 +26,12 @@ const saveWarmup = () => writeJSON(FILES.warmup, W);
 // Unclamped because the value past the last rung is the only thing that can tell
 // "the top rung, today" from "the ladder is behind us" — graduated() below reads
 // it, and clamping first is what made those two indistinguishable.
+// Only days sent on while the rating held up count: counting every day put a number RED all week on 20, 20, 50, 100.
 function rawStep() {
   const i = W.days.indexOf(todayKey());
-  let step = i >= 0 ? i : W.days.length;
-  if (step > 0 && ['RED', 'YELLOW'].includes(S.quality)) step -= 1;
+  const held = new Set(W.heldDays || []);
+  let step = (i >= 0 ? W.days.slice(0, i) : W.days).filter(d => !held.has(d)).length;
+  if (step > 0 && HELD_RATINGS.includes(S.quality)) step -= 1;
   return step;
 }
 
@@ -44,8 +48,15 @@ const QUALITY_RATINGS = ['GREEN', 'YELLOW', 'RED'];
 function adoptQuality(rating) {
   if (!QUALITY_RATINGS.includes(rating) || S.quality === rating) return false;
   S.quality = rating;
+  W.quality = rating; saveWarmup();   // a restart must not forget a RED and lift the hold
   return true;
 }
+
+// The last real rating, restored at boot; a live answer replaces it through adoptQuality.
+function loadQuality() {
+  if (QUALITY_RATINGS.includes(W.quality) && !QUALITY_RATINGS.includes(S.quality)) S.quality = W.quality;
+}
+loadQuality();
 
 // ── The end of the ladder ──────────────────────────────────────────────────────
 // The plan is a warm-UP, not a permanent ceiling. Its job is to prove a new
@@ -75,8 +86,10 @@ function adoptQuality(rating) {
 // first message has gone out yet, because a day already sent on keeps its own
 // index. So the top rung holds for its whole day, and only the day AFTER it is
 // off the ladder.
+// A number that has ever been held graduates only on a rating someone actually read: unknown is not GREEN.
 function graduated() {
-  return rawStep() >= WARMUP_PLAN.length && !['RED', 'YELLOW'].includes(S.quality);
+  if (W.heldDays?.length && !QUALITY_RATINGS.includes(S.quality)) return false;
+  return rawStep() >= WARMUP_PLAN.length && !HELD_RATINGS.includes(S.quality);
 }
 
 // null means "no warm-up ceiling" — switched off, or the ladder is finished.
@@ -163,10 +176,17 @@ function reconcileWarmupDays() {
   return { added, days: W.days.length };
 }
 
+// Called on every accepted send, so a rating that slips after the day's first send still marks the day held.
 function markWarmupDay() {
   const today = todayKey();
-  if (W.days.includes(today)) return;
+  const held = HELD_RATINGS.includes(S.quality);
+  W.heldDays ??= [];
+  if (W.days.includes(today)) {
+    if (held && !W.heldDays.includes(today)) { W.heldDays.push(today); saveWarmup(); }
+    return;
+  }
   W.days.push(today);
+  if (held) W.heldDays.push(today);
   saveWarmup();
   const cap = warmupCap();
   // capWindow() says which window this cap is actually being counted over —
@@ -175,9 +195,9 @@ function markWarmupDay() {
   // and saying "any 24 hours" there names a window nothing is counting.
   log('info', cap === null
     ? `Warm-up complete after ${W.days.length} sending days — the ceiling is now your own cap and Meta's tier`
-    : `Warm-up — day ${W.days.length}: at most ${cap} people ${capWindow() === 'day' ? 'today' : 'in any 24 hours'}`);
+    : `Warm-up — day ${W.days.length}: at most ${cap} people ${capWindow() === 'day' ? 'today' : 'in any 24 hours'}${held ? ` — held there while quality is ${S.quality}` : ''}`);
 }
 
 module.exports = { W, WARMUP_PLAN, saveWarmup, warmupStep, warmupCap, effectiveCap,
                    markWarmupDay, graduated, dailyCount, capWindow, capCount, warmupDay,
-                   QUALITY_RATINGS, adoptQuality, reconcileWarmupDays };
+                   QUALITY_RATINGS, adoptQuality, loadQuality, reconcileWarmupDays };

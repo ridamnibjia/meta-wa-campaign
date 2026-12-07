@@ -1194,6 +1194,7 @@ function resumeIfInterrupted({ graceMs = RESUME_GRACE_MS } = {}) {
     // queue.
     const untouched = () => S.phase === 'paused' && S.pauseReason === graceReason && !flags.running;
     if (!untouched()) return;
+    await refreshQuality();   // the rating may have changed while the server was down, and it sets today's rung
     // A header file lost while the server was down parks the run here, with Resume, instead of in the first contact's send.
     const fault = await headerPreflight();
     if (!untouched()) return;
