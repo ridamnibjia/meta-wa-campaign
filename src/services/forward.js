@@ -350,8 +350,8 @@ async function forwardMediaNow(m, msg, head, lastTry) {
   if (!desc.id) return note('WhatsApp sent no file with it');
 
   const got = await saveInbound(desc.id, { provisional: true });
-  // Not `already`: bytes an operator's Preview or Save put on disk are theirs.
-  if (got.ok && !got.already && !got.promoted) fetchedHere.add(desc.id);
+  // Not `already` or `restored`: bytes an operator's Preview or Save put on disk are theirs, even re-fetched.
+  if (got.ok && !got.already && !got.promoted && !got.restored) fetchedHere.add(desc.id);
   if (!got.ok) {
     if (/not configured/i.test(got.error || '')) return { ok: false, stop: true, error: got.error };
     if (FILE_GONE.test(got.error || '') || lastTry) return note(String(got.error).replace(/\.$/, ''));

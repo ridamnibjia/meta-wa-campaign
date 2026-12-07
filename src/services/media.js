@@ -590,6 +590,8 @@ const setInboundVerdict = db.prepare(
 // hand the next preview a row that already looks decided.
 const clearInboundFile = db.prepare('UPDATE media SET path = NULL, provisional = 0 WHERE media_id = ?');
 const setKept          = db.prepare('UPDATE media SET provisional = 0 WHERE media_id = ?');
+// Guarded on the path it saw, so a fetch that already healed the row is never undone.
+const forgetMissing    = db.prepare('UPDATE media SET path = NULL, provisional = 0 WHERE media_id = ? AND path = ?');
 
 // Every row sharing these bytes is the same malware, so they are condemned
 // together. Clearing only the row that happened to be requested would leave a
@@ -613,6 +615,8 @@ const pathIsShared = row => !!row.path && siblingCount.get(row.path, row.media_i
 // Same rule as assetPath: the row stores a bare filename so WA_MEDIA_DIR can
 // move the whole store without rewriting a single row.
 const inboundPath = row => path.join(MEDIA_DIR, row.path);
+// Bytes really here: a path column is a claim, and a restore or a hand delete can leave it pointing at nothing (B15).
+const inboundOnDisk = row => !!row?.path && insideDir(MEDIA_DIR, inboundPath(row)) && fs.existsSync(inboundPath(row));
 
 // The ONE place inbound bytes are unlinked. Three callers now want to delete a
 // file — the 90-day sweep, the preview sweep, and an operator clicking Discard
@@ -745,8 +749,16 @@ async function saveInbound(mediaId, opts = {}) {
 }
 
 async function saveInboundNow(mediaId, { provisional = false } = {}) {
-  const row = getInbound(mediaId);
+  let row = getInbound(mediaId);
   if (!row) return { ok: false, error: `No inbound media found for ${mediaId}` };
+  // The row says saved but the bytes are gone: fetch again, and a file the operator kept stays kept (B15).
+  let wasKept = false, restored = false;
+  if (row.path && !inboundOnDisk(row)) {
+    wasKept = !row.provisional; restored = true;
+    forgetMissing.run(row.media_id, row.path);
+    log('warn', `The saved file from message ${row.wamid} was missing from disk — fetching it again from WhatsApp`);
+    row = getInbound(mediaId);
+  }
   // Already here. A Preview on a kept file must not demote it back to
   // provisional and put a 24-hour clock on something an operator kept on
   // purpose, so this returns the row as it stands rather than re-stamping it.
@@ -863,13 +875,13 @@ async function saveInboundNow(mediaId, { provisional = false } = {}) {
     // readable by every other account on it.
     fs.writeFileSync(path.join(MEDIA_DIR, name), buf, { mode: 0o600 });
     const wrote = setInboundFile.run(name, Date.now(), verdict.tier, verdict.reason, verdict.sniffed,
-      scan.status, scan.signature, Date.now(), provisional ? 1 : 0, row.media_id).changes;
+      scan.status, scan.signature, Date.now(), provisional && !wasKept ? 1 : 0, row.media_id).changes;
     // Same bytes, same sha-named file: another writer got there first, and its row (kept or not) stands.
     if (!wrote) return { ok: true, media: getInbound(mediaId), already: true };
 
     log('info', `${provisional ? 'Fetched' : 'Saved'} inbound ${row.mime_type || 'file'} from message ${row.wamid}`
               + ` — risk ${verdict.tier}, scan ${scan.status}${provisional ? ', not kept' : ''}`);
-    return { ok: true, media: getInbound(mediaId), risk: verdict.tier, provisional: !!provisional };
+    return { ok: true, media: getInbound(mediaId), risk: verdict.tier, provisional: provisional && !wasKept, ...(restored ? { restored } : {}) };
   } catch (e) {
     return { ok: false, error: `Could not reach graph.facebook.com: ${e.message}` };
   }
@@ -960,5 +972,5 @@ module.exports = {
   holdAsset, isHeld, busyNow, SIBLING_SQL,
   ensureHandle, ensureMediaId, headerComponent,
   INBOUND_TTL_MS, getInbound, inboundPath, inboundExpired, saveInbound, rescanIfNeeded,
-  pathIsShared, clearInboundFile, dropBytes, keepInbound, discardInbound, sha256Hex, insideDir,
+  pathIsShared, clearInboundFile, dropBytes, inboundOnDisk, keepInbound, discardInbound, sha256Hex, insideDir,
 };

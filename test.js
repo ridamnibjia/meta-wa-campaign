@@ -9139,6 +9139,32 @@ console.log('\ninbound media — save, serve, expire');
       assert.ok(fsm.existsSync(inboundPath(row)));
     });
 
+    testAsync('B15: a kept file whose bytes vanished reads as not saved, and Save fetches it again still kept', async () => {
+      const bytes = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from(`b15-${Date.now()}`)]);
+      const id = seedInbound({ bytes });
+      await withoutScanner(() => withToken(() => withMeta(metaOk(bytes), () => saveInbound(id))));
+      fsm.unlinkSync(inboundPath(getInbound(id)));
+      const shown = inboxThread('910000000001').messages.find(m => m.id === id).media;
+      assert.equal(shown.saved, false, 'a file missing from disk must offer Save, not a broken preview');
+      let fetched = 0;
+      const r = await withoutScanner(() => withToken(() => withMeta((url, o) => { fetched++; return metaOk(bytes)(url, o); }, () => saveInbound(id))));
+      assert.equal(r.ok, true, r.error);
+      assert.ok(fetched > 0, 'the bytes must be fetched again from WhatsApp, not reported as already here');
+      const row = getInbound(id);
+      assert.ok(fsm.existsSync(inboundPath(row)), 'the file is back on disk');
+      assert.equal(row.provisional, 0, 'a file the operator kept stays kept after the re-fetch');
+    });
+
+    testAsync('B15: a Preview of a kept file whose bytes vanished does not demote it to the 24-hour clock', async () => {
+      const bytes = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from(`b15p-${Date.now()}`)]);
+      const id = seedInbound({ bytes });
+      await withoutScanner(() => withToken(() => withMeta(metaOk(bytes), () => saveInbound(id))));
+      fsm.unlinkSync(inboundPath(getInbound(id)));
+      const r = await withoutScanner(() => withToken(() => withMeta(metaOk(bytes), () => saveInbound(id, { provisional: true }))));
+      assert.equal(r.ok, true, r.error);
+      assert.equal(getInbound(id).provisional, 0, 'kept was the operator\'s decision; a missing file does not undo it');
+    });
+
     testAsync('a saved file is readable only by this process', async () => {
       const bytes = Buffer.from(`m${Date.now()}`);
       const id = seedInbound({ bytes });

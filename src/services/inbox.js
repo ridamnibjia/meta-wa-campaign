@@ -5,7 +5,7 @@ const { log, emit } = require('../state');
 const { personKey, isBsuid, canonicalPhone, displayId, addressee } = require('../lib/phone');
 const { graphSend } = require('./graph');
 const { explainError } = require('../lib/errors');
-const { INBOUND_TTL_MS, getAsset, ensureMediaId, holdAsset } = require('./media');
+const { INBOUND_TTL_MS, getAsset, ensureMediaId, holdAsset, inboundOnDisk } = require('./media');
 const { recordOutbound } = require('./messages');
 const { effectiveRisk } = require('../lib/filerisk');
 
@@ -499,7 +499,8 @@ const decodeCursor = c => {
 // days after the message, so the deadline is a property of a timestamp we
 // already have — the UI needs it to render "gone" instead of a Save button that
 // can only fail.
-const toEntry = (r, now = Date.now()) => ({
+const toEntry = (r, now = Date.now()) => entryOf(r, now, r.media_id ? inboundOnDisk(r) : false);
+const entryOf = (r, now, onDisk) => ({
   id: r.wamid, dir: r.dir, type: r.type, text: r.body ?? '', at: r.at, status: r.status,
   // No `error` key on purpose. error_code is only ever written by markFailed,
   // which also sets status='failed' — and VISIBLE excludes those rows from the
@@ -522,11 +523,11 @@ const toEntry = (r, now = Date.now()) => ({
     mime:     r.mime_type,
     filename: r.filename,
     size:     r.file_size,
-    saved:    !!r.path,
+    saved:    onDisk,
     // Here to be looked at, not to be kept. The UI needs the difference so it
     // can offer Keep and Discard instead of pretending the decision is made.
-    provisional: !!r.path && !!r.provisional,
-    expired:  !r.path && (now - r.at) > INBOUND_TTL_MS,
+    provisional: onDisk && !!r.provisional,
+    expired:  !onDisk && (now - r.at) > INBOUND_TTL_MS,
     // A verdict is only meaningful once there are bytes to have a verdict
     // about. Reporting a tier for an unsaved row would put a red warning on a
     // file nothing has looked at.
@@ -534,9 +535,9 @@ const toEntry = (r, now = Date.now()) => ({
     // effectiveRisk, not the raw column: it is the same function the serve
     // route decides with, so the UI never renders an <img> for something the
     // server has already decided to hand back as a download.
-    risk:          r.path ? effectiveRisk(r.risk, r.scan_status) : null,
-    riskReason:    r.path ? r.risk_reason : null,
-    scanStatus:    r.path ? (r.scan_status || 'skipped') : null,
+    risk:          onDisk ? effectiveRisk(r.risk, r.scan_status) : null,
+    riskReason:    onDisk ? r.risk_reason : null,
+    scanStatus:    onDisk ? (r.scan_status || 'skipped') : null,
     scanSignature: r.scan_signature || null,
   } : null,
 });
