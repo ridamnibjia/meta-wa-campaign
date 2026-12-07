@@ -11,7 +11,7 @@ const { recordOutbound, funnelForRun, startRun, buildRun, nextPending,
         requeueFailedRecipient, recipientFor, runExists, discardUnstartedRun, runStopped,
         nextRetryForRun, progressForRun, senderThrottleUntil, slotFreesAt,
         finishEstimate, runLabelOf, runParams, setRunParams, callbackTag, claimHeldFor } = require('./messages');
-const { paramsFor, renderBody } = require('./templates');
+const { paramsFor, extraComponents, renderBody } = require('./templates');
 const { explainError, skipDisposition, haltsCampaign, disableReasonFor, requestNeverSent, retryAfterMs,
         BREAKER_RUN, tripsBreaker, META_ERRORS,
         RETRY_BACKOFF_MS, RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition } = require('../lib/errors');
@@ -113,14 +113,25 @@ const buildParams = (contact, values = S.config.paramValues) => paramsFor(values
 // A slot is unusable if it is a fixed value nobody filled in — sending would put
 // the literal fallback "there" where a price was meant to go.
 function missingParams() {
-  return (S.config.paramValues || [])
+  return paramSet().body
     .map((p, i) => (p.source === 'fixed' && !String(p.value || '').trim() ? i + 1 : 0))
     .filter(Boolean);
 }
+// The header and link slots left blank, by the label the dashboard shows them under.
+const missingExtras = () => paramSet().extra
+  .filter(e => e.source === 'fixed' && !String(e.value || '').trim())
+  .map(e => (S.config.extraSlots || []).find(x => x.key === e.key)?.label || e.key);
 
-// Everything a send fills in, as the run stores it.
-const paramSet = () => ({ body: S.config.paramValues || [] });
-const slotWords = set => (set?.body || []).map((p, i) => `{{${i + 1}}} ${p.source === 'fixed' ? `"${p.value}"` : `<${p.source}>`}`).join(', ') || 'none';
+// Everything a send fills in, as the run stores it: body slots, then the header and link slots by key.
+function paramSet() {
+  const v = S.config.paramValues || [];
+  const n = Math.min(S.config.paramCount ?? v.length, v.length);
+  return { body: v.slice(0, n),
+           extra: (S.config.extraSlots || []).map((x, k) => ({ key: x.key, ...(v[n + k] || { source: 'fixed', value: '' }) })) };
+}
+const slotWord = p => (p.source === 'fixed' ? `"${p.value}"` : `<${p.source}>`);
+const slotWords = set => [...(set?.body || []).map((p, i) => `{{${i + 1}}} ${slotWord(p)}`),
+                          ...(set?.extra || []).map(e => `${e.key} ${slotWord(e)}`)].join(', ') || 'none';
 
 // Stamps today's values onto the run; a change to a run that already sent is logged before → after.
 function snapshotRunParams(runId, was = runParams(runId)) {
@@ -191,6 +202,10 @@ async function sendTemplate(contact, { set = paramSet(), tag = null } = {}) {
     const components = [];
     if (header)        components.push(header);
     if (params.length) components.push({ type: 'body', parameters: params });
+    // A TEXT header's {{1}} goes before the body, link suffixes after it — Meta's component order.
+    const extras = extraComponents(set.extra, contact);
+    components.unshift(...extras.filter(x => x.type === 'header'));
+    components.push(...extras.filter(x => x.type === 'button'));
     if (components.length) body.template.components = components;
 
     // A timeout of its own: with no signal a wedged connection held the loop, and Stop, for minutes per contact.
@@ -1167,7 +1182,7 @@ function stageRun(contacts, label = S.config.templateName) {
 }
 
 module.exports = {
-  CONTACT_FIELDS, buildParams, missingParams, paramSet, snapshotRunParams, sendTemplate, stageRun, suppressIfPermanent,
+  CONTACT_FIELDS, buildParams, missingParams, missingExtras, paramSet, snapshotRunParams, sendTemplate, stageRun, suppressIfPermanent,
   startLoop, saveCampaign, saveCampaignNow, clearCampaignFile, loadCampaign, resumeIfInterrupted,
   campaignActive, campaignBlocker, scheduleRetry, handleDeliveryFailure, RETRY_BACKOFF_MS,
   RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition,

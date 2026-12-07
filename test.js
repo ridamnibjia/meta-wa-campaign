@@ -806,17 +806,16 @@ console.log('\ntemplate routes — identity locked mid-campaign');
     }
   });
 
-  // /template/create adopts a successful submission by writing S.config
-  // directly rather than calling adoptTemplate (its row is Meta's own reply,
-  // not a fetched list to select from) — so the named-variable check has to
-  // be asked here too, or a template composed with {{first_name}} would read
-  // as sendable until the next unrelated re-validation happened to catch it.
-  testAsync('POST /api/template/create sets templateUnsupported for a named-variable body it still adopts', async () => {
-    const savedToken = CFG.accessToken, savedWaba = CFG.wabaId, savedUnsupported = S.config.templateUnsupported;
+  // The composer must not create what the send path cannot fill: a named variable is
+  // refused before anything is submitted, rather than approved and then refused at Start.
+  testAsync('POST /api/template/create refuses a named-variable body before submitting it', async () => {
+    const savedToken = CFG.accessToken, savedWaba = CFG.wabaId;
     CFG.accessToken = 'test-token'; CFG.wabaId = 'test-waba-named';
     const real = global.fetch;
+    let submitted = 0;
     global.fetch = async (url, opts) => {
       if (String(url).startsWith('http://127.0.0.1')) return real(url, opts);
+      submitted++;
       return { ok: true, status: 200, json: async () => ({ id: 'meta-tpl-named', status: 'PENDING' }) };
     };
     const s = await startTemplateServer();
@@ -826,12 +825,12 @@ console.log('\ntemplate routes — identity locked mid-campaign');
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ displayName: 'Named Var', bodyText: 'Hi {{first_name}}, welcome.' }),
       })).json();
-      assert.equal(r.ok, true, 'Meta accepts named variables — this app only cannot fill them later');
-      assert.match(S.config.templateUnsupported, /named variables/,
-        'adopting outside adoptTemplate must not skip the same unsupported check');
+      assert.equal(r.ok, false, 'a template nobody here can fill must not reach Meta\'s review');
+      assert.ok((r.errors || [r.error]).some(e => /numbered variables/.test(e)), 'and the refusal names the fix');
+      assert.equal(submitted, 0);
     } finally {
       global.fetch = real; s.close();
-      CFG.accessToken = savedToken; CFG.wabaId = savedWaba; S.config.templateUnsupported = savedUnsupported;
+      CFG.accessToken = savedToken; CFG.wabaId = savedWaba;
     }
   });
 }
@@ -11059,6 +11058,79 @@ console.log('\nsend pipeline — params, ambiguous sends, account faults, test s
       Object.assign(M.S, { currentRunId: saved.run, phase: saved.phase, pauseReason: saved.reason });
       M.flags.pauseFlag = saved.pf;
     }
+  });
+
+  // ── A4 / B7: a template is sendable only if every part of it can be filled ────
+  const tmplOf = components => ({ name: 'promo_x', status: 'APPROVED', category: 'MARKETING', language: 'en', components });
+  const BODY = { type: 'BODY', text: 'Hi {{1}}, new prices are in.' };
+
+  test('a TEXT header {{1}} and a dynamic link become slots of their own, in send order', () => {
+    const t = M.shapeTemplate(tmplOf([
+      { type: 'HEADER', format: 'TEXT', text: 'Offer for {{1}}' }, BODY,
+      { type: 'BUTTONS', buttons: [{ type: 'QUICK_REPLY', text: 'Stop promotions' },
+                                   { type: 'URL', text: 'Shop now', url: 'https://shop.example/p/{{1}}' },
+                                   { type: 'URL', text: 'Site', url: 'https://shop.example/' }] },
+    ]));
+    assert.deepEqual(t.extraSlots.map(x => x.key), ['header', 'button:1'],
+      'Meta wants the header value and the link suffix as their own components, or it refuses the send (132000)');
+    assert.ok(t.extraSlots.every(x => x.label), 'each slot carries the words the dashboard shows for it');
+    assert.equal(t.unsupported, null);
+    assert.deepEqual(M.shapeTemplate(tmplOf([BODY])).extraSlots, []);
+  });
+
+  test('a part this app cannot fill marks the whole template unsupported, with a sentence', () => {
+    for (const [what, comps] of [
+      ['a location header', [{ type: 'HEADER', format: 'LOCATION' }, BODY]],
+      ['a copy-code button', [BODY, { type: 'BUTTONS', buttons: [{ type: 'COPY_CODE', example: 'SAVE10' }] }]],
+      ['a flow button', [BODY, { type: 'BUTTONS', buttons: [{ type: 'FLOW', text: 'Book' }] }]],
+      ['a catalog button', [BODY, { type: 'BUTTONS', buttons: [{ type: 'CATALOG', text: 'View' }] }]],
+      ['a carousel', [BODY, { type: 'CAROUSEL', cards: [] }]],
+    ]) {
+      const t = M.shapeTemplate(tmplOf(comps));
+      assert.ok(t.unsupported, `${what}: sending it would fail for every contact`);
+      assert.match(t.unsupported, /pick|choose/i, `${what}: the sentence names the way out`);
+    }
+  });
+
+  testAsync('adopting such a template sizes the slots and refuses what it cannot fill', async () => {
+    const saved = { ...M.S.config };
+    try {
+      M.adoptTemplate('promo_x', { templates: [M.shapeTemplate(tmplOf([
+        { type: 'HEADER', format: 'TEXT', text: 'Offer for {{1}}' }, BODY,
+        { type: 'BUTTONS', buttons: [{ type: 'URL', text: 'Shop now', url: 'https://shop.example/p/{{1}}' }] }]))] }, 'en');
+      assert.equal(M.S.config.paramCount, 1);
+      assert.equal(M.S.config.paramValues.length, 3, 'one body slot, the header, the link');
+      assert.deepEqual(M.S.config.extraSlots.map(x => x.key), ['header', 'button:0']);
+      assert.equal(M.S.config.templateUnsupported, null);
+      assert.ok(M.missingExtras().length === 2, 'blank extras are named before Start, never sent as "there"');
+      M.adoptTemplate('promo_x', { templates: [M.shapeTemplate(tmplOf([{ type: 'HEADER', format: 'LOCATION' }, BODY]))] }, 'en');
+      assert.ok(M.S.config.templateUnsupported, 'Start and test send refuse it by this field');
+    } finally { for (const k of Object.keys(M.S.config)) if (!(k in saved)) delete M.S.config[k]; Object.assign(M.S.config, saved); }
+  });
+
+  testAsync('the send carries the header value and the link suffix as Meta expects them', async () => {
+    const saved = { fetch: global.fetch, header: M.S.config.headerAssetId };
+    let body;
+    global.fetch = async (u, o) => { body = JSON.parse(o.body); return graphOk('wamid.extra.1'); };
+    M.S.config.headerAssetId = null;
+    try {
+      await M.sendTemplate({ name: 'Asha', dialStr: '919000044401' }, { set: {
+        body: [{ source: 'name', value: '' }],
+        extra: [{ key: 'header', source: 'name', value: '' }, { key: 'button:1', source: 'fixed', value: 'spring sale/48' }] } });
+      const comps = body.template.components;
+      assert.deepEqual(comps[0], { type: 'header', parameters: [{ type: 'text', text: 'Asha' }] });
+      assert.equal(comps[1].type, 'body');
+      assert.deepEqual(comps[2], { type: 'button', sub_type: 'url', index: '1',
+        parameters: [{ type: 'text', text: 'spring%20sale/48' }] }, 'the suffix is URL-safe, and the index is the button\'s own position');
+    } finally { global.fetch = saved.fetch; M.S.config.headerAssetId = saved.header; }
+  });
+
+  test('the composer refuses what the send path cannot fill', () => {
+    const base = { displayName: 'Promo', bodyText: 'Hello {{1}} there', sampleValues: ['Asha'], category: 'MARKETING' };
+    assert.ok(M.validateTemplateInput({ ...base, bodyText: 'Hello {{first_name}} there' }).some(e => /named/i.test(e)),
+      'a named variable would be approved and then refused at Start');
+    assert.ok(M.validateTemplateInput({ ...base, buttons: [{ type: 'URL', text: 'Shop', url: 'https://shop.example/{{1}}' }] })
+      .some(e => /link|URL/i.test(e) && /variable/i.test(e)), 'a dynamic link needs a sample this composer cannot submit');
   });
 }
 

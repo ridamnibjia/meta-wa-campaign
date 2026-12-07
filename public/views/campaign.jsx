@@ -448,7 +448,7 @@ function Campaign() {
   const {
     ss, contacts, setContacts, templates, picked, setPicked, pickedLang, setPickedLang,
     tmplLockMsg, params, setParams, paramsError,
-    tmplErr, active, vars, flushParams, loadTemplates, uploadCSV, logs, setLogs,
+    tmplErr, active, vars, extras, flushParams, loadTemplates, uploadCSV, logs, setLogs,
     failLog, setFailLog,
   } = useApp();
 
@@ -528,7 +528,8 @@ function Campaign() {
   // Unfilled fixed slots stay visible as {{n}} in the preview rather than
   // borrowing the sample name — otherwise a blank price reads as a real one.
   const previewValues = vars.map((n, i) => params[i]?.source === 'fixed' ? (params[i].value || `{{${n}}}`) : sampleName);
-  const unfilled = vars.filter((n, i) => params[i]?.source === 'fixed' && !params[i].value.trim());
+  const unfilled = vars.filter((n, i) => params[i]?.source === 'fixed' && !params[i].value.trim()).map(n => `{{${n}}}`)
+    .concat(extras.filter((x, k) => { const p = params[vars.length + k]; return !p || (p.source === 'fixed' && !p.value.trim()); }).map(x => x.label));
   // A media template with no file chosen would send a header component with no
   // media id, which Meta rejects per contact. Block the start instead.
   const needsAttachment = ['IMAGE', 'VIDEO', 'DOCUMENT'].includes(ss.config?.headerFormat)
@@ -546,7 +547,7 @@ function Campaign() {
     !active            ? 'Pick or write a message template' :
     active.status === 'PENDING' ? 'Meta is still reviewing this template — checking every 15s' :
     !approved          ? `That template is ${active.status} — pick an approved one or write a new one` :
-    unfilled.length    ? `Fill in ${unfilled.map(n => `{{${n}}}`).join(', ')} above` :
+    unfilled.length    ? `Fill in ${unfilled.join(', ')} above` :
     needsAttachment    ? 'This template has a media header — choose the file to send' :
     // The same rule the server enforces in campaignBlocker(), said earlier. The
     // server is the one that counts: a second tab could otherwise start a
@@ -909,7 +910,7 @@ function Campaign() {
               )}
               {active?.rejectedReason && <Alert variant="destructive" title="Rejected by Meta">{active.rejectedReason}</Alert>}
 
-              {vars.length > 0 && (
+              {vars.length + extras.length > 0 && (
                 <div className="space-y-2">
                   <Label>Variables</Label>
                   {!slotsOpen && (
@@ -930,6 +931,22 @@ function Campaign() {
                         onChange={e => setParams(p => p.map((x, j) => j === i ? { ...x, value: e.target.value } : x))} />
                     </div>
                   ))}
+                  {extras.map((x, k) => { const i = vars.length + k; return (
+                    <div key={x.key} className="space-y-1">
+                      <p className="text-[11px] text-muted-foreground">{x.label}</p>
+                      <div className="flex items-center gap-2">
+                        <Select className="w-32 shrink-0" value={params[i]?.source || 'fixed'} disabled={!slotsOpen}
+                          onChange={e => setParams(p => p.map((y, j) => j === i ? { ...y, source: e.target.value, value: '' } : y))}>
+                          <option value="name">Contact name</option>
+                          <option value="fixed">Fixed value</option>
+                        </Select>
+                        <Input className="flex-1" disabled={!slotsOpen || params[i]?.source !== 'fixed'}
+                          placeholder={x.key === 'header' ? 'e.g. Diwali offer' : 'e.g. diwali-sale'}
+                          value={params[i]?.source === 'fixed' ? (params[i]?.value || '') : 'from the CSV'}
+                          onChange={e => setParams(p => p.map((y, j) => j === i ? { ...y, value: e.target.value } : y))} />
+                      </div>
+                    </div>
+                  ); })}
                 </div>
               )}
 

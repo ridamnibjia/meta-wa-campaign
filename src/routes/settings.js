@@ -212,7 +212,7 @@ router.post('/params', (req, res) => {
   }
   const was = runParams(S.currentRunId) ?? paramSet();
 
-  S.config.paramValues = Array.from({ length: S.config.paramCount || 0 }, (_, i) => {
+  S.config.paramValues = Array.from({ length: (S.config.paramCount || 0) + (S.config.extraSlots || []).length }, (_, i) => {
     const p = incoming[i] || {};
     const source = CONTACT_FIELDS.includes(p.source) ? p.source : 'fixed';
     return { source, value: source === 'fixed' ? String(p.value ?? '').slice(0, LIMITS.paramValue) : '' };

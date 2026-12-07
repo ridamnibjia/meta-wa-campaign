@@ -15,7 +15,7 @@ const { getAsset } = require('../services/media');
 const { skipDisposition, explainError, retryPosition, retryReason, retryExplanation } = require('../lib/errors');
 const { istDateTime } = require('../lib/schedule');
 const {
-  sendTemplate, missingParams, startLoop, saveCampaignNow, clearCampaignFile,
+  sendTemplate, missingParams, missingExtras, startLoop, saveCampaignNow, clearCampaignFile,
   campaignBlocker, campaignActive, suppressIfPermanent, USER_PAUSE,
   handleDeliveryFailure, snapshotRunParams,
 } = require('../services/campaign');
@@ -48,6 +48,9 @@ router.post('/test-send', async (req, res) => {
   if (['IMAGE', 'VIDEO', 'DOCUMENT'].includes(S.config.headerFormat) && !S.config.headerAssetId) {
     return res.json({ ok: false, error: 'This template has a media header — choose the file to send in step 2, then test again.' });
   }
+  // A blank link suffix or header would go out as the fallback word "there".
+  const blank = [...missingParams().map(n => `{{${n}}}`), ...missingExtras()];
+  if (blank.length) return res.json({ ok: false, error: `Fill in a value for ${blank.join(', ')} before sending` });
 
   const results = [];
   for (const n of raw) {
@@ -165,9 +168,9 @@ router.post('/start', async (req, res) => {
   // adoptTemplate just resized the slots from Meta's current copy of the body,
   // so an empty one here means the template really does have a variable nobody
   // filled in — not a stale count from a previously selected template.
-  const missing = missingParams();
+  const missing = [...missingParams().map(n => `{{${n}}}`), ...missingExtras()];
   if (missing.length) {
-    return res.json({ ok: false, error: `Fill in a value for ${missing.map(n => `{{${n}}}`).join(', ')} before sending` });
+    return res.json({ ok: false, error: `Fill in a value for ${missing.join(', ')} before sending` });
   }
 
   // Quality gates the warm-up climb, so read it fresh rather than trusting a

@@ -271,6 +271,9 @@ function App() {
     const found = [...String(active?.bodyText || '').matchAll(/\{\{\s*(\d+)\s*\}\}/g)].map(m => Number(m[1]));
     return [...new Set(found)].sort((a, b) => a - b);
   }, [active?.bodyText]);
+  // The header {{1}} and link suffixes, as the server shaped them; they follow the body slots in one list.
+  const extras = useMemo(() => active?.extraSlots || [], [active?.extraSlots]);
+  const slotCount = vars.length + extras.length;
 
   // Edits are versioned: dirty while the newest edit is not yet confirmed by the server.
   const editVer = useRef(0), ackVer = useRef(0);
@@ -282,9 +285,9 @@ function App() {
 
   // Seeded from the server, so opening the dashboard shows (and never overwrites) what a campaign sends.
   useEffect(() => {
-    setParamsRaw(prev => slotsToShow({ count: vars.length, server: serverRef.current, local: prev,
+    setParamsRaw(prev => slotsToShow({ count: slotCount, server: serverRef.current, local: prev,
                                        dirty: editVer.current > ackVer.current }));
-  }, [vars, serverSlots]);
+  }, [slotCount, serverSlots]);
 
   const saveParams = useCallback(async (ver, values) => {
     const r = await api.post('/api/params', { paramValues: values }).catch(() => ({ ok: false, error: 'Network error — the values were not saved' }));
@@ -292,22 +295,22 @@ function App() {
     // Refused (a live campaign): drop the local edit and show what is really being sent.
     ackVer.current = editVer.current;
     setParamsError(r.error);
-    setParamsRaw(resizeSlots(serverRef.current, vars.length));
+    setParamsRaw(resizeSlots(serverRef.current, slotCount));
     return r;
-  }, [vars.length]);
+  }, [slotCount]);
 
   // Debounced, and only after a real edit.
   useEffect(() => {
-    if (!shouldAutosave({ dirty: editVer.current > ackVer.current, count: vars.length, authed: session.authed })) return;
+    if (!shouldAutosave({ dirty: editVer.current > ackVer.current, count: slotCount, authed: session.authed })) return;
     const ver = editVer.current;
     const id = setTimeout(() => saveParams(ver, params), 400);
     return () => clearTimeout(id);
-  }, [params, vars.length, session.authed, saveParams]);
+  }, [params, slotCount, session.authed, saveParams]);
 
   // Send/Start may land before the debounce: push an unsaved edit first, and nothing otherwise.
   const flushParams = useCallback(
-    () => (editVer.current > ackVer.current && vars.length ? saveParams(editVer.current, params) : Promise.resolve({ ok: true })),
-    [vars.length, params, saveParams]);
+    () => (editVer.current > ackVer.current && slotCount ? saveParams(editVer.current, params) : Promise.resolve({ ok: true })),
+    [slotCount, params, saveParams]);
 
   const loadTemplates = useCallback(async (preferName, preferLang) => {
     const r = await api.get('/api/templates').catch(() => ({ error: 'Network error' }));
@@ -432,7 +435,7 @@ function App() {
     ss, account, contacts, setContacts, templates, setTemplates, picked, setPicked,
     pickedLang, setPickedLang, tmplLockMsg,
     params, setParams, paramsError, tmplErr, logs, setLogs, failLog, setFailLog,
-    threads, setThreads, active, vars, flushParams, loadTemplates, loadInbox, uploadCSV,
+    threads, setThreads, active, vars, extras, flushParams, loadTemplates, loadInbox, uploadCSV,
   };
 
   if (!session.checked) {
