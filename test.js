@@ -9575,12 +9575,14 @@ console.log('\na Reset that lands mid-send');
   testAsync('a test send whose failure beats its response still switches the dead number off', async () => {
     const { processEnvelope } = require('./src/services/ingest');
     const saved = { token: CFGr.accessToken, phone: CFGr.phoneNumberId, waba: CFGr.wabaId,
-                    fetch: global.fetch, config: { ...S.config }, days: [...W.days], phase: S.phase };
+                    fetch: global.fetch, config: { ...S.config }, days: [...W.days], phase: S.phase, warm: W.enabled };
     const hadW = fsr.existsSync(FILESr.warmup);
     const prevW = hadW ? fsr.readFileSync(FILESr.warmup) : null;
 
     CFGr.accessToken = 't'; CFGr.phoneNumberId = 'p'; CFGr.wabaId = 'waba-test';
-    Object.assign(S.config, { templateName: 'race_check', headerAssetId: null, mmLite: false });
+    // No cap in force: a test send counts toward one now, and this test is about the race, not the cap.
+    Object.assign(S.config, { templateName: 'race_check', headerAssetId: null, mmLite: false, dailyCap: 0 });
+    W.enabled = false;
     S.phase = 'idle';
     // Already a sending day, so a successful send stamps nothing into warmup.json.
     if (!W.days.includes(todayKey())) W.days.push(todayKey());
@@ -9620,7 +9622,7 @@ console.log('\na Reset that lands mid-send');
       global.fetch = saved.fetch;
       CFGr.accessToken = saved.token; CFGr.phoneNumberId = saved.phone; CFGr.wabaId = saved.waba;
       Object.assign(S.config, saved.config);
-      W.days = saved.days; S.phase = saved.phase;
+      W.days = saved.days; S.phase = saved.phase; W.enabled = saved.warm;
       if (hadW) fsr.writeFileSync(FILESr.warmup, prevW); else fsr.rmSync(FILESr.warmup, { force: true });
     }
   });
@@ -10317,12 +10319,9 @@ console.log('\na Reset that lands mid-send');
     });
   });
 
-  // A test send is a template this number really sent, and reconcileWarmupDays
-  // already counts its day at the next boot. Only the loop marked the day live,
-  // so a day of test sends alone climbed no rung until a restart — and then the
-  // ceiling on screen moved with nothing sent in between. withLoop snapshots
-  // W.days and warmup.json, so marking the day here writes nothing that lasts.
-  testAsync('a test send counts as a sending day live, as it already does after a reboot', async () => {
+  // A9: a test send proves nothing about sending steadily to a list, so a day of test
+  // sends alone is not a warm-up day — neither live nor when the next boot reconciles.
+  testAsync('a day of test sends alone is not a warm-up sending day, live or after a reboot', async () => {
     await withLoop(async url => {
       if (String(url).includes('/message_templates')) return templateList('warm_day');
       if (String(url).endsWith('/messages')) return graphOk('wamid.warmday.1');
@@ -10334,8 +10333,14 @@ console.log('\na Reset that lands mid-send');
       W.days = W.days.filter(d => d !== todayKey());      // nothing has gone out today
       const r = await callRoute('post', '/test-send', { numbers: ['+919000033021'] });
       assert.equal(r.ok, true, 'the stubbed send was accepted');
-      assert.ok(W.days.includes(todayKey()),
-        'the day a template went out is a sending day, whichever button sent it');
+      assert.ok(!W.days.includes(todayKey()), 'testing the template on your own phone must not climb the ladder');
+      const ids = ['wamid.a9.test', 'wamid.a9.real'];
+      try {
+        h.M.recordOutbound({ wamid: ids[0], waId: '919000033022', at: Date.UTC(2001, 0, 1, 6), test: true });
+        h.M.recordOutbound({ wamid: ids[1], waId: '919000033022', at: Date.UTC(2001, 0, 2, 6) });
+        const days = h.M.sendingDays();
+        assert.ok(days.includes('2001-01-02') && !days.includes('2001-01-01'), 'and the boot-time reconcile does not count it either');
+      } finally { h.M.db.prepare('DELETE FROM messages WHERE wamid IN (?, ?)').run(...ids); }
     });
   });
 }
@@ -11186,6 +11191,46 @@ console.log('\nsend pipeline — params, ambiguous sends, account faults, test s
         d.close();
       }
     } finally { for (const f of [file, `${file}-wal`, `${file}-shm`]) fss.rmSync(f, { force: true }); }
+  });
+
+  // ── Test sends: inside the cap, and paced ─────────────────────────────────────
+  const approvedList = name => ({ ok: true, headers: new Map(), json: async () => ({ data: [{ name, status: 'APPROVED',
+    category: 'MARKETING', language: 'en', components: [{ type: 'BODY', text: 'Hello from us' }] }] }) });
+  const testSendStub = (name, counter) => async url => {
+    if (String(url).includes('/message_templates')) return approvedList(name);
+    if (String(url).endsWith('/messages')) { counter.n++; return graphOk(`wamid.ts.${name}.${counter.n}`); }
+    return { ok: true, headers: new Map(), json: async () => ({}) };
+  };
+
+  testAsync('a test send is refused once the cap in force is full, with the cap named', async () => {
+    const sent = { n: 0 };
+    await withLoop(testSendStub('cap_full', sent), async h => {
+      cfgS.wabaId = 'test-waba';
+      Object.assign(h.M.S.config, { templateName: 'cap_full', templateLanguage: 'en', dailyCap: 1, paramCount: 0, paramValues: [], extraSlots: [] });
+      h.M.recordOutbound({ wamid: 'wamid.capfull.0', waId: '919000044601', name: 'Asha', runId: null });
+      const r = await callRoute('post', '/test-send', { numbers: ['+919000044602'] });
+      assert.equal(r.ok, false, 'owner decision: a test send counts toward the cap, so it cannot go past it');
+      assert.match(r.error, /cap.*1/i, 'the sentence names the cap that said no');
+      assert.equal(sent.n, 0, 'nothing reached Meta');
+    });
+  });
+
+  testAsync('test sends are limited to 20 an hour, counted from the rows', async () => {
+    const sent = { n: 0 };
+    await withLoop(testSendStub('hourly', sent), async h => {
+      cfgS.wabaId = 'test-waba';
+      Object.assign(h.M.S.config, { templateName: 'hourly', templateLanguage: 'en', dailyCap: 0, paramCount: 0, paramValues: [], extraSlots: [] });
+      for (let i = 0; i < 20; i++) {
+        h.M.recordOutbound({ wamid: `wamid.hourly.${i}`, waId: '919000044610', name: 'Rahul', at: Date.now() - 50 * 60000 + i, test: true });
+      }
+      const r = await callRoute('post', '/test-send', { numbers: ['+919000044611'] });
+      assert.equal(r.ok, false, 'the test button must not become a second, unpaced campaign');
+      assert.match(r.error, /20 an hour.*allowed at/i, 'and it says when the next one is allowed');
+      assert.equal(sent.n, 0);
+      h.M.db.prepare("UPDATE messages SET at = at - 3600000 WHERE wamid LIKE 'wamid.hourly.%'").run();
+      const ok = await callRoute('post', '/test-send', { numbers: ['+919000044611'] });
+      assert.equal(ok.ok, true, 'an hour later the window has room again');
+    });
   });
 }
 

@@ -329,6 +329,8 @@ function openDb(file) {
   // Pointing an outbound send at it would put the operator's price list under
   // that sweep and delete it from disk with nothing anywhere to say why.
   addColumn(d, 'messages', 'asset_id', 'INTEGER REFERENCES media_assets(id)');
+  // 1 for a test send: it counts toward the cap, but a day of them is not a warm-up sending day.
+  addColumn(d, 'messages', 'test', 'INTEGER NOT NULL DEFAULT 0');
   // After addColumn, never in SCHEMA — see idx_run_recipients_retry below. The
   // Storage page and deleteAsset ask "which sent messages use this file", and
   // without it that was a scan of the whole message history per library file.

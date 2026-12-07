@@ -4,7 +4,7 @@ const { CFG } = require('../config');
 const { S, flags, retryCounts, log } = require('../state');
 const { broadcast } = require('../services/status');
 const { isDisabled, markMessaged, getRow } = require('../services/contacts');
-const { W, effectiveCap, graduated, markWarmupDay, capWindow, warmupDay, adoptQuality } = require('../services/warmup');
+const { W, effectiveCap, graduated, capWindow, warmupDay, adoptQuality } = require('../services/warmup');
 const { recordOutbound, progressForRun, skippedForRun, listRuns, runDetail,
         closeOutRun, runStopped, runWalked, discardUnstartedRun,
         restampRun, runTemplate } = require('../services/messages');
@@ -17,18 +17,19 @@ const { istDateTime } = require('../lib/schedule');
 const {
   sendTemplate, missingParams, missingExtras, startLoop, saveCampaignNow, clearCampaignFile,
   campaignBlocker, campaignActive, suppressIfPermanent, USER_PAUSE,
-  handleDeliveryFailure, snapshotRunParams,
+  handleDeliveryFailure, snapshotRunParams, testSendBlocker,
 } = require('../services/campaign');
 
 const router = express.Router();
 
-// Fire the active template at a few numbers right now, outside the campaign loop
-// and outside the warm-up ceiling. This is how you confirm delivered/read
-// webhooks actually arrive before committing a whole list to it.
+// Fire the active template at a few numbers right now, outside the campaign loop but inside the cap in force,
+// to confirm delivered/read webhooks arrive before committing a whole list to it.
 router.post('/test-send', async (req, res) => {
   const raw = [].concat(req.body.numbers || []).slice(0, 5);
   if (!raw.length) return res.json({ ok: false, error: 'Give at least one number' });
   if (!CFG.accessToken || !CFG.phoneNumberId) return res.json({ ok: false, error: 'Credentials not configured' });
+  const blocked = testSendBlocker();
+  if (blocked) return res.json({ ok: false, error: blocked });
 
   const check = await validateTemplate(S.config.templateName).catch(e => ({ error: e.message }));
   // The language travels with the name, exactly as in /start: of two language
@@ -63,23 +64,19 @@ router.post('/test-send', async (req, res) => {
         error: why === 'opt_out' ? 'This number has opted out' : `This contact is disabled (${why})` });
       continue;
     }
+    // Asked again per number: five numbers can fill the last slots of a cap or of the hour.
+    const full = testSendBlocker();
+    if (full) { results.push({ input: n, dialStr, ok: false, error: full }); continue; }
     const contact = { name: req.body.name || 'there', phone: n, dialStr };
     log('info', `test send → +${dialStr}`);
     const r = await sendTemplate(contact);
     if (r.ok) {
-      // Recorded like any other send, stamped with the current run, so it is
-      // counted — by the daily cap (a query over these rows) and by
-      // countsForRun. It stages no queue row, so the funnel-driven tiles
-      // deliberately do not move; the confirmation is the phone in your hand.
-      // And it is a sending day: reconcileWarmupDays already counts this row's
-      // day at the next boot, so not marking it here made the rung on screen
-      // move across a restart with nothing sent in between.
-      markWarmupDay();
+      // Stamped with the current run and counted by the cap, but flagged `test`: not a warm-up sending day (A9).
       markMessaged(dialStr);
       const early = recordOutbound({ wamid: r.messageId, waId: dialStr, name: contact.name,
                        body: renderBody(S.config.templateBody, r.params)
                              ?? `[template: ${S.config.templateName}]`,
-                       runId: S.currentRunId, assetId: r.assetId });
+                       runId: S.currentRunId, assetId: r.assetId, test: true });
       if (early) handleDeliveryFailure(early);   // its failure webhook beat this send's response
       log('success', `test send accepted — +${dialStr}`);
     } else {

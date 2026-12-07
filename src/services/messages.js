@@ -88,7 +88,7 @@ function settleUnknownSend(status) {
   const body = renderBody(r.template_body, paramsFor(set?.body, { name: r.name, dialStr: r.phone })) ?? null;
   const at = r.attempted_at ?? Date.now();
   tx(() => {
-    insertOut.run(status.id, r.phone, 'template', body, at, tag.runId, r.header_asset ?? null);
+    insertOut.run(status.id, r.phone, 'template', body, at, tag.runId, r.header_asset ?? null, 0);
     upsertOutThread.run(r.phone, r.name || r.phone, at);
     settleUnknownQ.run(status.id, tag.runId, tag.seq);
   });
@@ -362,11 +362,15 @@ const slotFreesAt = (now = Date.now()) => {
 const sendingDaysQ = db.prepare(`
   SELECT DISTINCT date(at / 1000, 'unixepoch', '+5 hours', '+30 minutes') AS day
     FROM messages
-   WHERE dir = 'out' AND type = 'template' AND (status IS NULL OR status <> 'failed')
+   WHERE dir = 'out' AND type = 'template' AND test = 0 AND (status IS NULL OR status <> 'failed')
    ORDER BY day
 `);
 
 const sendingDays = () => sendingDaysQ.all().map(r => r.day);
+
+// Accepted test sends since `at`, and the oldest of them: the hourly limit and when it next has room.
+const testSendsQ = db.prepare("SELECT count(*) AS n, min(at) AS oldest FROM messages WHERE dir = 'out' AND test = 1 AND at >= ?");
+const testSendsSince = at => testSendsQ.get(at);
 
 // ── The durability boundary ────────────────────────────────────────────────────
 // Meta's Cloud API is webhook-push only: there is no endpoint that returns past
@@ -496,8 +500,8 @@ function runTemplate(runId) {
 // only record of the file was campaign_runs.header_asset, which is what the run
 // INTENDED — and the one thing the old History could not say was what went out.
 const insertOut = db.prepare(`
-  INSERT OR IGNORE INTO messages (wamid, wa_id, dir, type, body, at, status, run_id, asset_id)
-  VALUES (?, ?, 'out', ?, ?, ?, 'accepted', ?, ?)
+  INSERT OR IGNORE INTO messages (wamid, wa_id, dir, type, body, at, status, run_id, asset_id, test)
+  VALUES (?, ?, 'out', ?, ?, ?, 'accepted', ?, ?, ?)
 `);
 
 // last_inbound_at is untouched: an outbound message does not open the customer
@@ -517,10 +521,10 @@ const upsertOutThread = db.prepare(`
 // campaign decision, and this module does not import the loop. Claimed after
 // the COMMIT, so the row the held status is about already exists.
 function recordOutbound({ wamid, waId, name, type = 'template', body = null, at = Date.now(), runId = null,
-                          assetId = null }) {
+                          assetId = null, test = false }) {
   db.exec('BEGIN');
   try {
-    insertOut.run(wamid, waId, type, body, at, runId, assetId ?? null);
+    insertOut.run(wamid, waId, type, body, at, runId, assetId ?? null, test ? 1 : 0);
     upsertOutThread.run(waId, name || waId, at);
     db.exec('COMMIT');
   } catch (e) {
@@ -1407,6 +1411,6 @@ module.exports = {
   discardUnstartedRun, runWalked, closeOutRun, runStopped,
   nextRetryForRun, finishEstimate, runLabelOf, lastRunSummary, sentSince, slotFreesAt, SLOT_FREES_SQL, sendingDays, strandedWork,
   progressForRun, funnelForRun, bucketOf, skippedForRun, recipientsForRun, billableForRun,
-  waIdForWamid, UNPROCESSED_COUNT_SQL, SENT_SINCE_SQL,
+  waIdForWamid, UNPROCESSED_COUNT_SQL, SENT_SINCE_SQL, testSendsSince,
   senderThrottleUntil, SENDER_THROTTLE_SQL, NEXT_UNTRIED_SQL, NEXT_DUE_RETRY_SQL, WAITING_ROWS_SQL,
 };

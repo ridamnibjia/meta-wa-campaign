@@ -10,7 +10,8 @@ const { recordOutbound, funnelForRun, startRun, buildRun, nextPending,
         recordRecipientSent, recordRecipientSkipped, recordRecipientRetry, recordRecipientStopped,
         requeueFailedRecipient, recipientFor, runExists, discardUnstartedRun, runStopped,
         nextRetryForRun, progressForRun, senderThrottleUntil, slotFreesAt,
-        finishEstimate, runLabelOf, runParams, setRunParams, callbackTag, claimHeldFor } = require('./messages');
+        finishEstimate, runLabelOf, runParams, setRunParams, callbackTag, claimHeldFor,
+        testSendsSince } = require('./messages');
 const { paramsFor, extraComponents, renderBody } = require('./templates');
 const { explainError, skipDisposition, haltsCampaign, disableReasonFor, requestNeverSent, retryAfterMs,
         BREAKER_RUN, tripsBreaker, META_ERRORS,
@@ -150,6 +151,23 @@ function snapshotRunParams(runId, was = runParams(runId)) {
 // person, in WhatsApp) is about the recipient like 131026: a skip, not a failure
 // the operator can fix, and one Meta can signal as a subcode too.
 const SKIPPABLE = [131026, 131047, 131049, 131050, 131051, 131066];
+
+// ── Test sends ─────────────────────────────────────────────────────────────────
+// They count toward the cap in force (owner decision) and are paced, so the test button cannot become a second campaign.
+const TEST_SENDS_PER_HOUR = 20;
+const HOUR_MS = 60 * 60 * 1000;
+function testSendBlocker(now = Date.now()) {
+  const cap = effectiveCap();
+  const used = cap === null ? 0 : capCount();
+  if (cap !== null && used >= cap) {
+    return `The sending cap in force is full — ${used} of ${cap} ${capWindow() === '24h' ? 'in the last 24 hours' : 'today'} — and a test send counts toward it. Try again when the cap has room.`;
+  }
+  const t = testSendsSince(now - HOUR_MS);
+  if (t.n >= TEST_SENDS_PER_HOUR) {
+    return `Test sends are limited to ${TEST_SENDS_PER_HOUR} an hour — the next one is allowed at ${istDateTime(t.oldest + HOUR_MS)}.`;
+  }
+  return null;
+}
 
 // ── Meta Cloud API — send one template message ─────────────────────────────────
 // `set` is the run's snapshot for a campaign send; a test send fills from what is on screen now.
@@ -1185,7 +1203,7 @@ function stageRun(contacts, label = S.config.templateName) {
 }
 
 module.exports = {
-  CONTACT_FIELDS, buildParams, missingParams, missingExtras, paramSet, snapshotRunParams, sendTemplate, stageRun, suppressIfPermanent,
+  CONTACT_FIELDS, buildParams, missingParams, missingExtras, paramSet, testSendBlocker, TEST_SENDS_PER_HOUR, snapshotRunParams, sendTemplate, stageRun, suppressIfPermanent,
   startLoop, saveCampaign, saveCampaignNow, clearCampaignFile, loadCampaign, resumeIfInterrupted,
   campaignActive, campaignBlocker, scheduleRetry, handleDeliveryFailure, RETRY_BACKOFF_MS,
   RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition,
