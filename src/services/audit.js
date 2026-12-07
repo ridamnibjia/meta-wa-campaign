@@ -69,7 +69,7 @@ const ACTIONS = [
   ['DELETE', /^\/contacts\/directory\//, 'Deleted a contact'],
   ['GET', /^\/contacts\/directory\/(export\.csv|download)$/, 'Downloaded the contact list'],
   ['GET', /^\/campaign\/skips/, 'Downloaded a campaign report'],
-  ['POST', /^\/template\/create$/, 'Created a template'], ['DELETE', /^\/template\//, 'Deleted a template'],
+  ['POST', /^\/validate-template$/, 'Chose a template'], ['POST', /^\/template\/create$/, 'Created a template'], ['DELETE', /^\/template\//, 'Deleted a template'],
   ['POST', /^\/media\/upload$/, 'Uploaded a file'], ['DELETE', /^\/media\/inbound\//, 'Discarded a customer file'],
   ['DELETE', /^\/media\//, 'Deleted a file'], ['POST', /^\/media\/storage\/remove$/, 'Removed stored files'],
   ['POST', /^\/media\/storage\/sweep$/, 'Ran the retention sweep early'],

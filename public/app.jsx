@@ -351,11 +351,10 @@ function App() {
     // cleanup before the new one starts), so a response landing after its own
     // pick has moved on is dropped rather than applied.
     let stale = false;
-    const q = `name=${encodeURIComponent(picked)}${pickedLang ? `&language=${encodeURIComponent(pickedLang)}` : ''}`;
     // ok:false here is only ever the C4 lock — a campaign sending a different
     // template right now — since every other outcome (found, not found, a
     // fetch error) has no `ok` field at all.
-    api.get(`/api/validate-template?${q}`)
+    api.post('/api/validate-template', { name: picked, ...(pickedLang ? { language: pickedLang } : {}) })
       .then(r => { if (!stale) setTmplLockMsg(r && r.ok === false ? r.error : null); })
       .catch(() => {});
     return () => { stale = true; };

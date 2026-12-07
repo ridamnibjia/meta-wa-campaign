@@ -1065,7 +1065,7 @@ GET    /api/diagnostics                  system state
 POST   /api/diagnostics/replay           reprocess stored webhooks
 
 GET    /api/templates           list templates from Meta
-GET    /api/validate-template   status, category, language, body, variable count
+POST   /api/validate-template   choose a template: status, category, language, body, variable count
 POST   /api/template/create     compose and submit for review
 GET    /api/template/status     poll approval status
 DELETE /api/template/:name      delete a template

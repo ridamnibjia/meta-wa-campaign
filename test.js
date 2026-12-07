@@ -705,7 +705,7 @@ console.log('\ntemplate routes — identity locked mid-campaign');
     const s = await startTemplateServer();
     try {
       const base = `http://127.0.0.1:${s.address().port}`;
-      const r = await (await fetch(`${base}/api/validate-template?name=promo_b`)).json();
+      const r = await (await fetch(`${base}/api/validate-template`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'promo_b' }) })).json();
       assert.equal(r.ok, false, 'the remaining contacts of a live run must get the message the operator started');
       assert.equal(S.config.templateName, 'promo_a', 'nothing is mutated by a refused switch');
     } finally { s.close(); S.phase = savedPhase; S.config.templateName = savedName; }
@@ -721,10 +721,23 @@ console.log('\ntemplate routes — identity locked mid-campaign');
     const s = await startTemplateServer();
     try {
       const base = `http://127.0.0.1:${s.address().port}`;
-      const r = await (await fetch(`${base}/api/validate-template?name=promo_a`)).json();
+      const r = await (await fetch(`${base}/api/validate-template`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'promo_a' }) })).json();
       assert.equal(r.error, 'Access Token not set', 'a same-template refresh reaches the Graph call rather than being refused by the lock');
       assert.notEqual(r.ok, false, 'a same-template refresh must not read as a lock refusal');
     } finally { s.close(); S.phase = savedPhase; S.config.templateName = savedName; CFG.accessToken = savedToken; }
+  });
+
+  // C11: choosing a template changes what a campaign sends, so it is a POST and passes the Origin check.
+  testAsync('C11: GET /validate-template adopts nothing — only a POST can change the template', async () => {
+    const savedName = S.config.templateName, savedToken = CFG.accessToken;
+    S.config.templateName = 'promo_a'; CFG.accessToken = '';
+    const s = await startTemplateServer();
+    try {
+      const base = `http://127.0.0.1:${s.address().port}`;
+      const r = await fetch(`${base}/api/validate-template?name=promo_b`);
+      assert.notEqual(r.status, 200, 'a GET (an <img> tag, a prefetch) must not reach the handler that adopts a template');
+      assert.equal(S.config.templateName, 'promo_a', 'and nothing was adopted');
+    } finally { s.close(); S.config.templateName = savedName; CFG.accessToken = savedToken; }
   });
 
   testAsync('POST /api/config refuses a templateName change mid-campaign, unchanged', async () => {

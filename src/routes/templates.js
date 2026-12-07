@@ -25,8 +25,9 @@ router.get('/templates', async (req, res) => {
   } catch (e) { res.json({ error: e.message, templates: [] }); }
 });
 
-router.get('/validate-template', async (req, res) => {
-  const { name, language } = req.query;
+// POST, not GET: adopting a template changes what a campaign sends, so it must pass the Origin check (C11).
+router.post('/validate-template', async (req, res) => {
+  const { name, language } = req.body || {};
   if (!name) return res.json({ error: 'Template name is required' });
   // Checked before the Graph call, not only inside adoptTemplate: a refused
   // switch should not spend an API call finding out what it already knows.
