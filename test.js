@@ -7800,6 +7800,60 @@ test('B2: the inbox shows a generic note only for a bare placeholder, never in p
     'a location, order or "changed their number" line is content; the note is only for a row with nothing else to show');
 });
 
+console.log('\nC14 — a stored path never reads outside its folder');
+{
+  const pathMod = require('path');
+  const fs = require('fs');
+  const { UPLOAD_DIR, MEDIA_DIR } = require('./src/config');
+  const { ensureMediaId } = require('./src/services/media');
+  // One real file per store, one level ABOVE it, so existsSync alone would happily serve it.
+  const secretOf = dir => {
+    const f = pathMod.join(dir, '..', `c14-secret-${pathMod.basename(dir)}.txt`);
+    fs.writeFileSync(f, 'outside the store');
+    return f;
+  };
+  const upSecret = secretOf(UPLOAD_DIR);
+  const inSecret = secretOf(MEDIA_DIR);
+  const escape = (dir, f) => pathMod.relative(dir, f);
+
+  const assetId = Number(testDb.prepare(`INSERT INTO media_assets (sha256, path, filename, mime_type, file_size, kind, uploaded_at)
+    VALUES (?, ?, 'list.pdf', 'application/pdf', 17, 'document', ?)`)
+    .run(`c14-${Date.now()}`, escape(UPLOAD_DIR, upSecret), Date.now()).lastInsertRowid);
+  const mediaId = `mid.c14.${Date.now()}`;
+  testDb.prepare(`INSERT INTO media (media_id, wamid, mime_type, filename, file_size, path, downloaded_at, scan_status, risk)
+    VALUES (?, ?, 'image/jpeg', 'x.jpg', 17, ?, ?, 'clean', 'safe')`)
+    .run(mediaId, `wamid.c14.${Date.now()}`, escape(MEDIA_DIR, inSecret), Date.now());
+
+  testAsync('the asset and inbound streams refuse a path that escapes their folder', async () => {
+    const a = express();
+    a.use('/api', require('./src/routes/media'));
+    const s = http.createServer(a);
+    await new Promise(r => s.listen(0, '127.0.0.1', r));
+    try {
+      const base = `http://127.0.0.1:${s.address().port}`;
+      for (const url of [`/api/media/asset/${assetId}`, `/api/media/inbound/${mediaId}`]) {
+        const r = await fetch(base + url);
+        const body = await r.text();
+        assert.notEqual(r.status, 200, `${url}: a row whose path climbs out of its store must not be served`);
+        assert.ok(!body.includes('outside the store'), `${url}: not one byte of the outside file may leave the server`);
+      }
+    } finally { s.close(); }
+  });
+
+  testAsync('a send refuses an asset whose path escapes the upload folder, before any network call', async () => {
+    let called = false;
+    const real = global.fetch;
+    global.fetch = async () => { called = true; throw new Error('no network in this test'); };
+    try {
+      const r = await ensureMediaId(assetId);
+      assert.equal(r.ok, false, 'the bytes outside UPLOAD_DIR must never be uploaded to Meta');
+    } finally { global.fetch = real; }
+    assert.equal(called, false, 'the refusal comes before any request leaves the server');
+  });
+
+  process.on('exit', () => { for (const f of [upSecret, inSecret]) try { fs.unlinkSync(f); } catch {} });
+}
+
 console.log('\nsecurity headers');
 testAsync('the SPA shell and an API response both carry the baseline hardening headers', async () => {
   const s = http.createServer(app);

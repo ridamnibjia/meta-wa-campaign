@@ -5,7 +5,8 @@ const { pipeline } = require('stream');
 const multer  = require('multer');
 const { MEDIA_KINDS, saveUpload, listAssets, getAsset, assetPath,
         getInbound, inboundPath, saveInbound, rescanIfNeeded,
-        keepInbound, discardInbound, deleteAsset } = require('../services/media');
+        keepInbound, discardInbound, deleteAsset, insideDir } = require('../services/media');
+const { UPLOAD_DIR, MEDIA_DIR } = require('../config');
 const { effectiveRisk, downloadName, contentDisposition } = require('../lib/filerisk');
 const storage = require('../services/storage');
 const { sweepMedia } = require('../services/retention');
@@ -102,7 +103,8 @@ router.get('/media/asset/:id', (req, res) => {
   const asset = getAsset(req.params.id);
   if (!asset) return res.status(404).json({ error: 'No such media asset' });
   const file = assetPath(asset);
-  if (!fs.existsSync(file)) return res.status(404).json({ error: 'The file for this asset is missing from disk' });
+  // A stored path is data, and data that climbs out of uploads/ is answered like a missing file (C14).
+  if (!insideDir(UPLOAD_DIR, file) || !fs.existsSync(file)) return res.status(404).json({ error: 'The file for this asset is missing from disk' });
   res.type(asset.mime_type);
   // Same two headers as the inbound route below: nosniff so a browser cannot
   // reinterpret the bytes as something more renderable than the declared type,
@@ -194,7 +196,7 @@ router.get('/media/inbound/:mediaId', async (req, res) => {
   if (!row.path) return res.status(409).json({ error: 'This media is no longer on the server' });
 
   const file = inboundPath(row);
-  if (!fs.existsSync(file)) return res.status(404).json({ error: 'The file for this media is missing from disk' });
+  if (!insideDir(MEDIA_DIR, file) || !fs.existsSync(file)) return res.status(404).json({ error: 'The file for this media is missing from disk' });
 
   // The same function the inbox uses to decide whether to render an <img>.
   // Sharing it is what stops the UI asking for a preview this route has

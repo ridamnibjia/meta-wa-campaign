@@ -367,7 +367,12 @@ const MEDIA_ID_TTL_MS = 29 * 24 * 60 * 60 * 1000;
 // this server and Meta's.
 const HANDLE_TTL_MS = 23 * 60 * 60 * 1000;
 
-const readBytes = row => fs.readFileSync(assetPath(row));
+// Every caller checks first; the read refuses on its own too, so a new caller cannot forget (C14).
+const readBytes = row => {
+  const file = assetPath(row);
+  if (!insideDir(UPLOAD_DIR, file)) throw new Error(escapedMsg(row));
+  return fs.readFileSync(file);
+};
 
 // A tombstoned row reaches every send path — a template still names it, an
 // inbox message still links to it. Refusing here, by name, is the difference
