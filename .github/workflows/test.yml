@@ -3,13 +3,14 @@ on: [push, pull_request]
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: ['22', '24']   # both supported lines; 23 is end-of-life
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: '22' }
+        with: { node-version: '${{ matrix.node }}' }
       - run: npm ci
       - run: npm test
-      # Reports advisories without blocking a merge — a CVE in a transitive
-      # dev tool is information, not a red build.
-      - run: npm audit --omit=dev
-        continue-on-error: true
+      # Blocking: a high advisory in a production dependency reaches the public URL.
+      - run: npm audit --omit=dev --audit-level=high
