@@ -7,6 +7,7 @@ const fs     = require('fs');
 const path   = require('path');
 const crypto = require('node:crypto');
 const { CFG, UPLOAD_DIR, MEDIA_DIR, MEDIA_LIMITS, TIMEOUTS } = require('../config');
+const { istDate } = require('../lib/schedule');
 const { db }  = require('../lib/db');
 const { S, campaignActive, log } = require('../state');
 const { classify, extOf } = require('../lib/filerisk');
@@ -379,7 +380,7 @@ const readBytes = row => {
 // between an operator reading "that file was deleted, upload it again" and
 // reading an ENOENT stack trace from a readFileSync.
 const deletedMsg = a =>
-  `"${a.filename}" was deleted from this server on ${new Date(a.deleted_at).toLocaleDateString('en-IN')}. Upload the same file again to restore it, or pick another.`;
+  `"${a.filename}" was deleted from this server on ${istDate(a.deleted_at)}. Upload the same file again to restore it, or pick another.`;
 
 // The row can outlive its bytes — a wa.db restored without the uploads
 // directory, or a file removed by hand outside the app. Checked before any

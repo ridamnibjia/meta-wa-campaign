@@ -7856,6 +7856,26 @@ console.log('\nper-business settings from .env (one server per business)');
     assert.deepEqual({ ...live.QUIET_WINDOW }, { start: 23, end: 5, resumeAt: 5 });
   });
 
+  test('day keys, log clocks and plain dates follow TZ_OFFSET too', () => {
+    const [, s] = freshWith({ TZ_OFFSET: '+04:00' }, './src/lib/schedule');
+    const late = Date.UTC(2026, 11, 8, 20, 30, 5);               // Wed 9 Dec, 00:30:05 at UTC+4
+    assert.equal(s.istDayKey(late), '2026-12-09', 'the warm-up day and the export filenames roll over at the business\'s midnight');
+    assert.equal(s.istClock24(late), '00:30:05');
+    assert.equal(s.istDate(late), '9 Dec 2026');
+    const { todayKey } = require('./src/state');
+    assert.equal(todayKey(), require('./src/lib/schedule').istDayKey(Date.now()), 'todayKey is the business\'s day, not a named zone');
+  });
+
+  test('no file names a time zone: the business\'s clock comes from TZ_OFFSET alone', () => {
+    const pathx = require('path');
+    const walk = d => fs.readdirSync(d, { withFileTypes: true }).flatMap(e =>
+      e.isDirectory() ? (e.name === 'vendor' ? [] : walk(pathx.join(d, e.name))) : [pathx.join(d, e.name)]);
+    const named = [...walk(pathx.join(__dirname, 'src')), ...walk(pathx.join(__dirname, 'public'))]
+      .filter(f => /\.(js|jsx)$/.test(f) && /timeZone:|Asia\/Kolkata/.test(fs.readFileSync(f, 'utf8')))
+      .map(f => pathx.relative(__dirname, f));
+    assert.deepEqual(named, [], 'a hard-coded zone keeps that screen on India time when the business is elsewhere');
+  });
+
   test('DEFAULT_COUNTRY_CODE drives the guess, and India\'s own number rules stay India\'s', () => {
     const { normalize } = require('./src/lib/phone');
     assert.equal(normalize('9000000001', '91').d, '919000000001', 'India: unchanged');

@@ -18,9 +18,7 @@ const bytesOf = n => {
   return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 };
 
-const dayStamp = ms => (ms
-  ? new Date(ms).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', year: 'numeric' })
-  : '—');
+const dayStamp = ms => (ms ? dayIST(ms) : '—');
 
 // The four things that can be on this disk, in the order they are worth
 // looking at when it is filling up.

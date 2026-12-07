@@ -21,6 +21,7 @@
 const fs   = require('fs');
 const path = require('path');
 const { FILES, MEDIA_DIR, UPLOAD_DIR, MEDIA_LIMITS } = require('../config');
+const { istDate } = require('../lib/schedule');
 const { db }  = require('../lib/db');
 const { log } = require('../state');
 const { getAsset, deleteAsset, assetPath, discardInbound, inboundPath } = require('./media');
@@ -190,7 +191,7 @@ function listStored({ now = Date.now() } = {}) {
       // The reason travels with the row so the UI never has to compose one, and
       // so a disabled checkbox can always say why it is disabled.
       why: gone
-        ? `File deleted on ${new Date(r.deleted_at).toLocaleDateString('en-IN')} — this record is kept so ${used ? usedBy.replace('Used by ', '') : 'history'} can still name it`
+        ? `File deleted on ${istDate(r.deleted_at)} — this record is kept so ${used ? usedBy.replace('Used by ', '') : 'history'} can still name it`
         : used === 0 ? null : usedBy,
     };
   });
@@ -215,7 +216,7 @@ function listStored({ now = Date.now() } = {}) {
       deletable: !kept,
       renameable: false,   // it is the customer's name for their own file
       why: kept
-        ? `Saved on purpose — removed automatically ${expiresAt ? `on ${new Date(expiresAt).toLocaleDateString('en-IN')}` : `after ${MEDIA_LIMITS.retentionDays} days`}`
+        ? `Saved on purpose — removed automatically ${expiresAt ? `on ${istDate(expiresAt)}` : `after ${MEDIA_LIMITS.retentionDays} days`}`
         : null,
     };
   });

@@ -3,7 +3,7 @@ const { db } = require('../lib/db');
 const { S, flags, retryCounts, campaignActive, log } = require('../state');
 const { explainError, skipDisposition, SENDER_LEVEL, disableReasonFor,
         retryPosition, retryReason, retryExplanation, lastTryIfRefused } = require('../lib/errors');
-const { deferIfQuiet } = require('../lib/schedule');
+const { deferIfQuiet, istDateTime } = require('../lib/schedule');
 const { noteServiceThresholds } = require('./servicecount');
 const { displayId } = require('../lib/phone');
 
@@ -167,7 +167,7 @@ function applyStatus(status) {
     // nothing.
     restampThread.run(row.wa_id);
     if (!alreadyFailed) {
-      S.failLog.push({ time: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }), phone: row.wa_id, error: title, code, hint, source: 'webhook' });
+      S.failLog.push({ time: istDateTime(Date.now()), phone: row.wa_id, error: title, code, hint, source: 'webhook' });
       if (S.failLog.length > 50) S.failLog.shift();
       log('warn', `delivery failed — ${displayId(row.wa_id)} [${code}] ${title || ''}`);
       if (hint) log('warn', `   ↳ ${hint}`);

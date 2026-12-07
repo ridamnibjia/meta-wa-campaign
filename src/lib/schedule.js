@@ -106,6 +106,12 @@ function istDateTime(ms) {
 const hourText = h => `${h % 12 || 12}:00 ${h < 12 ? 'am' : 'pm'}`;
 const quietSentence = () => `between ${hourText(QUIET_WINDOW.end)} and ${hourText(QUIET_WINDOW.start)} ${LOCALE.tzLabel}`;
 
+// The business's date and clock in plain forms: "2026-12-09" for keys, "00:30:05" for log lines, "9 Dec 2026" for a record.
+const pad2 = n => String(n).padStart(2, '0');
+const istDayKey = (ms = Date.now()) => { const t = new Date(Number(ms) + IST_OFFSET_MS); return `${t.getUTCFullYear()}-${pad2(t.getUTCMonth() + 1)}-${pad2(t.getUTCDate())}`; };
+const istClock24 = (ms = Date.now()) => { const t = new Date(Number(ms) + IST_OFFSET_MS); return `${pad2(t.getUTCHours())}:${pad2(t.getUTCMinutes())}:${pad2(t.getUTCSeconds())}`; };
+const istDate = ms => { const t = new Date(Number(ms) + IST_OFFSET_MS); return `${t.getUTCDate()} ${IST_MONTHS[t.getUTCMonth()]} ${t.getUTCFullYear()}`; };
+
 // The IST calendar month holding `at`, moved by `shift` months: Meta resets the free service count at IST midnight on the 1st.
 function istMonth(at = Date.now(), shift = 0) {
   const ist = new Date(Number(at) + IST_OFFSET_MS);
@@ -120,4 +126,4 @@ function istMonth(at = Date.now(), shift = 0) {
 }
 
 module.exports = { deferPastQuietHours, deferIfQuiet, QUIET_WINDOW, IST_OFFSET_MS, startOfIstDay, nextIstMidnight,
-                   istDateTime, istMonth, quietSentence, hourText };
+                   istDateTime, istMonth, quietSentence, hourText, istDayKey, istClock24, istDate };

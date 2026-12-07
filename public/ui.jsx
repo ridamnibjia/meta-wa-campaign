@@ -63,6 +63,12 @@ const whenIST = (ms, now = Date.now()) => {
   if (days === 1) return `tomorrow, ${istClockOf(new Date(Number(ms) + IST_MS))}`;
   return stampIST(ms);
 };
+// "9 Dec 2026" — a plain date in the business's zone.
+const dayIST = ms => {
+  if (ms == null || !Number.isFinite(Number(ms))) return '—';
+  const t = new Date(Number(ms) + IST_MS);
+  return `${t.getUTCDate()} ${IST_MONTH_NAMES[t.getUTCMonth()]} ${t.getUTCFullYear()}`;
+};
 // </ist-dates>
 // The rest of the business's settings for copy: its zone's name, its night and the country a bare number is guessed into.
 const LOCALE = { tzLabel: 'IST', countryCode: '91', quietStart: 23, quietEnd: 5, ...(window.WA_LOCALE || {}) };

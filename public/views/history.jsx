@@ -11,10 +11,8 @@ const RUN_STATUS = {
   incomplete:    ['destructive', 'Incomplete'],
 };
 
-const runStamp = ms => (ms
-  ? new Date(ms).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour12: true,
-      day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
-  : '—');
+// The business's zone, with the weekday, like every other stamp in the app.
+const runStamp = ms => (ms ? stampIST(ms) : '—');
 
 // WhatsApp only reports a read when the recipient has read receipts switched on,
 // and a large share of people turn them off. Presented as a plain open rate this

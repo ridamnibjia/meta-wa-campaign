@@ -986,7 +986,7 @@ async function campaignLoop() {
       // what the dashboard counts, so a network blip that is about to be retried
       // cannot show up as a failure and a restart cannot forget one that is.
       recordRecipientSkipped(runId, contact.dialStr, 'failed', result.errorCode);
-      S.failLog.push({ time: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }), phone: contact.dialStr, name: contact.name, error: result.error, code: result.errorCode, hint: result.hint, attempts: (c.attempts || 0) + 1 });
+      S.failLog.push({ time: istDateTime(Date.now()), phone: contact.dialStr, name: contact.name, error: result.error, code: result.errorCode, hint: result.hint, attempts: (c.attempts || 0) + 1 });
       if (S.failLog.length > 50) S.failLog.shift();
       log('error', `${n} failed [${result.errorCode}] ${result.error}`);
       if (result.hint) log('error', `   ↳ ${result.hint}`);

@@ -1,6 +1,7 @@
 'use strict';
 const { maskPhones } = require('./lib/mask');
 const { CFG } = require('./config');
+const { istDayKey, istClock24 } = require('./lib/schedule');
 
 // ── Campaign state ─────────────────────────────────────────────────────────────
 // Counters and the send queue. Persisted by services/campaign.js and
@@ -119,7 +120,7 @@ const emit = (event, payload) => { if (io) io.emit(event, payload); };
 // Every line is masked here, once, so no caller can forget (owner decision: numbers hidden in logs).
 function log(level, msg) {
   msg = maskPhones(msg);
-  const entry = { level, msg, time: new Date().toLocaleTimeString('en-IN', { hour12: false, timeZone: 'Asia/Kolkata' }) };
+  const entry = { level, msg, time: istClock24() };
   S.logs.push(entry);
   if (S.logs.length > 500) S.logs.shift();
   emit('log', entry);
@@ -128,6 +129,6 @@ function log(level, msg) {
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-function todayKey() { return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }); }
+function todayKey() { return istDayKey(); }
 
 module.exports = { S, flags, retryCounts, ACTIVE_PHASES, campaignActive, setIO, emit, log, sleep, todayKey };
