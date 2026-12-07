@@ -13,6 +13,7 @@ const { recordOutbound, funnelForRun, startRun, buildRun, nextPending,
         finishEstimate, runLabelOf, runParams, setRunParams, callbackTag, claimHeldFor } = require('./messages');
 const { paramsFor, renderBody } = require('./templates');
 const { explainError, skipDisposition, haltsCampaign, disableReasonFor, requestNeverSent, retryAfterMs,
+        BREAKER_RUN, tripsBreaker, META_ERRORS,
         RETRY_BACKOFF_MS, RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition } = require('../lib/errors');
 const { deferIfQuiet, nextIstMidnight, istDateTime } = require('../lib/schedule');
 const { graphHeaders, fetchAccountInfo } = require('./graph');
@@ -137,7 +138,7 @@ function snapshotRunParams(runId, was = runParams(runId)) {
 // asked of both the code and the subcode. 131050 (marketing turned off by the
 // person, in WhatsApp) is about the recipient like 131026: a skip, not a failure
 // the operator can fix, and one Meta can signal as a subcode too.
-const SKIPPABLE = [131026, 131047, 131049, 131050, 131051];
+const SKIPPABLE = [131026, 131047, 131049, 131050, 131051, 131066];
 
 // ── Meta Cloud API — send one template message ─────────────────────────────────
 // `set` is the run's snapshot for a campaign send; a test send fills from what is on screen now.
@@ -239,8 +240,10 @@ async function sendTemplate(contact, { set = paramSet(), tag = null } = {}) {
     // 'fix' — never switched off, re-tried by every later run, and explained to
     // the operator as a template problem. Resolved once, so the hint and the
     // code cannot describe two different failures.
+    // 100 with subcode 33 is a wrong phone number id, reported as 33 so the hint names the fix.
     const eff  = SKIPPABLE.includes(code) ? code
                : SKIPPABLE.includes(subcode) ? subcode
+               : code === 100 && subcode === 33 ? 33
                : code;
     const hint = explainError(eff) || explainError(code) || explainError(subcode);
     if (SKIPPABLE.includes(eff)) {
@@ -251,7 +254,8 @@ async function sendTemplate(contact, { set = paramSet(), tag = null } = {}) {
       return { ok: false, rateLimit: true, error: msg, errorCode: code,
                retryAfter: retryAfterMs(res.headers?.get?.('retry-after')), hint };
     }
-    return { ok: false, error: msg, errorCode: code, hint };
+    // is_transient is Meta saying "try again": it earns a ladder rung even for a code nobody has classified.
+    return { ok: false, error: msg, errorCode: eff, subcode, hint, isTransient: err.is_transient === true };
   } catch (e) {
     // Only proof the request never left (DNS, refused, TLS, the header upload) earns an inline re-send in seconds.
     if (requestNeverSent(e)) {
@@ -303,7 +307,7 @@ const rateWait = (n, retryAfter) => (retryAfter != null
 // and a /api/reset landing in that window would otherwise park the contact on a
 // null run — a row that matches nothing, so the retry is simply lost.
 function scheduleRetry(contact, row, result, n, runId = S.currentRunId) {
-  if (skipDisposition(result.errorCode) !== 'retry') return false;
+  if (skipDisposition(result.errorCode) !== 'retry' && !result.isTransient) return false;
   // The counts in force now (Settings › Retries) — the same object the webhook
   // entrance and the finish estimate ask with.
   const { ladder, made, exhausted } = ladderPosition(row, result.errorCode, retryCounts());
@@ -379,6 +383,22 @@ function suppressIfPermanent(dialStr, code, name = null, prefix = '') {
 // whitelist the send-time path uses — a wrong number or a number not on
 // WhatsApp is 'permanent' and is switched off rather than retried, because no
 // number of attempts changes the answer and each one costs a send slot.
+// One pause for both entrances: the same code on BREAKER_RUN different contacts in a row is the account, not them.
+function breakerPause(code) {
+  const title = META_ERRORS[code]?.[0];
+  if (flags.pauseFlag) { log('warn', `${BREAKER_RUN} contacts in a row failed with [${code}]; the campaign is already paused, so nothing else changes.`); return; }
+  flags.pauseFlag = true;
+  S.phase = 'paused';
+  S.pauseReason = `Campaign paused — ${BREAKER_RUN} contacts in a row failed the same way [${code}]${title ? ` (${title})` : ''}. `
+    + 'That points at the account or this server, not at them: check it, then press Resume.';
+  log('error', S.pauseReason);
+  saveCampaignNow(); broadcast();
+}
+
+// The webhook entrance's streak: failures arrive out of send order, so it counts within a window instead of strictly in a row.
+const BREAKER_WINDOW_MS = 15 * 60 * 1000;
+let hookStreak = { code: null, since: 0, phones: new Set() };
+
 function handleDeliveryFailure({ waId, runId, wamid, code }) {
   // ── A fault that fails EVERY send, arriving after the accept ──────────────────
   // Billing holds, paused templates and account restrictions mostly arrive here
@@ -415,6 +435,13 @@ function handleDeliveryFailure({ waId, runId, wamid, code }) {
       log('warn', `+${waId} — Meta refused a delivery [${code}] for a reason that fails every send; the campaign is already paused, so nothing else changes.`);
     }
     return 'halted';
+  }
+
+  if (tripsBreaker(code) && runId === S.currentRunId && campaignActive() && !flags.stopFlag) {
+    const now = Date.now();
+    if (hookStreak.code !== code || now - hookStreak.since > BREAKER_WINDOW_MS) hookStreak = { code, since: now, phones: new Set() };
+    hookStreak.phones.add(waId);
+    if (hookStreak.phones.size >= BREAKER_RUN) { hookStreak = { code: null, since: 0, phones: new Set() }; breakerPause(code); }
   }
 
   const disp = skipDisposition(code);
@@ -488,8 +515,8 @@ function handleDeliveryFailure({ waId, runId, wamid, code }) {
 // halt and rate-limit branches retry the same contact in place; the ladder
 // retries later. Everything else is a final answer about this contact.
 function wouldTryAgain(result, row) {
-  if (haltsCampaign(result.errorCode) || result.rateLimit || result.transient) return true;
-  return skipDisposition(result.errorCode) === 'retry'
+  if (haltsCampaign(result.errorCode, result.subcode) || result.rateLimit || result.transient) return true;
+  return (skipDisposition(result.errorCode) === 'retry' || !!result.isTransient)
     && !ladderPosition(row, result.errorCode, retryCounts()).exhausted;
 }
 
@@ -656,6 +683,7 @@ async function campaignLoop() {
   // — the ladder — is a column on the row.
   let rateLimited = { key: null, n: 0 };
   let rateParks = 0;   // account-level rate limits in a row; any other answer ends the streak
+  let streak = { code: null, phones: new Set() };   // the circuit breaker's run of one code on different contacts
   while (true) {
     // Only /stop and /reset set stopFlag, and both mean idle — so a Stop leaves
     // the campaign idle, whatever was painted since. It used to keep any phase
@@ -903,7 +931,7 @@ async function campaignLoop() {
     // Which codes qualify is lib/errors.js:haltsCampaign, a whitelist beside
     // skipDisposition, and deliberately not every 'fix' code: a bad CSV value
     // is one row's problem and must not stop the other nine hundred.
-    if (!result.ok && haltsCampaign(result.errorCode)) {
+    if (!result.ok && haltsCampaign(result.errorCode, result.subcode)) {
       // A Stop or the operator's own Pause can already have landed while this
       // send was in flight — both routes write S.phase/S.pauseReason
       // synchronously, so painting over either here is a real bug, not just
@@ -940,6 +968,13 @@ async function campaignLoop() {
       saveCampaignNow(); broadcast();
       continue;
     }
+    // Recipient-level codes neither count nor break the run; a success or another code starts it again.
+    if (result.ok) streak = { code: null, phones: new Set() };
+    else if (!result.rateLimit && tripsBreaker(result.errorCode)) {
+      if (streak.code !== result.errorCode) streak = { code: result.errorCode, phones: new Set() };
+      streak.phones.add(contact.dialStr);
+    }
+    const tripped = streak.phones.size >= BREAKER_RUN ? streak.code : null;
     if (result.ok) {
       markWarmupDay();
       markMessaged(contact.dialStr);
@@ -1023,6 +1058,8 @@ async function campaignLoop() {
       log('error', `${n} failed [${result.errorCode}] ${result.error}`);
       if (result.hint) log('error', `   ↳ ${result.hint}`);
     }
+    // This contact's row is written; the pause lands before the next one is tried.
+    if (tripped != null && !flags.stopFlag) { streak = { code: null, phones: new Set() }; breakerPause(tripped); }
     saveCampaign();   // debounced — only pacing state; the queue is already on disk
     broadcast();
     if (!flags.pauseFlag && !flags.stopFlag && nextPending(runId)) {

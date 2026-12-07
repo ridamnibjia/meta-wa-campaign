@@ -10982,6 +10982,84 @@ console.log('\nsend pipeline — params, ambiguous sends, account faults, test s
       });
     } finally { M.BACKOFF.transientMs = saved; }
   });
+
+  // ── A3: faults about the account, not the contact ─────────────────────────────
+  test('the new codes are classified, and conservatively', () => {
+    for (const c of [1, 2, 133004, 131066]) assert.equal(M.skipDisposition(c), 'retry', `${c} is Meta saying "not now"`);
+    for (const c of [0, 131005, 131037, 131052, 131053, 131008]) {
+      assert.equal(M.haltsCampaign(c), true, `${c} fails every send the same way, so walking the list only spends it`);
+      assert.equal(M.skipDisposition(c), 'fix');
+    }
+    assert.equal(M.haltsCampaign(100, 33), true, '100 with subcode 33 is a wrong phone number id: every send fails');
+    assert.equal(M.haltsCampaign(100), false, 'plain 100 is often one bad row');
+    for (const c of [131062, 131065]) assert.equal(M.skipDisposition(c), 'unclassified', `${c} is reported, never retried, never written off`);
+    for (const c of [0, 1, 2, 131005, 131037, 133004, 131060, 131062, 131065, 131066]) assert.ok(M.explainError(c), `${c} gets a sentence, not a bare number`);
+    assert.deepEqual(M.backoffFor(131066, { retriesDefault: 5, retries131049: 3 }), M.backoffFor(131049, { retriesDefault: 5, retries131049: 3 }),
+      '131066 replaces 131049 from March 2027 and keeps its day-apart rungs');
+  });
+
+  testAsync('Meta\'s is_transient puts an unlisted code on the ladder instead of the failed pile', async () => {
+    await withLoop(async () => graphErr({ code: 135000, message: 'Generic user error', is_transient: true }), async h => {
+      const run = h.stage([{ dialStr: '919000044301', name: 'Asha' }], 'is-transient');
+      h.start();
+      assert.ok(await h.until(() => h.row(run, '919000044301').skipped_reason !== null));
+      assert.equal(h.row(run, '919000044301').skipped_reason, 'retry', 'Meta said try again; giving up was the report inventing finality');
+    });
+  });
+
+  testAsync('100 with subcode 33 halts the campaign as a wrong phone number id', async () => {
+    let sends = 0;
+    await withLoop(async () => { sends++; return graphErr({ code: 100, error_subcode: 33, message: 'Unsupported post request' }); }, async h => {
+      const run = h.stage([{ dialStr: '919000044311', name: 'Rahul' }, { dialStr: '919000044312', name: 'Marco' }], 'subcode-33');
+      h.start();
+      assert.ok(await h.until(() => h.M.flags.pauseFlag));
+      assert.equal(sends, 1, 'one probe, not the whole list');
+      assert.match(h.M.S.pauseReason, /Phone Number ID/, 'the pause names the fix');
+      assert.equal(h.row(run, '919000044311').skipped_reason, null, 'and the contact stays pending for Resume');
+    });
+  });
+
+  testAsync('five contacts in a row failing the same way pause the campaign, whatever the code', async () => {
+    const to = [];
+    await withLoop(async (u, o) => { to.push(JSON.parse(o.body).to); return graphErr({ code: 135000, message: 'Generic user error' }); }, async h => {
+      const phones = Array.from({ length: 7 }, (_, i) => `91900004432${i}`);
+      const run = h.stage(phones.map((dialStr, i) => ({ dialStr, name: `Asha ${i}` })), 'breaker');
+      h.start();
+      assert.ok(await h.until(() => h.M.flags.pauseFlag), 'an unlisted code on every contact is the account, not the contacts');
+      assert.equal(to.length, 5, 'stopped at five, not at seven hundred');
+      assert.match(h.M.S.pauseReason, /5 contacts in a row.*\[135000\]/);
+      assert.equal(h.row(run, phones[5]).skipped_reason, null, 'the rest are still owed their message');
+    });
+  });
+
+  testAsync('the same code on many contacts is normal when it is about each recipient', async () => {
+    let sends = 0;
+    await withLoop(async () => { sends++; return graphErr({ code: 131026, message: 'Message undeliverable' }); }, async h => {
+      const phones = Array.from({ length: 6 }, (_, i) => `91900004433${i}`);
+      h.stage(phones.map((dialStr, i) => ({ dialStr, name: `Rahul ${i}` })), 'breaker-exempt');
+      h.start();
+      assert.ok(await h.until(() => h.M.S.phase === 'done'), 'a list with many dead numbers is not an account fault');
+      assert.equal(sends, 6);
+      assert.equal(h.M.flags.pauseFlag, false);
+    });
+  });
+
+  test('five delivery failures in a row with the same code pause a live campaign from the webhook too', () => {
+    const run = M.startRun('breaker-webhook');
+    const saved = { run: M.S.currentRunId, phase: M.S.phase, reason: M.S.pauseReason, pf: M.flags.pauseFlag };
+    Object.assign(M.S, { currentRunId: run, phase: 'waiting', pauseReason: null });
+    M.flags.pauseFlag = false;
+    try {
+      for (let i = 0; i < 4; i++) M.handleDeliveryFailure({ waId: `91900004434${i}`, runId: run, wamid: `wamid.br.${i}`, code: 131000 });
+      assert.equal(M.flags.pauseFlag, false, 'four is not yet a pattern');
+      M.handleDeliveryFailure({ waId: '919000044349', runId: run, wamid: 'wamid.br.9', code: 131000 });
+      assert.equal(M.flags.pauseFlag, true, 'Meta accepts, then refuses: the breaker has to listen where the refusals actually arrive');
+      assert.match(M.S.pauseReason, /\[131000\]/);
+    } finally {
+      Object.assign(M.S, { currentRunId: saved.run, phase: saved.phase, pauseReason: saved.reason });
+      M.flags.pauseFlag = saved.pf;
+    }
+  });
 }
 
 // ── Campaign retries: honest status, real dates, final Stop ────────────────────

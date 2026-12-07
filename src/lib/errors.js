@@ -14,6 +14,9 @@ const META_ERRORS = {
   '-1':   ['Could not reach Meta from this server',   'A network problem on the machine running this server — DNS, TLS, no outbound access, or credentials that are not set. Nothing is wrong with the contact, and a running campaign retries the send on its own.'],
   // Ours too: the request may have reached Meta, so it is never blindly re-sent.
   '-2':   ['No answer from Meta — it may have sent this one', 'The request timed out or the connection dropped after it went out, so Meta may already have delivered it. The campaign waits 30 minutes for Meta\'s delivery report and tries again only if none arrives. If this keeps happening, check this server\'s connection to graph.facebook.com.'],
+  0:      ['Meta could not authenticate this app',     'The access token is invalid or was revoked. Generate a fresh System User token and update ACCESS_TOKEN, then press Resume.'],
+  1:      ['Meta reported an unknown API error',       'Usually temporary on Meta\'s side, and the campaign retries on its own. If every send fails, check metastatus.com.'],
+  2:      ['Meta\'s API is temporarily unavailable',   'Temporary on Meta\'s side, and the campaign retries on its own. If it lasts, check metastatus.com.'],
   4:      ['App hit its hourly API call limit',        'The loop backs off on its own. If it repeats, raise "Delay between sends".'],
   10:     ['Permission denied for this action',        'The token is missing whatsapp_business_messaging or whatsapp_business_management. Regenerate it with both.'],
   33:     ['Phone Number ID not found',                'PHONE_NUMBER_ID is wrong, or the token belongs to a different app. Recheck WhatsApp → API Setup.'],
@@ -44,6 +47,8 @@ const META_ERRORS = {
   130497: ['Meta blocks this business from messaging users in that country', 'Typically marketing templates to US numbers. Not retried — every attempt fails the same way while the block stands — and the contact stays on your list, because the block can lift and nothing is wrong with the number.'],
   130472: ['Meta held this one back for an experiment', 'This recipient is in a Meta marketing-message holdout group — a slice of users Meta excludes to measure how the rest respond. Not your error, nothing is wrong with the number, and nothing on your side fixes it. It is not retried, because these windows run for days or weeks and every attempt inside one fails the same way. Include them in a later campaign.'],
   131000: ['Meta-side error, cause unspecified',      'Transient. Retry the campaign; if every send fails, check status at metastatus.com.'],
+  131005: ['Access denied',                           'The token does not have permission for this phone number or WhatsApp Business Account. Regenerate it with whatsapp_business_messaging and whatsapp_business_management, then press Resume.'],
+  131037: ['This number needs an approved display name', 'Get the display name approved in WhatsApp Manager → Phone numbers, then press Resume.'],
   131008: ['A required parameter was missing',        'Template variables do not match the approved template. Re-run Check Template.'],
   131009: ['A parameter value was rejected',          'Usually a variable containing a newline, tab, or 4+ spaces. Check the CSV cell.'],
   131016: ['WhatsApp service temporarily unavailable','Transient on Meta\'s side. Pause and resume in a few minutes.'],
@@ -72,6 +77,15 @@ const META_ERRORS = {
   131053: ['The media file could not be uploaded',    'Meta refused the file — usually an unsupported type or a corrupt upload. Re-export it and upload again.'],
   131056: ['Too many messages to this same person in a short window', 'A per-recipient pacing limit. Only this contact is affected; the campaign retries them automatically.'],
   131057: ['The account is in maintenance mode',      'Usually a throughput upgrade on Meta\'s side. Temporary — the campaign retries on its own.'],
+  133004: ['Meta\'s server is temporarily unavailable', 'Temporary on Meta\'s side, and the campaign retries on its own.'],
+  // Unclassified: about this recipient's identity, not the number's reachability, so reported and never retried.
+  131062: ['This recipient can only be reached by their business-scoped user ID', 'Meta would not deliver to this person by phone number. Not retried, and the contact stays on your list.'],
+  // Unclassified: a country rule, so every retry fails the same way, and the number itself is fine.
+  131065: ['Meta does not support this message\'s pricing setting in the recipient\'s country', 'Not retried — every attempt to that country fails the same way — and the contact stays on your list.'],
+  // Meta's replacement for 131049 from March 2027: the same per-person marketing cap, retried on the same day-apart rungs.
+  131066: ['Meta chose not to deliver this one',      'This recipient hit their per-user marketing limit — a cap Meta applies across every business messaging them. Not your error. The campaign retries them automatically once a day, as many times as Settings › Retries allows for the marketing limit.'],
+  // Inbound only: what the customer's WhatsApp shows for a message type this app cannot receive.
+  131060: ['A message from this customer is not available to this app', 'WhatsApp shows it to them as "message currently unavailable". Ask them to send it again as text, a photo or a document.'],
   131063: ['Marketing templates are disabled on the Cloud API for this account', 'This WABA is set to send marketing only through the Marketing Messages API. Turn on "Send via Marketing Messages API" in Settings, or clear disable_marketing_messages_on_cloud_api on the WABA.'],
   132000: ['Wrong number of template variables',      'The approved template expects a different variable count than the CSV supplies. Re-run Check Template.'],
   132001: ['Template not found in that language',     'Name or language code does not match an APPROVED template. Check spelling and the language code (en vs en_US).'],
@@ -142,7 +156,8 @@ const SKIP_DISPOSITIONS = ['retry', 'permanent', 'fix', 'unclassified'];
 //          is also SENDER_LEVEL (below): it parks the whole loop, not one row.
 //   131057 is Meta's own maintenance mode.
 //   -2     is ours: no answer after the request may have arrived; its rungs are the confirmation wait.
-const RETRY = new Set([-2, -1, 4, 80007, 130429, 131000, 131016, 131048, 131049, 131056, 131057]);
+//   1 / 2 / 133004 are Meta saying its own service failed; 131066 is 131049's replacement from March 2027.
+const RETRY = new Set([-2, -1, 1, 2, 4, 80007, 130429, 131000, 131016, 131048, 131049, 131056, 131057, 131066, 133004]);
 
 // About the NUMBER — or, for 131050, about the person's own choice. No amount of
 // retrying changes the answer, and campaign.js:suppressIfPermanent has already
@@ -164,7 +179,8 @@ const disableReasonFor = code => (Number(code) === 131050 ? 'opt_out' : 'failed_
 // remaining list sendable — which is why these are not 'retry': retrying
 // unchanged just reproduces the failure once per contact.
 const FIX = new Set([
-  10, 33, 100, 190, 200,            // token / permissions / wrong id
+  0, 10, 33, 100, 190, 200, 131005, // token / permissions / wrong id
+  131037,                           // display name not approved
   131008, 131009, 131021, 131047,   // bad variable, own number, wrong message type for the window
   368, 131031, 131042, 131045, 133010, // policy restriction, billing, registration
   131051, 132000, 132001, 132005,   // template drifted from what was approved
@@ -194,13 +210,22 @@ function skipDisposition(code) {
 // for bad templates and bad recipients alike). Those are one row's problem, and
 // pausing a whole campaign over one row is the opposite failure.
 const HALT = new Set([
-  10, 33, 190, 200,                    // token / permissions / wrong id
-  368, 131031, 131042, 131045, 133010, // account: policy, billing, registration
-  131051, 132000, 132001, 132007, 132015, 132016, 2388023, // template-level
+  0, 10, 33, 190, 200, 131005,         // token / permissions / wrong id
+  368, 131031, 131037, 131042, 131045, 133010, // account: policy, display name, billing, registration
+  131008, 131051, 132000, 132001, 132007, 132015, 132016, 2388023, // template-level
+  131052, 131053,                      // the header file every send carries is broken
   131063,                              // marketing disabled on Cloud API
 ]);
 
-const haltsCampaign = code => HALT.has(Number(code));
+// 100 carrying subcode 33 is Meta's "object does not exist": a wrong PHONE_NUMBER_ID, which fails every send.
+const haltsCampaign = (code, subcode = null) => HALT.has(Number(code)) || (Number(code) === 100 && Number(subcode) === 33);
+
+// ── The circuit breaker ────────────────────────────────────────────────────────
+// The same code on this many different contacts in a row pauses the campaign, whatever its class.
+const BREAKER_RUN = 5;
+// About each recipient, so a long run of them is a list's shape, not an account fault.
+const RECIPIENT_LEVEL = new Set([131026, 131047, 131049, 131050, 131056, 131062, 131065, 131066, 130472, 130497, 131021]);
+const tripsBreaker = code => code != null && !RECIPIENT_LEVEL.has(Number(code));
 
 // ── Faults about the SENDING NUMBER rather than the recipient ──────────────────
 // Still 'retry' to skipDisposition — the contact who met one is owed another
@@ -302,7 +327,7 @@ function backoffFor(code, counts) {
   const n = Number(code);
   if (n === 131048) return SENDER_LADDER_MS;
   if (n === -2)     return Array(c.retriesDefault).fill(CONFIRM_WAIT_MS);
-  if (n === 131049) return Array(c.retries131049).fill(CAP_STEP_MS);
+  if (n === 131049 || n === 131066) return Array(c.retries131049).fill(CAP_STEP_MS);
   return Array(c.retriesDefault).fill(RETRY_STEP_MS);
 }
 
@@ -380,10 +405,14 @@ const RETRY_REASON = {
   4:      'the app\'s hourly API limit',
   80007:  'Meta\'s rate limit for this account',
   130429: 'Meta\'s throughput limit',
+  1:      'a fault on Meta\'s side',
+  2:      'a fault on Meta\'s side',
+  133004: 'a fault on Meta\'s side',
   131000: 'a fault on Meta\'s side',
   131016: 'WhatsApp was briefly unavailable',
   131048: 'Meta\'s spam limit on this number',
   131049: 'Meta\'s per-person marketing limit',
+  131066: 'Meta\'s per-person marketing limit',
   131056: 'too many messages to this person at once',
   131057: 'Meta maintenance',
 };
@@ -459,7 +488,7 @@ function retryAfterMs(header, now = Date.now()) {
   return Number.isFinite(at) ? Math.max(0, at - now) : null;
 }
 
-module.exports = { META_ERRORS, explainError, requestNeverSent, retryAfterMs, CONFIRM_WAIT_MS, skipDisposition, SKIP_DISPOSITIONS, haltsCampaign,
+module.exports = { META_ERRORS, explainError, requestNeverSent, BREAKER_RUN, tripsBreaker, retryAfterMs, CONFIRM_WAIT_MS, skipDisposition, SKIP_DISPOSITIONS, haltsCampaign,
                    SENDER_LEVEL, isSenderLevel, disableReasonFor,
                    RETRY_BACKOFF_MS, RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition,
                    maxRetriesTotal, retryCountsOf, validRetryCount, parseRetryCount, DEFAULT_RETRY_COUNTS, RETRY_COUNT_MAX,
