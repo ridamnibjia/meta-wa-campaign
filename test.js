@@ -2618,7 +2618,7 @@ test('the schema creates every table', () => {
 test('the schema creates the thread and run indexes', () => {
   const d = openDb(':memory:');
   const names = d.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'idx_%' ORDER BY name").all().map(r => r.name);
-  assert.deepEqual(names, ['idx_audit_at', 'idx_contacts_enabled', 'idx_forwards_pending', 'idx_forwards_sent', 'idx_messages_asset', 'idx_messages_cap',
+  assert.deepEqual(names, ['idx_audit_at', 'idx_contacts_enabled', 'idx_forwards_pending', 'idx_forwards_sent', 'idx_media_path', 'idx_media_wamid', 'idx_messages_asset', 'idx_messages_cap',
                            'idx_messages_run', 'idx_messages_thread',
                            'idx_run_recipients_pending', 'idx_run_recipients_retry',
                            'idx_run_recipients_seq', 'idx_webhook_unprocessed']);
@@ -6942,6 +6942,21 @@ testAsync('B9: clamd refusing a large file mid-stream reads as oversize, not as 
     const small = await scanBuffer(Buffer.alloc(1024, 7));
     assert.notEqual(small.status, 'oversize', 'a small file is never called oversize because the daemon hung up');
   } finally { CLAMAV.address = saved; await new Promise(r => srv.close(r)); }
+});
+
+console.log('\nB14 — media lookups use an index');
+
+test('B14: an inbox page and the shared-file check seek media by index, not by scanning every file ever received', () => {
+  const { openDb } = require('./src/lib/db');
+  const d = openDb(':memory:');
+  const plan = sql => d.prepare('EXPLAIN QUERY PLAN ' + sql).all().map(r => r.detail).join(' | ');
+  const { PAGE_SQL } = require('./src/services/inbox');
+  const { SIBLING_SQL } = require('./src/services/media');
+  const page = plan(PAGE_SQL);
+  assert.match(page, /md USING (COVERING )?INDEX idx_media_wamid/, `every row of an inbox page joins media on wamid — got: ${page}`);
+  assert.doesNotMatch(page, /SCAN md\b/, 'a scan here is the whole media table once per message on the page');
+  const sib = plan(SIBLING_SQL);
+  assert.match(sib, /USING (COVERING )?INDEX idx_media_path/, `Discard and every sweep ask whether a file is shared — got: ${sib}`);
 });
 
 console.log('\nsecurity headers');

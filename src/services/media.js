@@ -600,8 +600,8 @@ const getInbound = mediaId => inboundRow.get(String(mediaId));
 // is the point. But it means no row owns its file, and unlinking on behalf of
 // one of them would leave the others still claiming `saved`, still rendering a
 // preview, and 404ing on click. Ask before deleting.
-const siblingCount = db.prepare(
-  'SELECT count(*) AS n FROM media WHERE path = ? AND media_id != ?');
+const SIBLING_SQL = 'SELECT count(*) AS n FROM media WHERE path = ? AND media_id != ?';
+const siblingCount = db.prepare(SIBLING_SQL);
 const pathIsShared = row => !!row.path && siblingCount.get(row.path, row.media_id).n > 0;
 
 // Same rule as assetPath: the row stores a bare filename so WA_MEDIA_DIR can
@@ -938,7 +938,7 @@ async function rescanIfNeeded(row) {
 
 module.exports = {
   uploadMedia, MEDIA_KINDS, MEDIA_ID_TTL_MS, kindFor, saveUpload, listAssets, getAsset, assetPath, deleteAsset,
-  holdAsset, isHeld, busyNow,
+  holdAsset, isHeld, busyNow, SIBLING_SQL,
   ensureHandle, ensureMediaId, headerComponent,
   INBOUND_TTL_MS, getInbound, inboundPath, inboundExpired, saveInbound, rescanIfNeeded,
   pathIsShared, clearInboundFile, dropBytes, keepInbound, discardInbound, sha256Hex, insideDir,

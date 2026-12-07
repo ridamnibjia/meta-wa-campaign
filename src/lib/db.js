@@ -217,6 +217,9 @@ CREATE TABLE IF NOT EXISTS media (
   path          TEXT,
   downloaded_at INTEGER
 );
+-- Every inbox page joins media on wamid, and every sweep and Discard asks whether a file is shared by path (B14).
+CREATE INDEX IF NOT EXISTS idx_media_wamid ON media (wamid);
+CREATE INDEX IF NOT EXISTS idx_media_path  ON media (path) WHERE path IS NOT NULL;
 
 -- Forwarding to the mirror number (Settings, Forwarding). The queue on disk,
 -- one row per inbound message, keyed on that message's wamid so a redelivered

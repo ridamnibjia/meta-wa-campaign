@@ -370,7 +370,7 @@ const unreadCount = () => sumUnreadQ.get().n;
 // and the gap would be invisible — the transcript would simply be missing lines.
 const PAGE_SIZE = 30;
 
-const pageOfMessages = db.prepare(`
+const PAGE_SQL = `
   SELECT m.wamid, m.dir, m.type, m.body, m.at, m.rowid AS rid, m.status,
          md.media_id, md.mime_type, md.filename, md.file_size, md.path,
          md.risk, md.risk_reason, md.scan_status, md.scan_signature, md.provisional,
@@ -383,7 +383,8 @@ const pageOfMessages = db.prepare(`
      AND (? IS NULL OR m.at < ? OR (m.at = ? AND m.rowid < ?))
    ORDER BY m.at DESC, m.rowid DESC
    LIMIT ?
-`);
+`;
+const pageOfMessages = db.prepare(PAGE_SQL);
 
 const countMessages = db.prepare(`SELECT count(*) AS n FROM messages m WHERE m.wa_id = ? AND ${VISIBLE}`);
 
@@ -566,5 +567,5 @@ function search(q, { waId = null, limit = 50 } = {}) {
   };
 }
 
-module.exports = { WINDOW_MS, PAGE_SIZE, CAPTION_LIMIT, isWindowOpen, recordInbound, markRead, markUnread,
+module.exports = { WINDOW_MS, PAGE_SIZE, PAGE_SQL, CAPTION_LIMIT, isWindowOpen, recordInbound, markRead, markUnread,
                    sendReply, sendMedia, summary, unreadCount, thread, describe, search };
