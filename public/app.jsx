@@ -366,7 +366,6 @@ function App() {
   }, []);
 
   useEffect(() => { reloadTmpl.current = loadTemplates; }, [loadTemplates]);
-  useEffect(() => { reloadTmplEvt.current = loadTmplEvents; }, [loadTmplEvents]);
 
   const [tmplEvents, setTmplEvents] = useState({ events: [], unseen: 0, manageUrl: null, appealSteps: null });
   const loadTmplEvents = useCallback(async () => {
@@ -377,6 +376,7 @@ function App() {
     await api.post('/api/template-events/seen', ids ? { ids } : {}).catch(() => null);
     loadTmplEvents();
   }, [loadTmplEvents]);
+  useEffect(() => { reloadTmplEvt.current = loadTmplEvents; }, [loadTmplEvents]);
 
   const loadInbox = useCallback(async () => {
     const r = await api.get('/api/inbox').catch(() => null);

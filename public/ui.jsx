@@ -254,7 +254,8 @@ function templateEventLine(e, rates = {}, currency = '₹') {
   const who = `“${e.name}” (${e.language || 'all languages'})`;
   const rate = c => (rates && Number(rates[c]) > 0 ? ` (${money(rates[c], currency)} each)` : '');
   if (e.kind === 'category_soon') {
-    return { tone: 'warning', text: `${who} will be moved from ${e.from || 'its category'} to ${e.to} ${e.effectiveAt ? `on ${whenIST(e.effectiveAt)}` : 'soon'}. From then each message costs the ${e.to} rate${rate(e.to)}. You can ask Meta to review it.` };
+    const when = e.effectiveAt ? whenIST(e.effectiveAt) : 'soon';
+    return { tone: 'warning', text: `${who} will be moved from ${e.from || 'its category'} to ${e.to} ${/^(today|tomorrow|soon)/.test(when) ? when : `on ${when}`}. From then each message costs the ${e.to} rate${rate(e.to)}. You can ask Meta to review it.` };
   }
   if (e.kind === 'category') {
     return { tone: 'warning', text: `Meta moved ${who} from ${e.from || 'its old category'} to ${e.to} on ${stampIST(e.at)}. Each message now costs the ${e.to} rate${rate(e.to)}. If the message really is ${e.from || 'what you submitted'}, ask Meta to review it.` };

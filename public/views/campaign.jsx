@@ -466,7 +466,7 @@ function TemplateHistory({ picked, pickedLang }) {
           );
         })}
       </ul>
-      {mine.some(e => e.kind === 'category' || e.kind === 'category_soon') && tmplEvents.appealSteps && (
+      {shown.some(e => e.kind === 'category' || e.kind === 'category_soon') && tmplEvents.appealSteps && (
         <p className="mt-2 text-muted-foreground">{tmplEvents.appealSteps}</p>
       )}
       <div className="mt-2 flex flex-wrap items-center gap-3">
