@@ -328,6 +328,36 @@ CREATE TABLE IF NOT EXISTS service_notices (
   noted_at  INTEGER NOT NULL,
   PRIMARY KEY (month, threshold)
 );
+
+-- What Meta changed about a template, in order: category, an announced category change, review status, quality.
+-- Kept until dismissed and after, so the operator can see when a template started costing more and appeal it.
+CREATE TABLE IF NOT EXISTS template_events (
+  id           INTEGER PRIMARY KEY,
+  at           INTEGER NOT NULL,
+  name         TEXT    NOT NULL,
+  language     TEXT    NOT NULL DEFAULT '',
+  kind         TEXT    NOT NULL,
+  from_value   TEXT,
+  to_value     TEXT,
+  effective_at INTEGER,
+  reason       TEXT,
+  template_id  TEXT,
+  source       TEXT    NOT NULL,
+  seen_at      INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_template_events_latest ON template_events(name, language, kind, id);
+CREATE INDEX IF NOT EXISTS idx_template_events_unseen ON template_events(id) WHERE seen_at IS NULL;
+
+-- The last category, status and quality this server saw for each template, so a change found by polling is a change.
+CREATE TABLE IF NOT EXISTS template_seen (
+  name     TEXT    NOT NULL,
+  language TEXT    NOT NULL,
+  category TEXT,
+  status   TEXT,
+  quality  TEXT,
+  at       INTEGER NOT NULL,
+  PRIMARY KEY (name, language)
+);
 `;
 
 // SQLite has no ALTER TABLE … ADD COLUMN IF NOT EXISTS, and openDb runs on

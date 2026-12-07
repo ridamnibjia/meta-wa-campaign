@@ -88,6 +88,7 @@ const META_ERRORS = {
   131066: ['Meta chose not to deliver this one',      'This recipient hit their per-user marketing limit — a cap Meta applies across every business messaging them. Not your error. The campaign retries them automatically once a day, as many times as Settings › Retries allows for the marketing limit.'],
   // Inbound only: what the customer's WhatsApp shows for a message type this app cannot receive.
   131060: ['A message from this customer is not available to this app', 'WhatsApp shows it to them as "message currently unavailable". Ask them to send it again as text, a photo or a document.'],
+  131064: ['Utility messages are capped for this account',  'Meta limited UTILITY sends for at least 7 days because utility templates were used for promotions. The campaign is paused rather than walked into the cap. Send promotional copy under a MARKETING template; keep UTILITY for transactional messages a customer expects.'],
   131063: ['Marketing templates are disabled on the Cloud API for this account', 'This WABA is set to send marketing only through the Marketing Messages API. Turn on "Marketing Messages API" in Settings, or clear disable_marketing_messages_on_cloud_api on the WABA.'],
   132000: ['Wrong number of template variables',      'The approved template expects a different variable count than the CSV supplies. Re-run Check Template.'],
   132001: ['Template not found in that language',     'Name or language code does not match an APPROVED template. Check spelling and the language code (en vs en_US).'],
@@ -217,6 +218,7 @@ const HALT = new Set([
   131008, 131051, 132000, 132001, 132007, 132015, 132016, 2388023, // template-level
   131052, 131053, -3,                  // the header file every send carries is broken
   131063,                              // marketing disabled on Cloud API
+  131064,                              // utility sends capped for category misuse: every utility send fails for days
 ]);
 
 // 100 carrying subcode 33 is Meta's "object does not exist": a wrong PHONE_NUMBER_ID, which fails every send.

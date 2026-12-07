@@ -1,7 +1,7 @@
 'use strict';
 const express = require('express');
 const { CFG } = require('../config');
-const { S, log, campaignActive } = require('../state');
+const { S, log, emit, campaignActive } = require('../state');
 const { broadcast } = require('../services/status');
 const { explainError } = require('../lib/errors');
 const { graphSend, resolveWabaId } = require('../services/graph');
@@ -11,6 +11,7 @@ const {
   saveTemplateRow, templateLocked, namedVariableMsg,
 } = require('../services/templates');
 const { ensureHandle } = require('../services/media');
+const { recentTemplateEvents, unseenTemplateEvents, markTemplateEventsSeen, MANAGER_URL, APPEAL_STEPS } = require('../services/templateEvents');
 
 const router = express.Router();
 
@@ -23,6 +24,21 @@ router.get('/templates', async (req, res) => {
     const rank = { APPROVED: 0, PENDING: 1, IN_APPEAL: 1 };
     res.json({ templates: r.templates.sort((a, b) => (rank[a.status] ?? 2) - (rank[b.status] ?? 2)) });
   } catch (e) { res.json({ error: e.message, templates: [] }); }
+});
+
+// What Meta changed about templates, newest first, with where and how to ask Meta to review a recategorisation.
+router.get('/template-events', (req, res) => {
+  res.json({ events: recentTemplateEvents(req.query.limit), unseen: unseenTemplateEvents(),
+             manageUrl: MANAGER_URL, appealSteps: APPEAL_STEPS });
+});
+
+// Dismissing hides the banner; the history keeps every change. No ids means every unseen one.
+router.post('/template-events/seen', (req, res) => {
+  const ids = req.body?.ids;
+  if (ids !== undefined && !Array.isArray(ids)) return res.status(400).json({ ok: false, error: 'ids must be a list of event ids' });
+  const marked = markTemplateEventsSeen(ids);
+  if (marked) emit('template-events');
+  res.json({ ok: true, marked });
 });
 
 // POST, not GET: adopting a template changes what a campaign sends, so it must pass the Origin check (C11).

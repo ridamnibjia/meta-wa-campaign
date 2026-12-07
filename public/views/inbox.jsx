@@ -661,7 +661,7 @@ function Thread({ waId, onBack }) {
                   <p className="mt-0.5 text-[11px] leading-snug opacity-80">{TYPE_NOTE[m.type][1]}</p>
                 </div>
               ) : m.text && m.text !== `[${m.type}]` && (
-                <p className="whitespace-pre-wrap break-words">{m.text}</p>
+                <p dir="auto" className="whitespace-pre-wrap break-words">{m.text}</p>
               )}
               {/* The per-bubble "Not delivered" panel is gone. error_code is
                   only ever written by markFailed, which also sets
@@ -695,7 +695,7 @@ function Thread({ waId, onBack }) {
           <Button type="button" variant="ghost" disabled={!data.windowOpen || sending}
                   title={data.windowOpen ? 'Send a file' : 'Reply window closed'}
                   onClick={() => setPickerOpen(o => !o)}>📎</Button>
-          <Input className="flex-1" placeholder={data.windowOpen ? 'Type a reply…' : 'Reply window closed'}
+          <Input className="flex-1" dir="auto" placeholder={data.windowOpen ? 'Type a reply…' : 'Reply window closed'}
                  value={text} disabled={!data.windowOpen || sending}
                  onChange={e => setText(e.target.value)} />
           <Button type="submit" disabled={!data.windowOpen || sending || !text.trim()}>

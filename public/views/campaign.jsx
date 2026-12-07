@@ -36,7 +36,7 @@ const Preview = ({ body, footer, optOut, sample, values, header, buttons = [] })
           <span className="truncate">{header.filename}</span>
         </div>
       )}
-      <div className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed text-[#111b21] dark:text-[#e9edef]">
+      <div dir="auto" className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed text-[#111b21] dark:text-[#e9edef]">
         {body.replace(/\{\{\s*(\d+)\s*\}\}/g, (m, n) => values?.[n - 1] ?? (sample || 'Rahul'))}
       </div>
       {footer && <div className="mt-1 text-[11.5px] text-[#8696a0]">{footer}</div>}
@@ -443,6 +443,43 @@ const Step = ({ n, title, state, right, children }) => (
     <CardContent className="space-y-3">{children}</CardContent>
   </Card>
 );
+
+// Every change Meta made to a template, newest first; the picked template's changes open by default.
+function TemplateHistory({ picked, pickedLang }) {
+  const { tmplEvents, dismissTmplEvents, ss } = useApp();
+  const events = tmplEvents.events || [];
+  const mine = events.filter(e => e.name === picked && (!pickedLang || !e.language || e.language.toLowerCase() === pickedLang.toLowerCase()));
+  if (!events.length) return null;
+  const shown = mine.length ? mine : events;
+  return (
+    <details className="rounded-lg border border-border p-3 text-xs" open={mine.some(e => !e.seen)}>
+      <summary className="cursor-pointer font-medium">
+        Changes Meta made {mine.length ? 'to this template' : 'to your templates'} ({shown.length})
+      </summary>
+      <ul className="mt-2 space-y-1.5">
+        {shown.slice(0, 30).map(e => {
+          const line = templateEventLine(e, ss.pricing?.rates, ss.pricing?.currency);
+          return (
+            <li key={e.id} className={cn('rounded-md px-2 py-1', !e.seen && 'bg-warning/10')}>
+              {line.text}{e.source === 'poll' ? ' (found when the template list was checked)' : ''}
+            </li>
+          );
+        })}
+      </ul>
+      {mine.some(e => e.kind === 'category' || e.kind === 'category_soon') && tmplEvents.appealSteps && (
+        <p className="mt-2 text-muted-foreground">{tmplEvents.appealSteps}</p>
+      )}
+      <div className="mt-2 flex flex-wrap items-center gap-3">
+        {tmplEvents.manageUrl && (
+          <a className="font-medium text-primary underline" href={tmplEvents.manageUrl} target="_blank" rel="noopener noreferrer">Open WhatsApp Manager ↗</a>
+        )}
+        {shown.some(e => !e.seen) && (
+          <Button size="sm" variant="ghost" onClick={() => dismissTmplEvents(shown.filter(e => !e.seen).map(e => e.id))}>Mark as read</Button>
+        )}
+      </div>
+    </details>
+  );
+}
 
 function Campaign() {
   const {
@@ -904,7 +941,7 @@ function Campaign() {
                     {templates.length === 0 && <option value=":">No templates found</option>}
                     {templates.map(t => (
                       <option key={t.name + t.language} value={`${t.name}:${t.language}`}>
-                        {t.name} · {t.language} · {t.status}
+                        {t.name} · {languageName(t.language)} · {t.status}
                       </option>
                     ))}
                   </Select>
@@ -924,6 +961,7 @@ function Campaign() {
                 <Alert variant="warning" title="Submitted for review — not selected yet">{templateNotice}</Alert>
               )}
               {active?.rejectedReason && <Alert variant="destructive" title="Rejected by Meta">{active.rejectedReason}</Alert>}
+              <TemplateHistory picked={picked} pickedLang={pickedLang} />
 
               {vars.length + extras.length > 0 && (
                 <div className="space-y-2">
@@ -1015,7 +1053,7 @@ function Campaign() {
                        onChange={e => setCompose(c => ({ ...c, displayName: e.target.value }))} />
               </Field>
               <Field label="Message body" hint="Use {{1}} where a name or value goes. It cannot start or end with a variable.">
-                <Textarea rows={4} value={compose.bodyText} placeholder="Hi {{1}}, our Diwali sale is live…"
+                <Textarea rows={4} value={compose.bodyText} dir={isRtl(compose.language) ? 'rtl' : 'auto'} placeholder="Hi {{1}}, our Diwali sale is live…"
                           onChange={e => setCompose(c => ({ ...c, bodyText: e.target.value }))} />
               </Field>
               <div className="grid gap-3 sm:grid-cols-2">
@@ -1051,8 +1089,12 @@ function Campaign() {
                     <option value="UTILITY">Utility</option>
                   </Select>
                 </Field>
-                <Field label="Language">
-                  <Input value={compose.language} onChange={e => setCompose(c => ({ ...c, language: e.target.value }))} />
+                <Field label="Language" hint={`${languageName(compose.language)} · Meta's code, e.g. hi or pt_BR. Each language is its own approval; one name can hold several.`}>
+                  <Input value={compose.language} list="wa-template-languages" spellCheck={false}
+                         onChange={e => setCompose(c => ({ ...c, language: e.target.value.trim() }))} />
+                  <datalist id="wa-template-languages">
+                    {TEMPLATE_LANGUAGES.map(([code, name]) => <option key={code} value={code}>{name}</option>)}
+                  </datalist>
                 </Field>
               </div>
               <Switch checked={compose.addOptOut} onChange={v => setCompose(c => ({ ...c, addOptOut: v }))}

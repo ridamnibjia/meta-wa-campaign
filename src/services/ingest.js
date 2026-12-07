@@ -20,6 +20,7 @@ const inbox = require('./inbox');
 const forward = require('./forward');
 const { personKey, displayId, isBsuid, canonicalPhone } = require('../lib/phone');
 const { istDateTime } = require('../lib/schedule');
+const { recordTemplateEvent, noteSeen, lastSeen } = require('./templateEvents');
 
 // Another number's traffic (one Meta app, several businesses) must never become our threads or opt-outs (C4).
 const forOurNumber = change => {
@@ -63,8 +64,11 @@ function onCategory(v, apply) {
   const name = v.message_template_name, lang = langKey(v.message_template_language);
   const label = `template "${name}"${v.message_template_language ? ` (${v.message_template_language})` : ''}`;
   if (v.correct_category && v.category_update_timestamp) {
-    log('warn', `${label} will be recategorised as ${v.correct_category} on ${istDateTime(Number(v.category_update_timestamp) * 1000)}`
+    const when = Number(v.category_update_timestamp) * 1000;
+    log('warn', `${label} will be recategorised as ${v.correct_category} on ${istDateTime(when)}`
       + ` — it is ${v.new_category || 'something else'} now, and every message after that date costs the ${v.correct_category} rate`);
+    if (apply && name && recordTemplateEvent({ name, language: v.message_template_language, kind: 'category_soon', from: v.new_category || null,
+      to: String(v.correct_category).toUpperCase(), effectiveAt: when, templateId: v.message_template_id, source: 'webhook' })) emit('template-events');
     return;
   }
   const next = String(v.new_category || '').toUpperCase();
@@ -75,6 +79,9 @@ function onCategory(v, apply) {
     return;
   }
   setCategory.run(next, name, lang, lang);
+  noteSeen('category', name, v.message_template_language, next);
+  const fresh = recordTemplateEvent({ name, language: v.message_template_language, kind: 'category', from: v.previous_category || null,
+                                      to: next, templateId: v.message_template_id, source: 'webhook' });
   const sending = S.config.templateName === name && (!lang || langKey(S.config.templateLanguage) === lang);
   if (sending && S.config.templateCategory !== next) {
     S.config.templateCategory = next;
@@ -84,6 +91,7 @@ function onCategory(v, apply) {
   log('warn', `${label} was moved by Meta from ${v.previous_category || 'its old category'} to ${next}`
     + `${sending ? ' — it is the template campaigns send, so the cost estimate now uses the ' + next + ' rate' : ''}`);
   emit('templates');
+  if (fresh) emit('template-events');
 }
 
 // Every account event is said; the ones that stop sending are errors, so a ban never looks like a quiet day.
@@ -135,8 +143,16 @@ function processEnvelope(body) {
       if (change.field === 'message_template_status_update') {
         if (!accountOk) continue;
         const v = change.value || {};
-        log(v.event === 'APPROVED' ? 'success' : 'warn',
-            `template "${v.message_template_name}" is ${v.event}${v.reason && v.reason !== 'NONE' ? ` — ${v.reason}` : ''}`);
+        const why = [v.reason && v.reason !== 'NONE' ? v.reason : null, v.other_info?.title, v.other_info?.description].filter(Boolean).join(' — ') || null;
+        log(v.event === 'APPROVED' ? 'success' : 'warn', `template "${v.message_template_name}" is ${v.event}${why ? ` — ${why}` : ''}`);
+        if (provenOurs(entry) && v.message_template_name && v.event) {
+          attempt('template status', () => {
+            const was = lastSeen(v.message_template_name, v.message_template_language)?.status || null;
+            noteSeen('status', v.message_template_name, v.message_template_language, v.event);
+            if (recordTemplateEvent({ name: v.message_template_name, language: v.message_template_language, kind: 'status',
+              from: was, to: v.event, reason: why, templateId: v.message_template_id, source: 'webhook' })) emit('template-events');
+          });
+        }
         emit('templates');
         continue;
       }
@@ -182,6 +198,13 @@ function processEnvelope(body) {
         if (!accountOk) continue;
         const v = change.value || {};
         const now = String(v.new_quality_score || 'UNKNOWN').toUpperCase();
+        if (provenOurs(entry) && v.message_template_name) {
+          attempt('template quality', () => {
+            noteSeen('quality', v.message_template_name, v.message_template_language, now);
+            if (recordTemplateEvent({ name: v.message_template_name, language: v.message_template_language, kind: 'quality',
+              from: v.previous_quality_score || null, to: now, templateId: v.message_template_id, source: 'webhook' })) emit('template-events');
+          });
+        }
         const level = ['YELLOW', 'RED'].includes(now) ? 'warn' : 'info';
         log(level, `template "${v.message_template_name}"${v.message_template_language ? ` (${v.message_template_language})` : ''} quality is now ${now}`
           + `${v.previous_quality_score ? ` (was ${v.previous_quality_score})` : ''}`

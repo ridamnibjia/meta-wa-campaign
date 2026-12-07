@@ -136,6 +136,33 @@ const NavLink = ({ r, on, unread }) => (
   </button>
 );
 
+// Unseen template changes from Meta, on every screen until dismissed; the full history is on the Campaign screen.
+function TemplateAlerts() {
+  const { tmplEvents, dismissTmplEvents, ss } = useApp();
+  const unseen = (tmplEvents.events || []).filter(e => !e.seen);
+  if (!unseen.length) return null;
+  const worst = unseen.some(e => templateEventLine(e).tone === 'destructive') ? 'destructive' : 'warning';
+  return (
+    <div className="mb-4">
+      <Alert variant={worst} title={`Meta changed ${unseen.length === 1 ? 'a template' : `${unseen.length} templates`}`}
+        action={<Button size="sm" variant="outline" onClick={() => dismissTmplEvents()}>Dismiss</Button>}>
+        <ul className="space-y-1">
+          {unseen.slice(0, 4).map(e => <li key={e.id}>{templateEventLine(e, ss.pricing?.rates, ss.pricing?.currency).text}</li>)}
+          {unseen.length > 4 && <li>…and {unseen.length - 4} more on the Campaign screen.</li>}
+        </ul>
+        {unseen.some(e => e.kind === 'category' || e.kind === 'category_soon') && tmplEvents.appealSteps && (
+          <p className="mt-2">{tmplEvents.appealSteps}</p>
+        )}
+        {tmplEvents.manageUrl && (
+          <a className="mt-2 inline-block font-medium text-primary underline" href={tmplEvents.manageUrl} target="_blank" rel="noopener noreferrer">
+            Open WhatsApp Manager ↗
+          </a>
+        )}
+      </Alert>
+    </div>
+  );
+}
+
 function Shell({ children }) {
   const { ss, account, connected, dark, setDark, signOut } = useApp();
   const [tab] = useRoute();
@@ -179,7 +206,7 @@ function Shell({ children }) {
           </Button>
         </div>
       </aside>
-      <main className="min-w-0 flex-1 p-4 md:p-6">{children}</main>
+      <main className="min-w-0 flex-1 p-4 md:p-6"><TemplateAlerts />{children}</main>
     </div>
   );
 }
@@ -230,6 +257,7 @@ function App() {
   const [failLog,  setFailLog]  = useState([]);
   const [threads,  setThreads]  = useState([]);
   const reloadTmpl = useRef(() => {});
+  const reloadTmplEvt = useRef(() => {});
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
@@ -338,6 +366,17 @@ function App() {
   }, []);
 
   useEffect(() => { reloadTmpl.current = loadTemplates; }, [loadTemplates]);
+  useEffect(() => { reloadTmplEvt.current = loadTmplEvents; }, [loadTmplEvents]);
+
+  const [tmplEvents, setTmplEvents] = useState({ events: [], unseen: 0, manageUrl: null, appealSteps: null });
+  const loadTmplEvents = useCallback(async () => {
+    const r = await api.get('/api/template-events').catch(() => null);
+    if (r && Array.isArray(r.events)) setTmplEvents(r);
+  }, []);
+  const dismissTmplEvents = useCallback(async ids => {
+    await api.post('/api/template-events/seen', ids ? { ids } : {}).catch(() => null);
+    loadTmplEvents();
+  }, [loadTmplEvents]);
 
   const loadInbox = useCallback(async () => {
     const r = await api.get('/api/inbox').catch(() => null);
@@ -355,6 +394,7 @@ function App() {
     sock.on('log',   e  => setLogs(p => [...p.slice(-400), e]));
     sock.on('logs',  ls => setLogs(ls.slice(-400)));
     sock.on('templates', () => reloadTmpl.current());
+    sock.on('template-events', () => reloadTmplEvt.current());
     sock.on('inbox', s => { setThreads(s.threads || []); });
     return () => sock.disconnect();
   }, [session.authed]);
@@ -369,9 +409,10 @@ function App() {
     }).catch(() => loadTemplates());
 
     api.get('/api/faillog').then(d => setFailLog(d || [])).catch(() => {});
+    loadTmplEvents();
     api.get('/api/account-info').then(a => { if (!a.error) setAccount(a); }).catch(() => {});
     loadInbox();
-  }, [session.authed, loadTemplates, loadInbox]);
+  }, [session.authed, loadTemplates, loadInbox, loadTmplEvents]);
 
   // Tell the server which template to send, and let it count the variables.
   // Language rides along (contract C2) so two variants of one name adopt the
@@ -436,6 +477,7 @@ function App() {
     pickedLang, setPickedLang, tmplLockMsg,
     params, setParams, paramsError, tmplErr, logs, setLogs, failLog, setFailLog,
     threads, setThreads, active, vars, extras, flushParams, loadTemplates, loadInbox, uploadCSV,
+    tmplEvents, loadTmplEvents, dismissTmplEvents,
   };
 
   if (!session.checked) {

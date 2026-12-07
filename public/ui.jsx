@@ -232,6 +232,42 @@ const Alert = ({ variant = 'default', title, children, action }) => {
   );
 };
 
+// Common Meta template language codes, offered as suggestions; any other code Meta supports can still be typed.
+const TEMPLATE_LANGUAGES = [
+  ['en', 'English'], ['en_US', 'English (US)'], ['en_GB', 'English (UK)'], ['hi', 'Hindi'], ['bn', 'Bengali'],
+  ['gu', 'Gujarati'], ['kn', 'Kannada'], ['ml', 'Malayalam'], ['mr', 'Marathi'], ['pa', 'Punjabi'], ['ta', 'Tamil'],
+  ['te', 'Telugu'], ['ur', 'Urdu'], ['ar', 'Arabic'], ['ar_AE', 'Arabic (UAE)'], ['he', 'Hebrew'], ['fa', 'Persian'],
+  ['tr', 'Turkish'], ['es', 'Spanish'], ['es_MX', 'Spanish (Mexico)'], ['es_ES', 'Spanish (Spain)'], ['pt_BR', 'Portuguese (Brazil)'],
+  ['pt_PT', 'Portuguese (Portugal)'], ['fr', 'French'], ['de', 'German'], ['it', 'Italian'], ['nl', 'Dutch'], ['ru', 'Russian'],
+  ['uk', 'Ukrainian'], ['pl', 'Polish'], ['id', 'Indonesian'], ['ms', 'Malay'], ['th', 'Thai'], ['vi', 'Vietnamese'],
+  ['fil', 'Filipino'], ['zh_CN', 'Chinese (simplified)'], ['zh_HK', 'Chinese (Hong Kong)'], ['zh_TW', 'Chinese (Taiwan)'],
+  ['ja', 'Japanese'], ['ko', 'Korean'], ['sw', 'Swahili'], ['zu', 'Zulu'], ['af', 'Afrikaans'],
+];
+const languageName = code => TEMPLATE_LANGUAGES.find(([c]) => c === code)?.[1] || code;
+// Right-to-left scripts: their text boxes and previews get dir="rtl" so punctuation and variables land where a reader expects.
+const RTL_LANGUAGES = ['ar', 'he', 'fa', 'ur', 'ps', 'prs'];
+const isRtl = code => RTL_LANGUAGES.includes(String(code || '').split('_')[0]);
+
+// What Meta changed about a template, as one sentence with its date: shared by the banner and the history list.
+const TEMPLATE_BAD = ['REJECTED', 'PAUSED', 'DISABLED', 'FLAGGED', 'PENDING_DELETION', 'ARCHIVED', 'LIMIT_EXCEEDED', 'YELLOW', 'RED'];
+function templateEventLine(e, rates = {}, currency = '₹') {
+  const who = `“${e.name}” (${e.language || 'all languages'})`;
+  const rate = c => (rates && Number(rates[c]) > 0 ? ` (${money(rates[c], currency)} each)` : '');
+  if (e.kind === 'category_soon') {
+    return { tone: 'warning', text: `${who} will be moved from ${e.from || 'its category'} to ${e.to} ${e.effectiveAt ? `on ${whenIST(e.effectiveAt)}` : 'soon'}. From then each message costs the ${e.to} rate${rate(e.to)}. You can ask Meta to review it.` };
+  }
+  if (e.kind === 'category') {
+    return { tone: 'warning', text: `Meta moved ${who} from ${e.from || 'its old category'} to ${e.to} on ${stampIST(e.at)}. Each message now costs the ${e.to} rate${rate(e.to)}. If the message really is ${e.from || 'what you submitted'}, ask Meta to review it.` };
+  }
+  if (e.kind === 'quality') {
+    const bad = TEMPLATE_BAD.includes(e.to);
+    return { tone: bad ? 'warning' : 'success', text: `${who} quality is now ${e.to}${e.from ? ` (was ${e.from})` : ''} — ${stampIST(e.at)}.${e.to === 'RED' ? ' People are blocking or reporting it; Meta pauses a template that stays low.' : ''}` };
+  }
+  const bad = TEMPLATE_BAD.includes(e.to);
+  return { tone: bad ? 'destructive' : e.to === 'APPROVED' ? 'success' : 'default',
+           text: `${who} is now ${e.to}${e.from ? ` (was ${e.from})` : ''} — ${stampIST(e.at)}.${e.reason ? ` Meta says: ${e.reason}.` : ''}` };
+}
+
 // A labelled number, used across the dashboard and campaign views.
 const Stat = ({ label, value, tone, hint }) => (
   <Card className="p-4">

@@ -223,6 +223,12 @@ console.log('\nvalidateTemplateInput');
 const ok = { displayName: 'Test', bodyText: 'Hi {{1}}, our range is live.', sampleValues: ['Rahul'] };
 test('validateTemplateInput — accepts a valid input and names every rejection: name, body, length, gaps, edges, samples, footer, category', () => {
   assert.deepEqual(validateTemplateInput(ok), [], 'accepts a valid input');
+  for (const language of ['en', 'hi', 'en_US', 'pt_BR', 'ar', 'fil', 'zh_CN']) {
+    assert.deepEqual(validateTemplateInput({ ...ok, language }), [], `${language} is a Meta language code`);
+  }
+  for (const language of ['hindi', 'en-US', 'EN', 'en_us', '']) {
+    assert.match(validateTemplateInput({ ...ok, language }).join(), /language code/, `"${language}" would only fail at Meta, after the operator waited for review`);
+  }
   assert.match(validateTemplateInput({ ...ok, displayName: '' })[0], /name is required/, 'requires a name');
   assert.match(validateTemplateInput({ ...ok, bodyText: '' }).join(), /body is required/, 'requires a body');
   assert.match(validateTemplateInput({ ...ok, bodyText: 'x'.repeat(1100), sampleValues: [] }).join(), /max 1024/, 'rejects a body over 1024 chars');
@@ -2753,7 +2759,8 @@ test('the schema creates every table', () => {
   const names = d.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map(r => r.name);
   assert.deepEqual(names, ['audit_log', 'campaign_runs', 'contacts', 'csv_uploads', 'forward_cap_notes', 'forward_links',
                            'forward_reminders', 'forwards', 'media', 'media_assets', 'messages', 'repairs', 'run_recipients',
-                           'service_notices', 'suppressed', 'templates', 'threads', 'webhook_events']);
+                           'service_notices', 'suppressed', 'template_events', 'template_seen', 'templates', 'threads',
+                           'webhook_events']);
 });
 test('the schema creates the thread and run indexes', () => {
   const d = openDb(':memory:');
@@ -2763,7 +2770,8 @@ test('the schema creates the thread and run indexes', () => {
                            'idx_media_path', 'idx_media_wamid',
                            'idx_messages_asset', 'idx_messages_cap', 'idx_messages_run', 'idx_messages_service',
                            'idx_messages_thread', 'idx_run_recipients_pending', 'idx_run_recipients_retry',
-                           'idx_run_recipients_seq', 'idx_webhook_unprocessed']);
+                           'idx_run_recipients_seq', 'idx_template_events_latest', 'idx_template_events_unseen',
+                           'idx_webhook_unprocessed']);
 });
 // The two indexes the loop's per-message queries actually need, asserted on the
 // PLAN rather than on the schema — an index that exists but is not chosen is
@@ -15073,6 +15081,120 @@ console.log('\nforwarding');
       assert.equal(st.to, '919000000009');
       assert.equal(st.remindMins, 30);
     } finally { s.close(); Object.assign(S.config, saved); saveCampaignNow(); off(); }
+  });
+}
+
+console.log('\ntemplate changes from Meta — recorded once, shown until dismissed, never applied for someone else');
+{
+  const TE = require('./src/services/templateEvents');
+  const { processEnvelope } = require('./src/services/ingest');
+  const { CFG } = require('./src/config');
+  const fs = require('fs');
+  const fresh = tag => `te_${tag}_${Date.now().toString(36)}`;
+  const g = (name, over = {}) => ({ name, language: 'en_US', status: 'APPROVED', category: 'UTILITY', qualityScore: 'GREEN', ...over });
+  const eventsFor = name => TE.recentTemplateEvents(500).filter(e => e.name === name);
+
+  test('the first sighting is a baseline; a later change is one event, said once, and moves the stored category', () => {
+    const name = fresh('poll');
+    saveTemplateRow({ name, displayName: 'TE', language: 'en_US', category: 'UTILITY', headerFormat: null,
+                      headerText: null, headerAssetId: null, bodyText: 'Hi {{1}}', varCount: 1 });
+    assert.equal(TE.observeTemplates([g(name)]), 0, 'nothing is news the first time this server sees a template');
+    assert.equal(eventsFor(name).length, 0);
+    const before = S.logs.length;
+    assert.equal(TE.observeTemplates([g(name, { category: 'MARKETING' })]), 1);
+    const [e] = eventsFor(name);
+    assert.deepEqual([e.kind, e.from, e.to, e.seen, e.source], ['category', 'UTILITY', 'MARKETING', false, 'poll']);
+    assert.ok(S.logs.slice(before).some(l => l.level === 'warn' && l.msg.includes(name) && /MARKETING/.test(l.msg)));
+    assert.equal(getTemplateRow(name, 'en_US').category, 'MARKETING', 'the stored row follows Meta, so the cost estimate does');
+    assert.equal(TE.observeTemplates([g(name, { category: 'MARKETING' })]), 0, 'the same list again is not news');
+    assert.equal(eventsFor(name).length, 1);
+  });
+
+  test('a move Graph already reports on first sight, and an announced one, are each recorded once', () => {
+    const name = fresh('prev');
+    TE.observeTemplates([g(name, { category: 'MARKETING', previousCategory: 'UTILITY' })]);
+    assert.deepEqual(eventsFor(name).map(e => [e.kind, e.from, e.to]), [['category', 'UTILITY', 'MARKETING']],
+      'a recategorisation from before this server watched is still worth an appeal (Meta allows 60 days)');
+    const soon = fresh('soon');
+    TE.observeTemplates([g(soon, { correctCategory: 'MARKETING' })]);
+    TE.observeTemplates([g(soon, { correctCategory: 'MARKETING' })]);
+    assert.deepEqual(eventsFor(soon).map(e => [e.kind, e.from, e.to, e.effectiveAt]), [['category_soon', 'UTILITY', 'MARKETING', null]]);
+  });
+
+  test('a webhook and a poll that see the same change record it once, and a replay records nothing', () => {
+    const name = fresh('both');
+    const saved = CFG.wabaId; CFG.wabaId = 'te-ours';
+    const env = { object: 'whatsapp_business_account', entry: [{ id: 'te-ours', time: 1765100000, changes: [{ field: 'message_template_status_update',
+      value: { event: 'PAUSED', message_template_id: 77, message_template_name: name, message_template_language: 'en_US',
+               reason: 'NONE', other_info: { title: 'FIRST_PAUSE', description: 'Paused for 3 hours' } } }] }] };
+    try {
+      TE.observeTemplates([g(name)]);
+      processEnvelope(env);
+      processEnvelope(env);
+      TE.observeTemplates([g(name, { status: 'PAUSED' })]);
+      const ev = eventsFor(name);
+      assert.equal(ev.length, 1, 'one change, however many ways it arrived');
+      assert.deepEqual([ev[0].kind, ev[0].from, ev[0].to, ev[0].source, ev[0].templateId], ['status', 'APPROVED', 'PAUSED', 'webhook', '77']);
+      assert.match(ev[0].reason, /FIRST_PAUSE.*3 hours/, 'Meta\'s own words about the pause are kept');
+    } finally { CFG.wabaId = saved; }
+  });
+
+  test('a notice from an account this server cannot confirm is never stored as ours', () => {
+    const name = fresh('theirs');
+    const saved = CFG.wabaId; CFG.wabaId = '';
+    try {
+      processEnvelope({ object: 'whatsapp_business_account', entry: [{ id: 'someone-else', changes: [{ field: 'message_template_quality_update',
+        value: { message_template_name: name, message_template_language: 'en', previous_quality_score: 'GREEN', new_quality_score: 'RED' } }] }] });
+      assert.equal(eventsFor(name).length, 0, 'the banner is louder than a log line, so it needs the account proven');
+    } finally { CFG.wabaId = saved; }
+  });
+
+  testAsync('the routes list changes with where to appeal, and dismissing keeps the history', async () => {
+    const name = fresh('route');
+    TE.observeTemplates([g(name)]);
+    TE.observeTemplates([g(name, { category: 'MARKETING' })]);
+    const a = express(); a.use(express.json()); a.use('/api', require('./src/routes/templates'));
+    const srv = http.createServer(a); await new Promise(r => srv.listen(0, r));
+    const url = p => `http://127.0.0.1:${srv.address().port}/api${p}`;
+    try {
+      const list = await (await fetch(url('/template-events'))).json();
+      const mine = list.events.find(e => e.name === name);
+      assert.ok(mine && !mine.seen);
+      assert.ok(list.unseen >= 1);
+      assert.match(list.manageUrl, /^https:\/\/business\.facebook\.com\//, 'Meta documents no appeal API, so the link is where the operator goes');
+      assert.match(list.appealSteps, /Request Review/);
+      assert.match(list.appealSteps, /60 days/);
+      const bad = await fetch(url('/template-events/seen'), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ids: 'all' }) });
+      assert.equal(bad.status, 400);
+      const ok = await (await fetch(url('/template-events/seen'), { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ids: [mine.id] }) })).json();
+      assert.equal(ok.marked, 1);
+      const after = (await (await fetch(url('/template-events'))).json()).events.find(e => e.id === mine.id);
+      assert.equal(after.seen, true, 'dismissed, and still in the history');
+    } finally { srv.close(); }
+  });
+
+  test('a utility cap for category misuse pauses the campaign instead of walking the list into it', () => {
+    const { haltsCampaign, explainError } = require('./src/lib/errors');
+    assert.equal(haltsCampaign(131064), true, 'every utility send fails for days while the cap holds');
+    assert.match(explainError(131064), /MARKETING/);
+    assert.doesNotMatch(explainError(131064), /as UTILITY/, 'never suggest sending promotions as UTILITY');
+  });
+
+  test('.env.example names every setting the code reads, and holds no value', () => {
+    const pathx = require('path');
+    const example = fs.readFileSync(pathx.join(__dirname, '.env.example'), 'utf8');
+    const listed = new Set([...example.matchAll(/^([A-Z][A-Z0-9_]*)=/gm)].map(m => m[1]));
+    const valued = [...example.matchAll(/^([A-Z][A-Z0-9_]*)=(.+)$/gm)].map(m => m[1]);
+    assert.deepEqual(valued, [], 'an example with a value in it is one copy-paste from a leaked token');
+    const walk = d => fs.readdirSync(d, { withFileTypes: true }).flatMap(e =>
+      e.isDirectory() ? walk(pathx.join(d, e.name)) : [pathx.join(d, e.name)]);
+    const src = [pathx.join(__dirname, 'server.js'), ...walk(pathx.join(__dirname, 'src'))].filter(f => f.endsWith('.js'))
+      .map(f => fs.readFileSync(f, 'utf8')).join('\n');
+    const used = new Set([...src.matchAll(/(?:process\.env|env)\.([A-Z][A-Z0-9_]*)/g)].map(m => m[1]));
+    const internal = new Set(['NODE_ENV', 'RENDER', 'WA_DB_PATH', 'WA_MEDIA_DIR', 'WA_UPLOAD_DIR', 'FRONTEND_URL']);
+    const missing = [...used].filter(k => !listed.has(k) && !internal.has(k));
+    assert.deepEqual(missing, [], 'a new business sets up from this file: a setting missing here is one nobody knows to set');
   });
 }
 

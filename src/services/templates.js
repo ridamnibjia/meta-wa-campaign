@@ -1,10 +1,11 @@
 'use strict';
 const { CFG, LIMITS, OPT_OUT_LABEL, TIMEOUTS } = require('../config');
 const { db } = require('../lib/db');
-const { S, log, campaignActive } = require('../state');
+const { S, log, emit, campaignActive } = require('../state');
 const { graphHeaders, graphUrl, graphSend, resolveWabaId } = require('./graph');
 const { explainError } = require('../lib/errors');
 const { broadcast } = require('./status');
+const { observeTemplates } = require('./templateEvents');
 
 // ── Template composition ───────────────────────────────────────────────────────
 // Meta template names: lowercase, [a-z0-9_] only. Anything else is rejected.
@@ -86,11 +87,15 @@ const BUTTON_LABEL   = { QUICK_REPLY: 'quick-reply', URL: 'URL', PHONE_NUMBER: '
 
 // Server-side pre-flight. Catches the documented rejection causes before we
 // spend a Graph call and a review cycle on them.
-function validateTemplateInput({ displayName, bodyText, footerText, sampleValues = [], category,
+function validateTemplateInput({ displayName, bodyText, footerText, sampleValues = [], category, language,
                                  headerFormat, headerText, headerSample, headerAssetId,
                                  buttons = [], addOptOut = true }) {
   const errors = [];
   const body   = String(bodyText || '').trim();
+  // Meta's codes are a language, optionally _ and a region (en, hi, pt_BR, fil); anything else is refused at Meta after review.
+  if (language !== undefined && !/^[a-z]{2,3}(_[A-Z]{2})?$/.test(String(language))) {
+    errors.push(`"${language}" is not a Meta language code — use one like en, en_US, hi, ar or pt_BR (the list is under Language when you create a template)`);
+  }
 
   if (!String(displayName || '').trim()) errors.push('Template name is required');
   if (!body) errors.push('Message body is required');
@@ -264,9 +269,13 @@ function shapeTemplate(t) {
   const part = (type, extra = () => true) => (t.components || []).find(c => c.type === type && extra(c));
   return {
     ...sendShape(t.components),
+    id:             t.id || null,
     name:           t.name,
     status:         t.status,
     category:       t.category,
+    // Before a change: the category Meta moved it from. Different from category: a move Meta has announced.
+    previousCategory: t.previous_category || null,
+    correctCategory:  t.correct_category || null,
     language:       t.language,
     qualityScore:   t.quality_score?.score || null,
     // Graph returns the string "NONE" — not null — when a template was never
@@ -297,7 +306,7 @@ async function fetchTemplates(name) {
     return { error: 'WABA_ID is not set. Copy it from Meta for Developers → your app → WhatsApp → API Setup ("WhatsApp Business Account ID"), put it in .env, and restart.' };
   }
   let url = `https://graph.facebook.com/${CFG.apiVersion}/${wabaId}/message_templates`
-    + `?limit=200&fields=name,status,category,language,quality_score,rejected_reason,components`
+    + `?limit=200&fields=id,name,status,category,previous_category,correct_category,language,quality_score,rejected_reason,components`
     + (name ? `&name=${encodeURIComponent(name)}` : '');
   const all = [];
   for (let page = 0; page < MAX_TEMPLATE_PAGES && url; page++) {
@@ -306,7 +315,22 @@ async function fetchTemplates(name) {
     all.push(...(data.data || []));
     url = data.paging?.next || null;
   }
-  return { found: !!all.length, templates: all.map(shapeTemplate) };
+  const templates = all.map(shapeTemplate);
+  // Graph is our own account's truth, so every fetch is also a check for what Meta changed since the last one.
+  if (observeTemplates(templates)) emit('template-events');
+  return { found: !!all.length, templates };
+}
+
+// Every 6 hours, and a minute after boot: a recategorisation is caught even when nobody opens the dashboard or subscribes the webhook.
+const TEMPLATE_WATCH_MS = 6 * 60 * 60 * 1000;
+function startTemplateWatch() {
+  const check = () => {
+    if (!CFG.accessToken) return;
+    fetchTemplates().then(r => { if (r?.error) log('info', `Template check skipped: ${r.error}`); })
+      .catch(e => log('info', `Template check skipped: ${e.message}`));
+  };
+  setTimeout(check, 60 * 1000).unref();
+  setInterval(check, TEMPLATE_WATCH_MS).unref();
 }
 
 // Validate template — fetches status, category, language, body text from Meta
@@ -519,7 +543,7 @@ async function deleteTemplate(name) {
 
 module.exports = {
   slugify, templateVars, sanitizeParam, slotText, paramsFor, extraComponents, sendShape, renderBody, validateTemplateInput, buildTemplatePayload,
-  shapeTemplate, fetchTemplates, validateTemplate, resizeParamValues, adoptTemplate,
+  shapeTemplate, fetchTemplates, validateTemplate, resizeParamValues, adoptTemplate, startTemplateWatch,
   templateLocked, namedVariableMsg, deleteTemplate, graphSend,
   BUTTON_LIMITS, MAX_BUTTONS, saveTemplateRow, getTemplateRow,
 };

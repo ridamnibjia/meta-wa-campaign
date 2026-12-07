@@ -206,6 +206,7 @@ if (require.main === module) {
   // reminder and for retrying a drain a fault stopped, plus one pass now so a
   // backlog held across the restart goes out if the window is still open.
   require('./src/services/forward').startForwarding();
+  require('./src/services/templates').startTemplateWatch();
   // Loopback (CFG.bindHost) unless BIND_HOST says otherwise: a caller who can
   // connect to the port directly — rather than through cloudflared — can put
   // anything in X-Forwarded-For, which `trust proxy 1` above would then trust,
