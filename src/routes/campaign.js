@@ -238,8 +238,17 @@ router.post('/start', async (req, res) => {
 
 // USER_PAUSE, not a literal: this exact string is what resumeIfInterrupted reads
 // on the next boot to tell an operator's pause from one the loop gave itself.
-router.post('/pause',  (req, res) => { flags.pauseFlag = true;  S.phase = 'paused'; S.pauseReason = USER_PAUSE; saveCampaignNow(); broadcast(); log('info', 'Paused'); res.json({ ok: true }); });
+// Only a live campaign pauses: a "paused" idle run is a pause the next boot would try to honour.
+router.post('/pause',  (req, res) => {
+  if (!campaignActive()) return res.json({ ok: false, error: 'No campaign is sending, so there is nothing to pause.' });
+  flags.pauseFlag = true;  S.phase = 'paused'; S.pauseReason = USER_PAUSE; saveCampaignNow(); broadcast(); log('info', 'Paused'); res.json({ ok: true });
+});
 router.post('/resume', (req, res) => {
+  // Only a pause resumes: on an idle run this started the loop without one of the checks Start makes.
+  if (S.phase !== 'paused') {
+    return res.json({ ok: false, error: S.phase === 'idle' || S.phase === 'done'
+      ? 'Nothing is paused — press Start to send this list.' : 'Nothing is paused — the campaign is already sending.' });
+  }
   // A pause the loop gave itself — daily cap, quiet hours, rate limit — is a
   // condition Resume cannot beat: the loop is asleep in sleepUntil(), which
   // only wakes on stop/pause flags, so flipping the phase here painted

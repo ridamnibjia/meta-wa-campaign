@@ -99,6 +99,21 @@ router.post('/config', (req, res) => {
         : 'A campaign is sending right now — stop it before changing the attachment.' });
     }
   }
+  // Where and how every remaining send goes: the number, the Marketing Messages switch, the category.
+  if (campaignActive()) {
+    const changes = [
+      phoneNumberId && phoneNumberId !== CFG.phoneNumberId && 'the Phone Number ID',
+      typeof req.body.mmLite === 'boolean' && req.body.mmLite !== !!S.config.mmLite && 'the Marketing Messages API switch',
+      templateCategory && templateCategory !== S.config.templateCategory && 'the template category',
+    ].filter(Boolean);
+    if (changes.length) return res.json({ ok: false, error: `A campaign is sending right now — stop it before changing ${changes.join(' or ')}.` });
+  }
+  // Validated before anything is written; an hour is the ceiling, past which a campaign never visibly moves.
+  const hasDelay = delaySec !== undefined && delaySec !== null && String(delaySec).trim() !== '';
+  const delayN = hasDelay ? Number(String(delaySec).trim()) : null;
+  if (hasDelay && !(Number.isInteger(delayN) && delayN >= 1 && delayN <= 3600)) {
+    return res.json({ ok: false, error: 'Delay between sends must be a whole number of seconds from 1 to 3600 (one hour).' });
+  }
   if (phoneNumberId)    CFG.phoneNumberId    = phoneNumberId;
   if (accessToken)      CFG.accessToken      = accessToken;
   if (wabaId)           CFG.wabaId           = wabaId;
@@ -118,13 +133,7 @@ router.post('/config', (req, res) => {
     return Number.isInteger(n) ? n : null;
   };
 
-  if (delaySec !== undefined && delaySec !== null && String(delaySec).trim() !== '') {
-    const n = asInt(delaySec);
-    if (n === null || n < 1) {
-      return res.json({ ok: false, error: 'Delay between sends must be a whole number of seconds, 1 or more.' });
-    }
-    S.config.delaySec = n;
-  }
+  if (hasDelay) S.config.delaySec = delayN;
   // 0 is a legitimate value and means "no cap of mine" — the warm-up ladder and
   // Meta's own messaging tier are then the only ceilings. `if (dailyCap)` could
   // not express it, so an operator who typed 0 silently kept their old cap.

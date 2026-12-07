@@ -11232,6 +11232,61 @@ console.log('\nsend pipeline — params, ambiguous sends, account faults, test s
       assert.equal(ok.ok, true, 'an hour later the window has room again');
     });
   });
+
+  // ── A6 / A12 / A14: controls that only mean something in the right state ──────
+  testAsync('Pause needs a live campaign, and Resume needs a paused one', async () => {
+    const saved = { phase: M.S.phase, reason: M.S.pauseReason, pf: M.flags.pauseFlag, run: M.S.currentRunId };
+    try {
+      M.S.currentRunId = M.startRun('pause-idle');
+      M.buildRun(M.S.currentRunId, [{ dialStr: '919000044701', name: 'Asha' }]);
+      Object.assign(M.S, { phase: 'idle', pauseReason: null }); M.flags.pauseFlag = false;
+      const p = await callRoute('post', '/pause');
+      assert.equal(p.ok, false, 'pausing nothing painted "paused" over an idle screen, and the next boot read it as a pause');
+      assert.equal(M.S.phase, 'idle');
+      const r = await callRoute('post', '/resume');
+      assert.equal(r.ok, false, 'Resume on an idle run started the loop without a single check Start makes');
+      assert.equal(M.flags.running, false, 'no loop was started');
+      M.S.phase = 'running';
+      assert.equal((await callRoute('post', '/resume')).ok, false, 'nothing to resume while it is sending');
+    } finally {
+      Object.assign(M.S, { phase: saved.phase, pauseReason: saved.reason, currentRunId: saved.run }); M.flags.pauseFlag = saved.pf;
+    }
+  });
+
+  testAsync('the delay between sends is 1 to 3600 seconds, and a refusal writes nothing', async () => {
+    const saved = { delay: M.S.config.delaySec, phone: cfgS.phoneNumberId };
+    try {
+      for (const bad of [0, 3601, 86400]) {
+        const r = await settingsRoute('/config', { delaySec: bad, phoneNumberId: 'phone-should-not-land' });
+        assert.equal(r.ok, false, `${bad} s: a day between sends is a campaign that never visibly moves`);
+        assert.match(r.error, /1.*3600/, 'the sentence names the range');
+        assert.equal(cfgS.phoneNumberId, saved.phone, 'nothing else in the request landed either');
+      }
+      assert.equal((await settingsRoute('/config', { delaySec: 3600 })).ok, true);
+      assert.equal(M.S.config.delaySec, 3600);
+    } finally { M.S.config.delaySec = saved.delay; cfgS.phoneNumberId = saved.phone; }
+  });
+
+  testAsync('the sending number, the Marketing Messages switch and the category are locked while a campaign is live', async () => {
+    const saved = { phase: M.S.phase, phone: cfgS.phoneNumberId, mm: M.S.config.mmLite, cat: M.S.config.templateCategory };
+    try {
+      M.S.phase = 'waiting';
+      for (const [body, what] of [
+        [{ phoneNumberId: 'another-number' }, 'the number every remaining contact would hear from'],
+        [{ mmLite: !M.S.config.mmLite }, 'the endpoint the rest of the list goes through'],
+        [{ templateCategory: M.S.config.templateCategory === 'UTILITY' ? 'MARKETING' : 'UTILITY' }, 'which endpoint and price apply'],
+      ]) {
+        const r = await settingsRoute('/config', body);
+        assert.equal(r.ok, false, `changing ${what} mid-campaign`);
+        assert.match(r.error, /stop it/i);
+      }
+      assert.equal(cfgS.phoneNumberId, saved.phone);
+      assert.equal((await settingsRoute('/config', { phoneNumberId: saved.phone, mmLite: saved.mm })).ok, true, 're-sending the same values is not a change');
+    } finally {
+      Object.assign(M.S, { phase: saved.phase }); cfgS.phoneNumberId = saved.phone;
+      M.S.config.mmLite = saved.mm; M.S.config.templateCategory = saved.cat;
+    }
+  });
 }
 
 // ── Campaign retries: honest status, real dates, final Stop ────────────────────
