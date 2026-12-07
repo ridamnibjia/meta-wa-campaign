@@ -2612,7 +2612,7 @@ test('the schema creates every table', () => {
   const d = openDb(':memory:');
   const names = d.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map(r => r.name);
   assert.deepEqual(names, ['campaign_runs', 'contacts', 'csv_uploads', 'forward_reminders', 'forwards', 'media', 'media_assets',
-                           'messages', 'run_recipients', 'suppressed', 'templates', 'threads',
+                           'messages', 'repairs', 'run_recipients', 'suppressed', 'templates', 'threads',
                            'webhook_events']);
 });
 test('the schema creates the thread and run indexes', () => {
@@ -3405,6 +3405,133 @@ console.log('\nidentity — who a person is (B1, BSUIDs, B5, B10, B12, B13, B17)
         assert.deepEqual(bad.body.invalid, ['hello'], 'and anything unreadable is handed back, not silently dropped');
       }, 'contacts');
     } finally { wipe(...everyKey(PHONES)); }
+  });
+
+  // ── B1 repair: rows the old code already filed under a stranger ─────────────
+  // A private database per test, seeded the way the old code left it, so the repair can be run, asserted and re-run.
+  const { repairMiskeyedIdentities, REPAIR_NAME } = require('./src/services/repair');
+  const seedCorrupt = () => {
+    const d = openDb(':memory:');
+    const t1 = 1765000000000, t2 = t1 + 60000, t3 = t1 + 120000, t4 = t1 + 180000;
+    const msg = d.prepare('INSERT INTO messages (wamid, wa_id, dir, type, body, raw, at) VALUES (?, ?, ?, ?, ?, ?, ?)');
+    const thread = d.prepare('INSERT INTO threads (wa_id, name, unread, last_inbound_at, last_at) VALUES (?, ?, ?, ?, ?)');
+    const tap = from => JSON.stringify({ from, id: 'x', type: 'button', button: { text: OPT_OUT_LABEL } });
+    const text = from => JSON.stringify({ from, id: 'x', type: 'text', text: { body: 'hi' } });
+    // Singapore: a chat and an opt-out tap filed under 91+, one reply sent to that stranger, and a later chat filed right.
+    msg.run('w-sg-1', '916591234567', 'in', 'text', 'hi', text(SG), t1);
+    msg.run('w-sg-2', '916591234567', 'in', 'button', OPT_OUT_LABEL, tap(SG), t2);
+    msg.run('w-sg-3', '916591234567', 'out', 'text', 'sure, sending it', null, t3);
+    msg.run('w-sg-4', SG, 'in', 'text', 'hello again', text(SG), t4);
+    thread.run('916591234567', 'Asha', 2, t2, t3);
+    thread.run(SG, SG, 1, t4, t4);
+    d.prepare("INSERT INTO contacts (phone, name, first_seen, enabled, disabled_reason, disabled_at) VALUES ('916591234567', 'Asha', ?, 0, 'opt_out', ?)").run(t2, t2);
+    d.prepare("INSERT INTO suppressed (phone, reason, at) VALUES ('916591234567', 'opt_out', ?)").run(t2);
+    // Denmark: an opt-out tap filed under 91+, at a number a real Indian customer also writes from.
+    msg.run('w-dk-1', '914512345678', 'in', 'button', OPT_OUT_LABEL, tap(DK), t1);
+    msg.run('w-dk-2', '914512345678', 'in', 'text', 'namaste', text('914512345678'), t2);
+    thread.run('914512345678', 'Rahul', 2, t2, t2);
+    d.prepare("INSERT INTO suppressed (phone, reason, at) VALUES ('914512345678', 'opt_out', ?)").run(t1);
+    // A Singapore CSV contact the operator switched off by hand, which the old code wrote under 91+ (the alias).
+    d.prepare("INSERT INTO contacts (phone, name, first_seen, enabled) VALUES ('6598765432', 'Marco', ?, 1)").run(t1);
+    d.prepare("INSERT INTO suppressed (phone, reason, at) VALUES ('916598765432', 'manual', ?)").run(t3);
+    // Rows that are already right and must not move: an Indian chat, a username user, a migrated row with no envelope.
+    msg.run('w-in-1', IN, 'in', 'text', 'hi', text(IN), t1);
+    msg.run('w-bs-1', BS, 'in', 'text', 'hi', JSON.stringify({ from_user_id: BS, id: 'x', type: 'text' }), t1);
+    msg.run('w-old-1', '919000000777', 'in', 'text', 'from inbox.json', null, t1);
+    // A forward queued for the mirror's own chat: an echo, once the chat is filed under the mirror's number.
+    d.prepare('INSERT INTO forwards (wamid, queued_at) VALUES (?, ?)').run('w-sg-1', t1);
+    return { d, t1, t2, t3, t4 };
+  };
+  const rowsOf = (d, k) => d.prepare('SELECT wamid FROM messages WHERE wa_id = ? ORDER BY wamid').all(k).map(r => r.wamid);
+
+  test('B1 repair: mis-filed chats move to the right person, merging into the thread they already have', () => {
+    const { d, t2, t4 } = seedCorrupt();
+    const r = repairMiskeyedIdentities({ handle: d, forwardTo: SG });
+    assert.equal(r.skipped, false);
+    assert.deepEqual(rowsOf(d, SG), ['w-sg-1', 'w-sg-2', 'w-sg-4'], 'every chat Singapore sent is now in Singapore\'s thread');
+    assert.deepEqual(rowsOf(d, '916591234567'), ['w-sg-3'],
+      'the reply that was POSTed to the stranger stays with the number it went to — it never reached Singapore');
+    const sg = d.prepare('SELECT * FROM threads WHERE wa_id = ?').get(SG);
+    assert.equal(sg.unread, 3, 'unread is summed, so nothing the customer wrote loses its badge');
+    assert.equal(sg.last_inbound_at, t4, 'the window is the newest inbound of the two');
+    assert.equal(sg.name, 'Asha', 'the real name beats a bare number');
+    const stranger = d.prepare('SELECT * FROM threads WHERE wa_id = ?').get('916591234567');
+    assert.equal(stranger.last_inbound_at, 0, 'the stranger never wrote, so their thread has no reply window');
+    assert.equal(stranger.unread, 0);
+    assert.equal(stranger.name, null, 'and no longer wears Asha\'s name');
+    assert.deepEqual(rowsOf(d, DK), ['w-dk-1'], 'Denmark\'s tap moves');
+    assert.deepEqual(rowsOf(d, '914512345678'), ['w-dk-2'], 'the real Indian customer at that number keeps their chat');
+    assert.equal(d.prepare('SELECT unread FROM threads WHERE wa_id = ?').get(DK).unread, 1, 'one unread moves with the one chat');
+    assert.equal(d.prepare('SELECT unread FROM threads WHERE wa_id = ?').get('914512345678').unread, 1);
+    for (const k of ['w-in-1', 'w-bs-1', 'w-old-1']) {
+      assert.equal(d.prepare('SELECT wa_id FROM messages WHERE wamid = ?').get(k).wa_id,
+        { 'w-in-1': IN, 'w-bs-1': BS, 'w-old-1': '919000000777' }[k], `${k}: a row with no evidence against its key is not touched`);
+    }
+    assert.equal(d.prepare("SELECT count(*) AS n FROM forwards WHERE wamid = 'w-sg-1'").get().n, 0,
+      'the mirror\'s own chat queued as a forward is an echo once filed under the mirror, and is dropped');
+    assert.equal(r.echoes, 1);
+    assert.ok(t2);
+  });
+
+  test('B1 repair: an opt-out tap is re-recorded under the right number; the stranger\'s copy goes only when the tap was its only evidence', () => {
+    const { d, t1, t2 } = seedCorrupt();
+    const r = repairMiskeyedIdentities({ handle: d, forwardTo: '' });
+    const sup = k => d.prepare('SELECT reason, at FROM suppressed WHERE phone = ?').get(k);
+    const row = k => d.prepare('SELECT * FROM contacts WHERE phone = ?').get(k);
+    assert.deepEqual({ ...sup(SG) }, { reason: 'opt_out', at: t2 }, 'Singapore asked to stop, dated by their own tap');
+    assert.equal(row(SG).enabled, 0, 'and their contact row says so');
+    assert.equal(sup('916591234567'), undefined, 'the stranger\'s copy had only the mis-filed tap behind it, so it goes');
+    assert.equal(row('916591234567'), undefined, 'with the phantom contact the tap created');
+    assert.deepEqual({ ...sup(DK) }, { reason: 'opt_out', at: t1 }, 'Denmark asked to stop');
+    assert.equal(sup('914512345678')?.reason, 'opt_out',
+      'a real person writes from the Indian number, so its opt-out is kept — failing closed');
+    assert.equal(sup('6598765432')?.reason, 'manual',
+      'a switch-off the old code wrote under the alias is carried to the contact it was about, or they get messaged again');
+    assert.equal(row('6598765432').enabled, 0, 'and the directory shows them off');
+    assert.equal(sup('916598765432')?.reason, 'manual', 'the alias keeps its row: nothing proves it is only an artifact');
+    assert.deepEqual([r.optOuts, r.carried, r.removed], [2, 1, 1]);
+  });
+
+  test('B1 repair: one transaction, run once, and a second run would change nothing anyway', () => {
+    const { d } = seedCorrupt();
+    d.exec("CREATE TRIGGER boom BEFORE INSERT ON repairs BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+    assert.throws(() => repairMiskeyedIdentities({ handle: d }), /disk full/);
+    assert.deepEqual(rowsOf(d, SG), ['w-sg-4'], 'a repair that cannot record itself undoes everything it did');
+    assert.ok(d.prepare("SELECT 1 FROM suppressed WHERE phone = '916591234567'").get(), 'including the suppression moves');
+    d.exec('DROP TRIGGER boom');
+
+    const first = repairMiskeyedIdentities({ handle: d });
+    assert.equal(first.skipped, false);
+    assert.match(d.prepare('SELECT summary FROM repairs WHERE name = ?').get(REPAIR_NAME).summary, /re-filed/,
+      'the marker says what the repair did, for Diagnostics');
+    assert.equal(repairMiskeyedIdentities({ handle: d }).skipped, true, 'the marker in the database stops a second run');
+
+    const snap = () => JSON.stringify([d.prepare('SELECT * FROM messages ORDER BY wamid').all(),
+      d.prepare('SELECT * FROM threads ORDER BY wa_id').all(), d.prepare('SELECT * FROM suppressed ORDER BY phone').all(),
+      d.prepare('SELECT * FROM contacts ORDER BY phone').all()]);
+    const before = snap();
+    d.prepare('DELETE FROM repairs WHERE name = ?').run(REPAIR_NAME);
+    const again = repairMiskeyedIdentities({ handle: d });
+    assert.deepEqual([again.messages, again.optOuts, again.carried, again.removed], [0, 0, 0, 0],
+      'with the marker gone the evidence is gone too: every moved row now matches its own envelope');
+    assert.equal(snap(), before, 'so a lost marker costs a scan, never a second edit');
+  });
+
+  test('B1 repair: server.js runs it at boot, after the config load and only when started directly', () => {
+    const src = require('fs').readFileSync(require('path').join(__dirname, 'server.js'), 'utf8');
+    const boot = src.slice(src.indexOf('if (require.main === module)'));
+    assert.match(boot, /resumeIfInterrupted\(\);[\s\S]*repairMiskeyedIdentities\(\{ forwardTo: S\.config\.forwardTo \}\)/,
+      'it needs the mirror number campaign.json holds, and must never run at require time — npm test would repair its own fixtures');
+  });
+
+  test('B1 repair: what it did is on the Diagnostics page', () => {
+    testDb.prepare('INSERT OR REPLACE INTO repairs (name, ran_at, summary) VALUES (?, ?, ?)')
+      .run('identity-test', 1765000000000, '3 messages re-filed');
+    try {
+      const rep = require('./src/services/diagnostics').snapshot().repairs;
+      assert.ok(rep.some(x => x.name === 'identity-test' && x.summary === '3 messages re-filed' && x.ranAt === 1765000000000),
+        'an operator wondering why a thread moved can read that it was this repair');
+    } finally { testDb.prepare("DELETE FROM repairs WHERE name = 'identity-test'").run(); }
   });
 }
 

@@ -121,6 +121,13 @@ CREATE TABLE IF NOT EXISTS suppressed (
   at     INTEGER NOT NULL
 );
 
+-- One-time data repairs, each marked in the same transaction as its edits, so it runs once and Diagnostics can say what it did.
+CREATE TABLE IF NOT EXISTS repairs (
+  name    TEXT PRIMARY KEY,
+  ran_at  INTEGER NOT NULL,
+  summary TEXT
+);
+
 -- Provenance. Which upload introduced which contacts, and what the file was.
 -- skipped_count is the number this app used to throw away in silence.
 CREATE TABLE IF NOT EXISTS csv_uploads (

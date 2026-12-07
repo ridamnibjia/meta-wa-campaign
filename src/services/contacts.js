@@ -47,13 +47,15 @@ const upsertContact = db.prepare(`
     fields_json = COALESCE(excluded.fields_json, contacts.fields_json)
 `);
 
-const reapplySuppression = db.prepare(`
+// Exported so the identity repair switches contacts off by the very same rule.
+const REAPPLY_SUPPRESSION_SQL = `
   UPDATE contacts
      SET enabled         = 0,
          disabled_reason = (SELECT s.reason FROM suppressed s WHERE s.phone = contacts.phone),
          disabled_at     = (SELECT s.at     FROM suppressed s WHERE s.phone = contacts.phone)
    WHERE enabled = 1 AND phone IN (SELECT phone FROM suppressed)
-`);
+`;
+const reapplySuppression = db.prepare(REAPPLY_SUPPRESSION_SQL);
 
 const insertUpload = db.prepare(`
   INSERT INTO csv_uploads (uploaded_at, filename, row_count, new_count, skipped_count, duplicate_count)
@@ -318,7 +320,7 @@ function migrateOptOuts(files = FILES) {
 }
 
 module.exports = {
-  REASONS, isDisabled, isEnabled, disable, enable, markMessaged,
+  REASONS, REAPPLY_SUPPRESSION_SQL, isDisabled, isEnabled, disable, enable, markMessaged,
   upsertFromCsv, list, disabledRows, counts, getRow: p => getRow.get(personKey(p) || ''),
   page, rename, remove,
   migrateOptOuts,
