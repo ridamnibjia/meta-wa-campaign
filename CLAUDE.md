@@ -1348,7 +1348,12 @@ the truth, even mid-campaign, because Meta is already billing it that way (the
 as `en_US` because these webhooks write `en-US`. `message_template_quality_update`
 YELLOW/RED and every `account_update` ban, scheduled ban, restriction (with its
 end) and violation are log lines at warn/error; REINSTATE is success. All of them
-are ignored for another account's `entry.id`.
+are ignored for another account's `entry.id`, and the category write needs more:
+`provenOurs` — `WABA_ID` known AND equal to `entry.id`. `forOurAccount` lets an
+unknown account through, which is fine for a log line and wrong for a write: one
+Meta app serving several businesses would let theirs reprice ours. Unconfirmed,
+the change is said with the setting to add. The row has no Meta template id, so
+name + language within the confirmed account is the match.
 
 **Test sends are rows like any other, marked.** `messages.test = 1` keeps them in
 today's cap (owner decision above) but out of the warm-up's sending days — a test
