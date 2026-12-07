@@ -1,4 +1,5 @@
 'use strict';
+const { maskPhones } = require('./lib/mask');
 const { CFG } = require('./config');
 
 // ── Campaign state ─────────────────────────────────────────────────────────────
@@ -115,7 +116,9 @@ let io = null;
 const setIO = instance => { io = instance; };
 const emit = (event, payload) => { if (io) io.emit(event, payload); };
 
+// Every line is masked here, once, so no caller can forget (owner decision: numbers hidden in logs).
 function log(level, msg) {
+  msg = maskPhones(msg);
   const entry = { level, msg, time: new Date().toLocaleTimeString('en-IN', { hour12: false, timeZone: 'Asia/Kolkata' }) };
   S.logs.push(entry);
   if (S.logs.length > 500) S.logs.shift();

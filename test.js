@@ -6625,6 +6625,32 @@ console.log('\nC4 + batch isolation + username users at the webhook');
   });
 }
 
+console.log('\nC8 — customer numbers are masked in every log line');
+test('maskPhones hides +numbers and bare 10–13 digit runs, and leaves Meta ids, codes and amounts readable', () => {
+  const { maskPhones } = require('./src/lib/mask');
+  assert.equal(maskPhones('reply from Asha (+919000000123): hi'), 'reply from Asha (+9190•••••123): hi');
+  assert.equal(maskPhones('test send → +6591234567'), 'test send → +6591•••567', 'a 10-digit E.164 number too');
+  assert.equal(maskPhones('Recipient 919000000123 not in allowed list'), 'Recipient 9190•••••123 not in allowed list',
+    'Meta error text carries bare numbers');
+  assert.equal(maskPhones('add WABA_ID=102938475610293 to .env'), 'add WABA_ID=102938475610293 to .env',
+    'a 15-digit Meta id is an instruction the operator must be able to copy');
+  assert.equal(maskPhones('[131049] failed after 3 tries, ₹0.8631 each'), '[131049] failed after 3 tries, ₹0.8631 each');
+  assert.equal(maskPhones('wamid.HBgMOTE5MDAwMDAwMTIzFQIAERgS'), 'wamid.HBgMOTE5MDAwMDAwMTIzFQIAERgS', 'ids are not numbers');
+  assert.equal(maskPhones(null), '');
+});
+test('log() masks what it stores, broadcasts and prints — the raw number never leaves the process', () => {
+  const { log, S: St } = require('./src/state');
+  const out = console.log;
+  let printed = '';
+  console.log = line => { printed += line; };
+  try { log('info', 'reply from Rahul (+919000000777): call me on 9000000777'); }
+  finally { console.log = out; }
+  const last = St.logs.at(-1).msg;
+  assert.doesNotMatch(last, /9000000777/, 'the live log the dashboard shows');
+  assert.doesNotMatch(printed, /9000000777/, 'the server log on disk');
+  assert.match(last, /\+9190•+777/, 'still enough to tell two people apart');
+});
+
 console.log('\nsecurity headers');
 testAsync('the SPA shell and an API response both carry the baseline hardening headers', async () => {
   const s = http.createServer(app);
