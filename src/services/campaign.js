@@ -12,7 +12,7 @@ const { recordOutbound, funnelForRun, startRun, buildRun, nextPending,
         nextRetryForRun, progressForRun, senderThrottleUntil, slotFreesAt,
         finishEstimate, runLabelOf, runParams, setRunParams, callbackTag, claimHeldFor } = require('./messages');
 const { paramsFor, renderBody } = require('./templates');
-const { explainError, skipDisposition, haltsCampaign, disableReasonFor, requestNeverSent,
+const { explainError, skipDisposition, haltsCampaign, disableReasonFor, requestNeverSent, retryAfterMs,
         RETRY_BACKOFF_MS, RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition } = require('../lib/errors');
 const { deferIfQuiet, nextIstMidnight, istDateTime } = require('../lib/schedule');
 const { graphHeaders, fetchAccountInfo } = require('./graph');
@@ -246,11 +246,10 @@ async function sendTemplate(contact, { set = paramSet(), tag = null } = {}) {
     if (SKIPPABLE.includes(eff)) {
       return { ok: false, skip: true, error: msg, errorCode: eff, hint };
     }
-    // Rate limit: back off and retry same contact
+    // A limit on the ACCOUNT: the loop parks on this contact (rateWait). retryAfter is null when Meta named no time.
     if ([130429, 80007, 4].includes(code)) {
-      const retryMs = res.headers.get('retry-after')
-        ? parseInt(res.headers.get('retry-after')) * 1000 : 60000;
-      return { ok: false, rateLimit: true, error: msg, errorCode: code, retryAfter: retryMs, hint };
+      return { ok: false, rateLimit: true, error: msg, errorCode: code,
+               retryAfter: retryAfterMs(res.headers?.get?.('retry-after')), hint };
     }
     return { ok: false, error: msg, errorCode: code, hint };
   } catch (e) {
@@ -268,7 +267,7 @@ async function sendTemplate(contact, { set = paramSet(), tag = null } = {}) {
 const unknownOutcome = error => ({ ok: false, unknown: true, errorCode: -2, error, hint: explainError(-2) });
 
 // The in-loop backoff after a request that provably never left; an object so test.js can shorten it.
-const BACKOFF = { transientMs: 30000 };
+const BACKOFF = { transientMs: 30000, rateFloorMs: 1000, rateBaseMs: 60000, rateCapMs: 15 * 60000 };
 
 // ── Retrying a failure that was about the moment ───────────────────────────────
 // The ladders themselves — RETRY_BACKOFF_MS, RETRY_LADDERS, backoffFor,
@@ -284,23 +283,13 @@ const BACKOFF = { transientMs: 30000 };
 // nothing useful can be said about.
 const ANNOUNCE_WAIT_MS = 60000;
 
-// How many times in a row the loop will sleep off a rate limit for ONE contact
-// before handing them to the retry ladder and moving on.
-//
-// The in-loop backoff is right for a burst: Meta says "wait 60s", the loop
-// waits, the send goes through, nobody is inconvenienced. It is wrong for a
-// throughput limit the account is genuinely sitting against, because that branch
-// re-sends the SAME contact with no counter — a persistent 130429 parked a whole
-// campaign on contact #340 indefinitely, with the phase stuck on 'paused', every
-// other contact untouched, and nothing on screen saying it was one number rather
-// than the account.
-//
-// Three, because the useful case is a burst that clears in a minute or two.
-// After that it is not a hiccup, and the honest thing is to park that contact on
-// the ladder — 130429 / 80007 / 4 are all in skipDisposition's RETRY set, so the
-// hand-off costs nothing and picks them up hours later — and let the loop reach
-// everyone else in the meantime.
+// Inline re-sends after a request that provably never left, before the contact goes to the ladder instead.
 const RATE_LIMIT_RETRIES = 3;
+
+// How long the loop parks on an account-level rate limit: Meta's Retry-After, else 60 s doubling per repeat, capped.
+const rateWait = (n, retryAfter) => (retryAfter != null
+  ? Math.max(BACKOFF.rateFloorMs, retryAfter)
+  : Math.min(BACKOFF.rateCapMs, BACKOFF.rateBaseMs * 2 ** Math.max(0, n - 1)));
 
 // deferIfQuiet is lib/schedule.js's: one definition of night for the loop's
 // clock gate, both retry-deadline writers and the finish estimate.
@@ -666,6 +655,7 @@ async function campaignLoop() {
   // walk of the queue and means nothing across a restart, and the durable answer
   // — the ladder — is a column on the row.
   let rateLimited = { key: null, n: 0 };
+  let rateParks = 0;   // account-level rate limits in a row; any other answer ends the streak
   while (true) {
     // Only /stop and /reset set stopFlag, and both mean idle — so a Stop leaves
     // the campaign idle, whatever was painted since. It used to keep any phase
@@ -884,6 +874,7 @@ async function campaignLoop() {
     // The run's own values, read with the run id: S.config can be resized by a re-adopt or written by a page load.
     const set = runParams(runId) ?? paramSet();
     const result = await sendTemplate(contact, { set, tag: callbackTag(runId, c.seq, attempt) });
+    rateParks = result.rateLimit ? rateParks + 1 : 0;
     // ── A Stop that landed while this send was on the wire ────────────────────
     // /stop and /reset close the queue out synchronously and do not wait for
     // this await. A success falls through and is recorded as sent — it went out,
@@ -990,16 +981,21 @@ async function campaignLoop() {
       }
       const early = claimHeldFor(runId, c.seq);
       if (early) handleDeliveryFailure(early);
-    } else if ((result.rateLimit || result.transient) && rateLimited.n < RATE_LIMIT_RETRIES) {
-      // Counted per contact — the reset above guarantees this counter is about
-      // the contact in hand. A limit that clears after one wait is a burst and
-      // costs nobody anything; this branch re-sends the SAME contact with no
-      // counter, so a limit the account is genuinely sitting against parked the
-      // whole campaign on one number. Past the ceiling this condition is false
-      // and the row falls through to scheduleRetry below — 130429 / 80007 / 4
-      // are all in skipDisposition's RETRY set, so the ladder takes them.
+    } else if (result.rateLimit) {
+      // The account's limit, not this contact's: park the loop on them, row untouched, until Meta's time or rateWait's.
+      if (flags.pauseFlag || flags.stopFlag) continue;   // a pause or Stop that landed mid-send wins
+      const until = Date.now() + rateWait(rateParks, result.retryAfter);
+      S.phase = 'paused';
+      S.pauseReason = `Meta's rate limit for this account [${result.errorCode}] — sending resumes at ${istDateTime(until)}. Nobody was skipped.`;
+      log('warn', `${n} ${S.pauseReason}`);
+      saveCampaignNow(); broadcast();
+      await sleepUntil(until);
+      if (!flags.stopFlag && !flags.pauseFlag) { S.phase = 'running'; S.pauseReason = null; broadcast(); }
+      continue;   // the same contact, first
+    } else if (result.transient && rateLimited.n < RATE_LIMIT_RETRIES) {
+      // A request that never left, retried in place a few times; past the ceiling it falls through to the ladder.
       rateLimited = { key: rateKey, n: rateLimited.n + 1 };
-      const what = result.rateLimit ? 'Rate limit' : 'Network problem';
+      const what = 'Network problem';
       log('warn', `${what} — backing off ${Math.round(result.retryAfter / 1000)}s (${rateLimited.n} of ${RATE_LIMIT_RETRIES}). ${result.hint || result.error} [${result.errorCode}]`);
       // A Pause, a halt or a Stop that landed while this send was in flight
       // wins: painting "auto-resuming" over it promised a resume that never
@@ -1138,5 +1134,5 @@ module.exports = {
   startLoop, saveCampaign, saveCampaignNow, clearCampaignFile, loadCampaign, resumeIfInterrupted,
   campaignActive, campaignBlocker, scheduleRetry, handleDeliveryFailure, RETRY_BACKOFF_MS,
   RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition,
-  USER_PAUSE, RATE_LIMIT_RETRIES, BACKOFF, refreshQuality,
+  USER_PAUSE, RATE_LIMIT_RETRIES, BACKOFF, rateWait, refreshQuality,
 };

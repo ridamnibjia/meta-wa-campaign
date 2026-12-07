@@ -9627,76 +9627,29 @@ console.log('\na Reset that lands mid-send');
   });
 
   // ── A rate limit that does not clear must not own the campaign ──────────────
-  // The in-loop backoff re-sends the SAME contact, and it used to do so with no
-  // counter at all: a throughput limit the account is genuinely sitting against
-  // parked the whole run on one number, phase stuck on 'paused', every other
-  // contact untouched, and nothing on screen saying it was one number rather
-  // than the account. After RATE_LIMIT_RETRIES the contact goes to the ladder —
-  // 130429 is in skipDisposition's RETRY set — and the loop moves on.
-  testAsync('a rate limit that never clears hands the contact to the ladder instead of the campaign', async () => {
-    const saved = { token: CFGr.accessToken, phone: CFGr.phoneNumberId, fetch: global.fetch,
-                    days: [...W.days], enabled: W.enabled, delay: S.config.delaySec,
-                    cap: S.config.dailyCap, run: S.currentRunId, phase: S.phase };
-    const hadC = fsr.existsSync(FILESr.campaign);
-    const prevC = hadC ? fsr.readFileSync(FILESr.campaign) : null;
-    const hadW = fsr.existsSync(FILESr.warmup);
-    const prevW = hadW ? fsr.readFileSync(FILESr.warmup) : null;
-
-    CFGr.accessToken = 't'; CFGr.phoneNumberId = 'p';
-    S.config.delaySec = 0; S.config.dailyCap = 0; S.config.headerAssetId = null;
-    W.enabled = false;
-    if (!W.days.includes(todayKey())) W.days.push(todayKey());
-
-    const runId = startRun('rate-limited');
-    buildRun(runId, [{ dialStr: '919300000777', name: 'Throttled' }]);
-    S.currentRunId = runId;
-    S.phase = 'running';
-    flags.stopFlag = false; flags.pauseFlag = false;
-
-    // retry-after 0 so the backoff is instant and the test does not wait three
-    // real minutes to find out whether the ceiling exists.
-    let sends = 0;
-    global.fetch = async () => {
-      sends++;
-      return { ok: false, headers: new Map([['retry-after', '0']]),
-               json: async () => ({ error: { code: 130429, message: 'Throughput rate limit reached' } }) };
-    };
-
+  // 4 / 80007 / 130429 are limits on the ACCOUNT, so walking on to the next contact only meets them again,
+  // and handing this contact to the ladder punished one person for the account's pace. The loop parks instead.
+  testAsync('a rate limit that never clears parks the campaign, never the contact', async () => {
+    const savedFloor = M.BACKOFF.rateFloorMs;
+    M.BACKOFF.rateFloorMs = 5;   // a real timer: a zero wait never yields to the event loop
+    const to = [];
     try {
-      startLoop();
-      const until = Date.now() + 8000;
-      const rowQ = db.prepare('SELECT skipped_reason, error_code, attempts, retry_after FROM run_recipients WHERE run_id = ? AND phone = ?');
-      let row;
-      while (Date.now() < until) {
-        row = rowQ.get(runId, '919300000777');
-        if (row.skipped_reason === 'retry') break;
-        await new Promise(r => setTimeout(r, 25));
-      }
-      // The loop is now parked on a three-hour deadline, which is the correct
-      // place for it to be. Stop it so the suite is not.
-      flags.stopFlag = true;
-      const gone = Date.now() + 4000;
-      while (flags.running && Date.now() < gone) await new Promise(r => setTimeout(r, 25));
-
-      assert.equal(row.skipped_reason, 'retry',
-        'the contact belongs on the ladder — a rate limit is about the moment, so it is not a failure to report');
-      assert.equal(row.error_code, 130429, 'stamped with what Meta actually said, for the skip report');
-      assert.ok(row.retry_after > Date.now(),
-        'and parked on a real deadline rather than retried in a tight loop');
-      assert.equal(sends, RATE_LIMIT_RETRIES + 1,
-        `the ceiling has to bite: one send plus ${RATE_LIMIT_RETRIES} in-loop backoffs, then the ladder — `
-        + 'without it this contact is re-sent for as long as the limit lasts and nobody else is reached');
-      assert.equal(flags.running, false, 'and the loop lets go');
-    } finally {
-      global.fetch = saved.fetch;
-      CFGr.accessToken = saved.token; CFGr.phoneNumberId = saved.phone;
-      S.config.delaySec = saved.delay; S.config.dailyCap = saved.cap;
-      W.days = saved.days; W.enabled = saved.enabled;
-      S.currentRunId = saved.run; S.phase = saved.phase;
-      flags.stopFlag = false; flags.pauseFlag = false;
-      if (hadC) fsr.writeFileSync(FILESr.campaign, prevC); else fsr.rmSync(FILESr.campaign, { force: true });
-      if (hadW) fsr.writeFileSync(FILESr.warmup, prevW);   else fsr.rmSync(FILESr.warmup, { force: true });
-    }
+      await withLoop(async (u, o) => {
+        to.push(JSON.parse(o.body).to);
+        return { ok: false, headers: new Map([['retry-after', '0']]),
+                 json: async () => ({ error: { code: 130429, message: 'Throughput rate limit reached' } }) };
+      }, async h => {
+        const run = h.stage([{ dialStr: '919300000777', name: 'Asha' }, { dialStr: '919300000778', name: 'Rahul' }], 'rate-limited');
+        h.start();
+        assert.ok(await h.until(() => to.length >= 6), 'the loop keeps probing the same contact while the limit lasts');
+        const row = h.row(run, '919300000777');
+        assert.equal(row.skipped_reason, null, 'still pending: nothing about this contact failed');
+        assert.equal(row.attempts, 0, 'and no ladder rung was spent on the account\'s limit');
+        assert.ok(to.every(p => p === '919300000777'), 'nobody else is tried into the same limit');
+        assert.match(h.M.S.pauseReason || '', /rate limit.*\[130429\].*resumes at/i, 'the pause names the limit and when it lifts');
+        assert.equal(h.M.flags.pauseFlag, false, 'the loop\'s own pause: it lifts by itself, and Resume is refused');
+      });
+    } finally { M.BACKOFF.rateFloorMs = savedFloor; }
   });
   // A rate limit answering a send that was in flight when the campaign was
   // parked under the flag must not repaint the park. Over the operator's Pause
@@ -10988,6 +10941,27 @@ console.log('\nsend pipeline — params, ambiguous sends, account faults, test s
         assert.equal(sends, 1);
       });
     } finally { timeoutsS.sendMs = savedMs; }
+  });
+
+  // A13: the wait after an account-level rate limit.
+  test('a rate limit waits Retry-After when Meta sends one, else 60 s doubling to 15 minutes', () => {
+    assert.equal(M.rateWait(1, null), 60_000);
+    assert.equal(M.rateWait(2, null), 120_000, 'a limit that is still there a minute later is not a burst');
+    assert.equal(M.rateWait(9, null), 15 * 60_000, 'capped, so a campaign is never parked for hours on a guess');
+    assert.equal(M.rateWait(3, 5_000), 5_000, 'Meta\'s own number wins');
+    assert.equal(M.rateWait(1, 0), M.BACKOFF.rateFloorMs, 'a zero header is not a tight loop');
+  });
+
+  testAsync('sendTemplate reads an HTTP-date Retry-After on a rate limit', async () => {
+    const saved = global.fetch;
+    const when = new Date(Date.now() + 90_000).toUTCString();
+    global.fetch = async () => ({ ok: false, status: 429, headers: new Map([['retry-after', when]]),
+      json: async () => ({ error: { code: 80007, message: 'Rate limit hit' } }) });
+    try {
+      const r = await M.sendTemplate({ name: 'Asha', dialStr: '919000044251' });
+      assert.equal(r.rateLimit, true);
+      assert.ok(r.retryAfter > 80_000 && r.retryAfter <= 90_000, `parseInt read "${when}" as NaN and the loop did not wait at all`);
+    } finally { global.fetch = saved; }
   });
 
   testAsync('a network failure the ladder returns gets its in-loop retries again', async () => {
