@@ -22,6 +22,43 @@ const { DatabaseSync } = require('node:sqlite');
 
 // Every statement is IF NOT EXISTS so boot is idempotent and a schema addition
 // is a line in this string rather than a migration framework.
+// Keyed on (name, language) like Meta: one name holds a row per language variant. A function, so openDb's rebuild reuses it.
+const templatesTable = t => `CREATE TABLE IF NOT EXISTS ${t} (
+  name          TEXT NOT NULL,
+  display_name  TEXT,
+  language      TEXT NOT NULL,
+  category      TEXT NOT NULL,
+  header_format TEXT,
+  header_text   TEXT,
+  header_asset  INTEGER REFERENCES media_assets(id),
+  body_text     TEXT NOT NULL,
+  footer_text   TEXT,
+  buttons_json  TEXT,
+  var_count     INTEGER NOT NULL DEFAULT 0,
+  status        TEXT,
+  created_at    INTEGER NOT NULL,
+  PRIMARY KEY (name, language)
+);`;
+const TEMPLATE_COLS = 'name, display_name, language, category, header_format, header_text, header_asset, '
+  + 'body_text, footer_text, buttons_json, var_count, status, created_at';
+
+// A table from before the pair key is rebuilt once, inside one transaction; a header id nothing points to is cleared.
+function keyTemplatesByLanguage(d) {
+  const pk = d.prepare('PRAGMA table_info(templates)').all().filter(c => c.pk).map(c => c.name);
+  if (pk.includes('language')) return;
+  d.exec('BEGIN');
+  try {
+    d.exec('DROP TABLE IF EXISTS templates_rebuild');
+    d.exec(templatesTable('templates_rebuild'));
+    d.exec(`INSERT OR IGNORE INTO templates_rebuild (${TEMPLATE_COLS})
+            SELECT ${TEMPLATE_COLS.replace('header_asset', '(SELECT id FROM media_assets WHERE id = templates.header_asset)')}
+              FROM templates`);
+    d.exec('DROP TABLE templates');
+    d.exec('ALTER TABLE templates_rebuild RENAME TO templates');
+    d.exec('COMMIT');
+  } catch (e) { d.exec('ROLLBACK'); throw e; }
+}
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS webhook_events (
   id           INTEGER PRIMARY KEY,
@@ -67,21 +104,7 @@ CREATE TABLE IF NOT EXISTS media_assets (
 -- from Graph. But GET /message_templates returns no display name and no link
 -- back to the file on our disk, so without this row a template approved with an
 -- attachment cannot find its own attachment.
-CREATE TABLE IF NOT EXISTS templates (
-  name          TEXT PRIMARY KEY,
-  display_name  TEXT,
-  language      TEXT NOT NULL,
-  category      TEXT NOT NULL,
-  header_format TEXT,
-  header_text   TEXT,
-  header_asset  INTEGER REFERENCES media_assets(id),
-  body_text     TEXT NOT NULL,
-  footer_text   TEXT,
-  buttons_json  TEXT,
-  var_count     INTEGER NOT NULL DEFAULT 0,
-  status        TEXT,
-  created_at    INTEGER NOT NULL
-);
+${templatesTable('templates')}
 
 -- One list with one switch. Before this table there were two — the CSV array in
 -- memory and a flat Set in opt-outs.json — and a person who was in both existed
@@ -281,6 +304,7 @@ function openDb(file) {
   d.exec('PRAGMA synchronous  = FULL');
   d.exec('PRAGMA busy_timeout = 5000');
   d.exec(SCHEMA);
+  keyTemplatesByLanguage(d);
   // A run records which template it sent, so a thread read months later is not
   // dependent on that template still existing on Meta's side.
   addColumn(d, 'campaign_runs', 'template_body', 'TEXT');

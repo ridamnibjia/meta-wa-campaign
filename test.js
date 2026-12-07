@@ -11151,6 +11151,42 @@ console.log('\nsend pipeline — params, ambiguous sends, account faults, test s
       assert.ok(lines.length && !lines.some(l => /\bnull\b|\bContact\b/.test(l.msg)), 'log lines name the number instead');
     });
   });
+
+  // ── B8: one template name, several languages, one row each ────────────────────
+  test('two language variants of one template keep a row each', () => {
+    const row = (language, body) => ({ name: 'promo_lang', displayName: 'Promo', language, category: 'MARKETING', bodyText: body, status: 'APPROVED' });
+    M.saveTemplateRow(row('en', 'Hello {{1}}'));
+    M.saveTemplateRow(row('hi', 'Namaste {{1}}'));
+    assert.equal(M.getTemplateRow('promo_lang', 'en').body_text, 'Hello {{1}}', 'saving the Hindi variant used to overwrite the English one');
+    assert.equal(M.getTemplateRow('promo_lang', 'hi').body_text, 'Namaste {{1}}');
+  });
+
+  test('an old templates table is rebuilt per (name, language) at boot, rows kept, twice safely', () => {
+    const { openDb } = require('./src/lib/db');
+    const file = require('path').join(process.env.WA_DATA_DIR, 'tmpl-rebuild.db');
+    for (const f of [file, `${file}-wal`, `${file}-shm`]) fss.rmSync(f, { force: true });
+    let d = openDb(file);
+    d.exec(`DROP TABLE templates;
+      CREATE TABLE templates (name TEXT PRIMARY KEY, display_name TEXT, language TEXT NOT NULL, category TEXT NOT NULL,
+        header_format TEXT, header_text TEXT, header_asset INTEGER REFERENCES media_assets(id), body_text TEXT NOT NULL,
+        footer_text TEXT, buttons_json TEXT, var_count INTEGER NOT NULL DEFAULT 0, status TEXT, created_at INTEGER NOT NULL);
+      PRAGMA foreign_keys = OFF;
+      INSERT INTO templates (name, language, category, body_text, header_asset, created_at) VALUES ('promo_old', 'en', 'MARKETING', 'Hi {{1}}', 999, 1);
+      PRAGMA foreign_keys = ON;`);
+    d.close();
+    try {
+      for (let boot = 1; boot <= 2; boot++) {
+        d = openDb(file);
+        const pk = d.prepare('PRAGMA table_info(templates)').all().filter(c => c.pk).map(c => c.name);
+        assert.deepEqual(pk, ['name', 'language'], `boot ${boot}: the key is the pair Meta itself keys on`);
+        const r = d.prepare('SELECT * FROM templates').all();
+        assert.equal(r.length, 1, `boot ${boot}: the row survives the rebuild`);
+        assert.equal(r[0].body_text, 'Hi {{1}}');
+        assert.equal(r[0].header_asset, null, 'a file id nothing points to is cleared, or the copy fails on the enforced key');
+        d.close();
+      }
+    } finally { for (const f of [file, `${file}-wal`, `${file}-shm`]) fss.rmSync(f, { force: true }); }
+  });
 }
 
 // ── Campaign retries: honest status, real dates, final Stop ────────────────────

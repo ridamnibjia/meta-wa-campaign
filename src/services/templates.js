@@ -410,7 +410,7 @@ function adoptTemplate(name, result, language) {
   // instead" — resurrecting a header a re-approved template no longer has.
   // `||` deliberately does not fall through here.
   S.config.headerFormat     = t.headerFormat || null;
-  const row = getTemplateRow(name);
+  const row = getTemplateRow(name, t.language);
   // The row's only remaining job is WHICH file, and only when Meta says there
   // is a media header to send one for. A format that is not IMAGE/VIDEO/
   // DOCUMENT has nothing to attach, so any remembered pick is cleared — that
@@ -451,9 +451,8 @@ const upsertTemplate = db.prepare(`
   INSERT INTO templates (name, display_name, language, category, header_format, header_text,
                          header_asset, body_text, footer_text, buttons_json, var_count, status, created_at)
   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  ON CONFLICT(name) DO UPDATE SET
+  ON CONFLICT(name, language) DO UPDATE SET
     display_name  = excluded.display_name,
-    language      = excluded.language,
     category      = excluded.category,
     header_format = excluded.header_format,
     header_text   = excluded.header_text,
@@ -464,7 +463,8 @@ const upsertTemplate = db.prepare(`
     var_count     = excluded.var_count,
     status        = excluded.status
 `);
-const selectTemplate = db.prepare('SELECT * FROM templates WHERE name = ?');
+const selectTemplate     = db.prepare('SELECT * FROM templates WHERE name = ? AND language = ?');
+const selectTemplateAny  = db.prepare('SELECT * FROM templates WHERE name = ? ORDER BY created_at DESC LIMIT 1');
 
 function saveTemplateRow({ name, displayName, language, category, headerFormat, headerText,
                            headerAssetId, bodyText, footerText, buttons = [], varCount = 0, status }) {
@@ -477,7 +477,9 @@ function saveTemplateRow({ name, displayName, language, category, headerFormat, 
   );
 }
 
-const getTemplateRow = name => selectTemplate.get(name);
+// The variant asked for; with no language, the newest row under the name.
+const getTemplateRow = (name, language = null) =>
+  (language ? selectTemplate.get(name, language) : selectTemplateAny.get(name)) || null;
 
 // ── Delete ─────────────────────────────────────────────────────────────────────
 // Meta's DELETE takes a template *name* and removes every language variant of
