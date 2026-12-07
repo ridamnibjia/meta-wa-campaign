@@ -409,6 +409,16 @@ function restampRun(runId, at = Date.now()) {
   return true;
 }
 
+// The {{n}} values a run sends ({ body, extra }), or null for a run stamped before the column existed.
+const runParamsQ    = db.prepare('SELECT param_values FROM campaign_runs WHERE id = ?');
+const setRunParamsQ = db.prepare('UPDATE campaign_runs SET param_values = ? WHERE id = ?');
+function runParams(runId) {
+  const raw = runId == null ? null : runParamsQ.get(runId)?.param_values;
+  if (!raw) return null;
+  try { return JSON.parse(raw); } catch { return null; }
+}
+const setRunParams = (runId, set) => (runId == null ? false : setRunParamsQ.run(JSON.stringify(set), runId).changes > 0);
+
 // Which template a run was STARTED with — its label, minus the server-list
 // suffix, and its language — for /start's refusal to continue a walked run
 // with a different one. null when nothing is recorded.
@@ -1324,7 +1334,7 @@ function runDetail(runId) {
 module.exports = {
   applyStatus, STATUS_RANK, countsForRun, listRuns, runDetail,
   recordEnvelope, markEnvelopeProcessed, unprocessedWebhookCount,
-  startRun, restampRun, runTemplate, filesForRun, recordOutbound,
+  startRun, restampRun, runTemplate, runParams, setRunParams, filesForRun, recordOutbound,
   buildRun, nextPending, recordRecipientSent, recordRecipientSkipped,
   recordRecipientRetry, recordRecipientStopped, requeueFailedRecipient, recipientFor, runExists,
   discardUnstartedRun, runWalked, closeOutRun, runStopped,

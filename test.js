@@ -10765,6 +10765,92 @@ console.log('\nsend pipeline — params, ambiguous sends, account faults, test s
       assert.deepEqual(JSON.parse(fss.readFileSync(file, 'utf8')), { a: 1 });
     } finally { Object.assign(fss, { fsyncSync: real.fsync, renameSync: real.rename }); fss.rmSync(file, { force: true }); }
   });
+
+  // ── A1: the {{n}} values a live campaign sends ────────────────────────────────
+  const settingsRoute = (path, body) => callRoute('post', path, body, './src/routes/settings');
+  const withPhase = async (phase, reason, pauseFlag, fn) => {
+    const saved = { phase: M.S.phase, reason: M.S.pauseReason, pf: M.flags.pauseFlag,
+                    count: M.S.config.paramCount, values: M.S.config.paramValues, logs: M.S.logs.length };
+    Object.assign(M.S, { phase, pauseReason: reason }); M.flags.pauseFlag = pauseFlag;
+    try { await fn(); } finally {
+      Object.assign(M.S, { phase: saved.phase, pauseReason: saved.reason }); M.flags.pauseFlag = saved.pf;
+      M.S.config.paramCount = saved.count; M.S.config.paramValues = saved.values;
+    }
+  };
+
+  testAsync('/api/params is refused while a campaign sends, and during any pause the operator did not ask for', async () => {
+    for (const [phase, reason, pf, why] of [
+      ['running', null, false, 'mid-send: a reload of the dashboard used to rewrite the price for everyone left'],
+      ['waiting', 'In progress — retrying 3 contacts', false, 'waiting on the ladder is still the same campaign'],
+      ['paused', 'Night pause — campaigns send only between 5:00 am and 11:00 pm IST.', false, 'a loop-owned pause resumes by itself'],
+      ['paused', 'Campaign paused — Access token expired [190]', true, 'a halt resumes with Resume, not with an edit'],
+    ]) {
+      await withPhase(phase, reason, pf, async () => {
+        M.S.config.paramCount = 1; M.S.config.paramValues = [{ source: 'fixed', value: '₹499' }];
+        const r = await settingsRoute('/params', { paramValues: [{ source: 'fixed', value: '' }] });
+        assert.equal(r.ok, false, why);
+        assert.match(r.error, /Pause it/, 'the refusal names the way to edit: the operator\'s own Pause');
+        assert.deepEqual(M.S.config.paramValues, [{ source: 'fixed', value: '₹499' }], `nothing written — ${why}`);
+      });
+    }
+  });
+
+  testAsync('an operator\'s Pause unlocks the values, logs before → after, and re-snapshots the run', async () => {
+    const run = M.startRun('param-pause');
+    const savedRun = M.S.currentRunId;
+    M.S.currentRunId = run;
+    try {
+      await withPhase('paused', M.USER_PAUSE, true, async () => {
+        M.S.config.paramCount = 2;
+        M.S.config.paramValues = [{ source: 'name', value: '' }, { source: 'fixed', value: '₹499' }];
+        M.snapshotRunParams(run);
+        const r = await settingsRoute('/params', { paramValues: [{ source: 'name' }, { source: 'fixed', value: '₹449' }] });
+        assert.equal(r.ok, true, r.error);
+        assert.ok(M.S.logs.some(l => /₹499/.test(l.msg) && /₹449/.test(l.msg)),
+          'a change to what a live campaign says is logged with both values, so the report can explain the switch');
+        assert.equal(M.runParams(run).body[1].value, '₹449', 'the run sends the new value from the next contact on');
+      });
+    } finally { M.S.currentRunId = savedRun; }
+  });
+
+  testAsync('the loop sends the run\'s snapshot, not whatever S.config says by then', async () => {
+    const bodies = [];
+    await withLoop(async (u, o) => { bodies.push(JSON.parse(o.body)); return graphOk(`wamid.snap.${bodies.length}`); }, async h => {
+      h.M.S.config.paramCount = 1;
+      h.M.S.config.paramValues = [{ source: 'fixed', value: '₹499' }];
+      const run = h.stage([{ dialStr: '919000044101', name: 'Asha' }], 'snapshot');
+      h.M.S.currentRunId = run;
+      h.M.snapshotRunParams(run);
+      h.M.S.config.paramValues = [{ source: 'fixed', value: '' }];   // e.g. a reload's default, or a re-adopt
+      h.start();
+      await h.until(() => bodies.length === 1);
+      assert.equal(bodies[0].template.components[0].parameters[0].text, '₹499',
+        'nothing outside a deliberate operator-paused edit may change what a live campaign says');
+    });
+  });
+
+  // The browser half: app.jsx keeps its slot logic inside <param-slots> fences so it runs here as plain JS.
+  test('the dashboard shows the server\'s values on load and saves only after a real edit', () => {
+    const src = fss.readFileSync(require('path').join(__dirname, 'public', 'app.jsx'), 'utf8');
+    const block = /\/\/ <param-slots>\n([\s\S]*?)\/\/ <\/param-slots>/.exec(src);
+    assert.ok(block, 'app.jsx must keep its slot logic inside the <param-slots> fence this test reads');
+    const f = new Function(`${block[1]}; return { slotsToShow, shouldAutosave, OPERATOR_PAUSE, paramsEditable };`)();
+    const server = [{ source: 'name', value: '' }, { source: 'fixed', value: '₹499' }];
+    const blank  = [{ source: 'name', value: '' }, { source: 'fixed', value: '' }];
+    assert.deepEqual(f.slotsToShow({ count: 2, server, local: blank, dirty: false }), server,
+      'a fresh page shows what the campaign is sending — the defaults it used to show were then saved over it');
+    assert.equal(f.shouldAutosave({ dirty: false, count: 2, authed: true }), false,
+      'opening the dashboard must never write: the 400 ms autosave sent the blank defaults to a live campaign');
+    const edited = [{ source: 'name', value: '' }, { source: 'fixed', value: '₹449' }];
+    assert.deepEqual(f.slotsToShow({ count: 2, server, local: edited, dirty: true }), edited, 'an edit is kept on screen');
+    assert.equal(f.shouldAutosave({ dirty: true, count: 2, authed: true }), true);
+    assert.deepEqual(f.slotsToShow({ count: 3, server, local: [], dirty: false })[2], { source: 'fixed', value: '' },
+      'a slot the server has not sized yet gets the default');
+    assert.equal(f.OPERATOR_PAUSE, M.USER_PAUSE, 'the browser recognises the operator\'s pause by the exact string the server writes');
+    assert.equal(f.paramsEditable({ phase: 'running' }), false);
+    assert.equal(f.paramsEditable({ phase: 'paused', pauseReason: M.USER_PAUSE }), true);
+    assert.equal(f.paramsEditable({ phase: 'idle' }), true);
+  });
 }
 
 // ── Campaign retries: honest status, real dates, final Stop ────────────────────

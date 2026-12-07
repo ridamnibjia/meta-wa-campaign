@@ -46,6 +46,11 @@ function sanitizeParam(v) {
   return out || 'there';
 }
 
+// One slot's text for one contact: a fixed value typed once, or a contact field.
+const slotText = (p, contact) => sanitizeParam(p?.source === 'fixed' ? p.value : contact[p?.source] ?? contact.name);
+// The body's {{1}}, {{2}}… for one contact, as Graph's parameter objects.
+const paramsFor = (values, contact) => (values || []).map(p => ({ type: 'text', text: slotText(p, contact) }));
+
 // Substitutes {{1}}, {{2}}… from the same parameter array the send uses, so the
 // text stored in the thread cannot drift from the text the recipient saw. An
 // unsupplied slot stays as its literal {{n}} rather than becoming "undefined" —
@@ -456,7 +461,7 @@ async function deleteTemplate(name) {
 }
 
 module.exports = {
-  slugify, templateVars, sanitizeParam, renderBody, validateTemplateInput, buildTemplatePayload,
+  slugify, templateVars, sanitizeParam, slotText, paramsFor, renderBody, validateTemplateInput, buildTemplatePayload,
   shapeTemplate, fetchTemplates, validateTemplate, resizeParamValues, adoptTemplate,
   templateLocked, namedVariableMsg, deleteTemplate, graphSend,
   BUTTON_LIMITS, MAX_BUTTONS, saveTemplateRow, getTemplateRow,

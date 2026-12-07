@@ -10,8 +10,8 @@ const { recordOutbound, funnelForRun, startRun, buildRun, nextPending,
         recordRecipientSent, recordRecipientSkipped, recordRecipientRetry, recordRecipientStopped,
         requeueFailedRecipient, recipientFor, runExists, discardUnstartedRun, runStopped,
         nextRetryForRun, progressForRun, senderThrottleUntil, slotFreesAt,
-        finishEstimate, runLabelOf } = require('./messages');
-const { sanitizeParam, renderBody } = require('./templates');
+        finishEstimate, runLabelOf, runParams, setRunParams } = require('./messages');
+const { paramsFor, renderBody } = require('./templates');
 const { explainError, skipDisposition, haltsCampaign, disableReasonFor,
         RETRY_BACKOFF_MS, RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition } = require('../lib/errors');
 const { deferIfQuiet, nextIstMidnight, istDateTime } = require('../lib/schedule');
@@ -107,12 +107,7 @@ function loadCampaign() {
 // CONTACT_FIELDS when the parser learns more columns.
 const CONTACT_FIELDS = ['name'];
 
-function buildParams(contact) {
-  return (S.config.paramValues || []).map(p => ({
-    type: 'text',
-    text: sanitizeParam(p.source === 'fixed' ? p.value : contact[p.source] ?? contact.name),
-  }));
-}
+const buildParams = (contact, values = S.config.paramValues) => paramsFor(values, contact);
 
 // A slot is unusable if it is a fixed value nobody filled in — sending would put
 // the literal fallback "there" where a price was meant to go.
@@ -120,6 +115,21 @@ function missingParams() {
   return (S.config.paramValues || [])
     .map((p, i) => (p.source === 'fixed' && !String(p.value || '').trim() ? i + 1 : 0))
     .filter(Boolean);
+}
+
+// Everything a send fills in, as the run stores it.
+const paramSet = () => ({ body: S.config.paramValues || [] });
+const slotWords = set => (set?.body || []).map((p, i) => `{{${i + 1}}} ${p.source === 'fixed' ? `"${p.value}"` : `<${p.source}>`}`).join(', ') || 'none';
+
+// Stamps today's values onto the run; a change to a run that already sent is logged before → after.
+function snapshotRunParams(runId, was = runParams(runId)) {
+  if (runId == null) return false;
+  const next = paramSet(), same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const stored = runParams(runId);
+  if (stored && same(stored, next)) return false;
+  setRunParams(runId, next);
+  if (was && !same(was, next)) log('info', `Campaign values changed — ${slotWords(was)} → ${slotWords(next)}. Applies from the next contact.`);
+  return true;
 }
 
 // The codes sendTemplate reports as a skip rather than a failure — each one is
@@ -130,11 +140,12 @@ function missingParams() {
 const SKIPPABLE = [131026, 131047, 131049, 131050, 131051];
 
 // ── Meta Cloud API — send one template message ─────────────────────────────────
-async function sendTemplate(contact) {
+// `set` is the run's snapshot for a campaign send; a test send fills from what is on screen now.
+async function sendTemplate(contact, { set = paramSet() } = {}) {
   if (!CFG.accessToken || !CFG.phoneNumberId) {
     return { ok: false, error: 'Missing credentials', errorCode: -1 };
   }
-  const params = buildParams(contact);
+  const params = buildParams(contact, set.body);
   // Read once, beside the params: the file attach() resolves is the file this
   // send reports having carried.
   const assetId = S.config.headerAssetId ?? null;
@@ -856,7 +867,9 @@ async function campaignLoop() {
     // ceiling and skip its inline backoff, which is the cheap fix for a burst.
     if (rateLimited.phone !== contact.dialStr) rateLimited = { phone: null, n: 0 };
     log('info', `${n} ${contact.name} +${contact.dialStr}${attempt > 1 ? ` — attempt ${attempt}` : ''}`);
-    const result = await sendTemplate(contact);
+    // The run's own values, read with the run id: S.config can be resized by a re-adopt or written by a page load.
+    const set = runParams(runId) ?? paramSet();
+    const result = await sendTemplate(contact, { set });
     // ── A Stop that landed while this send was on the wire ────────────────────
     // /stop and /reset close the queue out synchronously and do not wait for
     // this await. A success falls through and is recorded as sent — it went out,
@@ -1098,7 +1111,7 @@ function stageRun(contacts, label = S.config.templateName) {
 }
 
 module.exports = {
-  CONTACT_FIELDS, buildParams, missingParams, sendTemplate, stageRun, suppressIfPermanent,
+  CONTACT_FIELDS, buildParams, missingParams, paramSet, snapshotRunParams, sendTemplate, stageRun, suppressIfPermanent,
   startLoop, saveCampaign, saveCampaignNow, clearCampaignFile, loadCampaign, resumeIfInterrupted,
   campaignActive, campaignBlocker, scheduleRetry, handleDeliveryFailure, RETRY_BACKOFF_MS,
   RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition,

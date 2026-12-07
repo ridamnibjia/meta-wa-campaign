@@ -297,6 +297,8 @@ function openDb(file) {
   // one-off repair naming why people were not retried.
   addColumn(d, 'campaign_runs', 'stopped_at',    'INTEGER');
   addColumn(d, 'campaign_runs', 'stop_note',     'TEXT');
+  // The {{n}} values the run sends, as JSON, stamped at Start: the loop reads this, never S.config.
+  addColumn(d, 'campaign_runs', 'param_values',  'TEXT');
   // Outbound media on an inbox message points at the operator's own upload.
   // Deliberately NOT the `media` table: that one holds what customers sent us,
   // lives in MEDIA_DIR and is swept at 90 days by services/retention.js.

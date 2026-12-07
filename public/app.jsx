@@ -22,6 +22,20 @@ const api = {
   upload: (p, fd) => req(p, { method: 'POST', body: fd }),
 };
 
+// Pure slot logic, fenced so test.js can run it as plain JS.
+// <param-slots>
+// The exact string services/campaign.js:USER_PAUSE writes; test.js holds the two equal.
+const OPERATOR_PAUSE = 'Paused by user';
+const defaultSlot = i => ({ source: i === 0 ? 'name' : 'fixed', value: '' });
+const resizeSlots = (slots, count) => Array.from({ length: count }, (_, i) => (slots && slots[i]) || defaultSlot(i));
+// The server's copy until the operator edits; a page load must never stand in for an edit.
+const slotsToShow = ({ count, server, local, dirty }) => resizeSlots(dirty ? local : server, count);
+const shouldAutosave = ({ dirty, count, authed }) => !!dirty && count > 0 && !!authed;
+// The server refuses edits while a campaign sends, except under the operator's own Pause.
+const paramsEditable = ss => !['running', 'waiting', 'paused'].includes(ss.phase)
+  || (ss.phase === 'paused' && ss.pauseReason === OPERATOR_PAUSE);
+// </param-slots>
+
 const AppContext = React.createContext(null);
 const useApp = () => React.useContext(AppContext);
 
@@ -206,7 +220,7 @@ function App() {
   const pickedLangRef = useRef('');
   useEffect(() => { pickedRef.current = picked; }, [picked]);
   useEffect(() => { pickedLangRef.current = pickedLang; }, [pickedLang]);
-  const [params,   setParams]   = useState([]);
+  const [params,   setParamsRaw] = useState([]);
   const [tmplErr,  setTmplErr]  = useState(null);
   // Set only by the locked branch of /api/validate-template (contract C4) — a
   // campaign sending a different template right now. Cleared the moment a
@@ -258,25 +272,42 @@ function App() {
     return [...new Set(found)].sort((a, b) => a - b);
   }, [active?.bodyText]);
 
-  // Resize the slots to the new template, keeping anything already typed. Mirrors
-  // resizeParamValues on the server, which is the copy that actually gets sent.
-  useEffect(() => {
-    setParams(prev => vars.map((_, i) => prev[i] || { source: i === 0 ? 'name' : 'fixed', value: '' }));
-  }, [vars]);
+  // Edits are versioned: dirty while the newest edit is not yet confirmed by the server.
+  const editVer = useRef(0), ackVer = useRef(0);
+  const serverSlots = JSON.stringify(ss.config?.paramValues || []);
+  const serverRef = useRef([]);
+  serverRef.current = JSON.parse(serverSlots);
+  const [paramsError, setParamsError] = useState(null);
+  const setParams = useCallback(fn => { editVer.current++; setParamsRaw(fn); }, []);
 
-  // Debounced so holding a key down does not fire a request per character.
+  // Seeded from the server, so opening the dashboard shows (and never overwrites) what a campaign sends.
   useEffect(() => {
-    if (!vars.length || !session.authed) return;
-    const id = setTimeout(() => api.post('/api/params', { paramValues: params }).catch(() => {}), 400);
+    setParamsRaw(prev => slotsToShow({ count: vars.length, server: serverRef.current, local: prev,
+                                       dirty: editVer.current > ackVer.current }));
+  }, [vars, serverSlots]);
+
+  const saveParams = useCallback(async (ver, values) => {
+    const r = await api.post('/api/params', { paramValues: values }).catch(() => ({ ok: false, error: 'Network error — the values were not saved' }));
+    if (r.ok) { ackVer.current = Math.max(ackVer.current, ver); setParamsError(null); return r; }
+    // Refused (a live campaign): drop the local edit and show what is really being sent.
+    ackVer.current = editVer.current;
+    setParamsError(r.error);
+    setParamsRaw(resizeSlots(serverRef.current, vars.length));
+    return r;
+  }, [vars.length]);
+
+  // Debounced, and only after a real edit.
+  useEffect(() => {
+    if (!shouldAutosave({ dirty: editVer.current > ackVer.current, count: vars.length, authed: session.authed })) return;
+    const ver = editVer.current;
+    const id = setTimeout(() => saveParams(ver, params), 400);
     return () => clearTimeout(id);
-  }, [params, vars.length, session.authed]);
+  }, [params, vars.length, session.authed, saveParams]);
 
-  // The debounced save has probably not fired yet when you hit Send 100ms after
-  // typing. Push what is on screen first so the server sends that, not the
-  // previous value.
+  // Send/Start may land before the debounce: push an unsaved edit first, and nothing otherwise.
   const flushParams = useCallback(
-    () => (vars.length ? api.post('/api/params', { paramValues: params }) : Promise.resolve()),
-    [vars.length, params]);
+    () => (editVer.current > ackVer.current && vars.length ? saveParams(editVer.current, params) : Promise.resolve({ ok: true })),
+    [vars.length, params, saveParams]);
 
   const loadTemplates = useCallback(async (preferName, preferLang) => {
     const r = await api.get('/api/templates').catch(() => ({ error: 'Network error' }));
@@ -400,7 +431,7 @@ function App() {
     api, session, signOut, dark, setDark, connected,
     ss, account, contacts, setContacts, templates, setTemplates, picked, setPicked,
     pickedLang, setPickedLang, tmplLockMsg,
-    params, setParams, tmplErr, logs, setLogs, failLog, setFailLog,
+    params, setParams, paramsError, tmplErr, logs, setLogs, failLog, setFailLog,
     threads, setThreads, active, vars, flushParams, loadTemplates, loadInbox, uploadCSV,
   };
 

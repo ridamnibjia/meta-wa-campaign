@@ -17,7 +17,7 @@ const { istDateTime } = require('../lib/schedule');
 const {
   sendTemplate, missingParams, startLoop, saveCampaignNow, clearCampaignFile,
   campaignBlocker, campaignActive, suppressIfPermanent, USER_PAUSE,
-  handleDeliveryFailure,
+  handleDeliveryFailure, snapshotRunParams,
 } = require('../services/campaign');
 
 const router = express.Router();
@@ -212,6 +212,8 @@ router.post('/start', async (req, res) => {
   // The first Start is when the campaign's identity is decided, not the upload:
   // History names what was sent (messages.js:restampRun). A no-op once walked.
   restampRun(runId);
+  // The values the loop will send; nothing but an operator-paused edit changes them from here.
+  snapshotRunParams(runId);
   // `running` is NOT cleared here. It means "a loop is executing" and only the
   // loop may set it — clearing it from a route was what let startLoop() spawn a
   // second walk over one queue while the first was still inside an await.

@@ -447,7 +447,7 @@ const Step = ({ n, title, state, right, children }) => (
 function Campaign() {
   const {
     ss, contacts, setContacts, templates, picked, setPicked, pickedLang, setPickedLang,
-    tmplLockMsg, params, setParams,
+    tmplLockMsg, params, setParams, paramsError,
     tmplErr, active, vars, flushParams, loadTemplates, uploadCSV, logs, setLogs,
     failLog, setFailLog,
   } = useApp();
@@ -523,6 +523,7 @@ function Campaign() {
   const isRunning = phase === 'running' || isWaiting;
   const isPaused  = phase === 'paused';
   const isActive  = isRunning || isPaused;
+  const slotsOpen = paramsEditable(ss);
 
   // Unfilled fixed slots stay visible as {{n}} in the preview rather than
   // borrowing the sample name — otherwise a blank price reads as a real one.
@@ -911,15 +912,19 @@ function Campaign() {
               {vars.length > 0 && (
                 <div className="space-y-2">
                   <Label>Variables</Label>
+                  {!slotsOpen && (
+                    <p className="text-[11px] text-muted-foreground">Locked while the campaign sends — Pause it to change a value.</p>
+                  )}
+                  {paramsError && <Alert variant="destructive" title="Values not changed">{paramsError}</Alert>}
                   {vars.map((n, i) => (
                     <div key={n} className="flex items-center gap-2">
                       <span className="w-10 shrink-0 font-mono text-xs text-muted-foreground">{`{{${n}}}`}</span>
-                      <Select className="w-32 shrink-0" value={params[i]?.source || 'fixed'}
+                      <Select className="w-32 shrink-0" value={params[i]?.source || 'fixed'} disabled={!slotsOpen}
                         onChange={e => setParams(p => p.map((x, j) => j === i ? { ...x, source: e.target.value, value: '' } : x))}>
                         <option value="name">Contact name</option>
                         <option value="fixed">Fixed value</option>
                       </Select>
-                      <Input className="flex-1" disabled={params[i]?.source !== 'fixed'}
+                      <Input className="flex-1" disabled={!slotsOpen || params[i]?.source !== 'fixed'}
                         placeholder={params[i]?.source === 'fixed' ? 'e.g. 30% off' : ''}
                         value={params[i]?.source === 'fixed' ? params[i].value : 'from the CSV'}
                         onChange={e => setParams(p => p.map((x, j) => j === i ? { ...x, value: e.target.value } : x))} />
