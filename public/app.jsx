@@ -392,7 +392,8 @@ function App() {
     setContacts({ count: r.count, sample: r.sample, file: file.name,
                   breakdown: { duplicates: r.duplicates || 0, skipped: r.skipped || 0,
                                newCount: r.newCount ?? null, guessedCountry: r.guessedCountry || 0,
-                               guessedPhone: r.guessedPhone || null, shortPlus: r.shortPlus || 0 } });
+                               guessedPhone: r.guessedPhone || null, shortPlus: r.shortPlus || 0,
+                               excelDecimal: r.excelDecimal || 0, sciNotation: r.sciNotation || 0 } });
     setFailLog([]);
   }, []);
 

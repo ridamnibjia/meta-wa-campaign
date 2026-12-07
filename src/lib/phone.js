@@ -17,9 +17,14 @@
 // through parseCSV's counts.
 function normalize(raw) {
   if (!raw) return null;
-  const s = String(raw).trim();
+  let s = String(raw).trim();
   // A user ID is not a number: stripped of letters it dials a stranger (US.1234567890 → 911234567890).
   if (isBsuid(s)) return null;
+  // Excel's 9.19E+11 has already lost digits; read as digits it is 91911 or a 14-digit stranger (B10).
+  if (EXCEL_SCI.test(s)) return null;
+  // Excel's 9000000001.0 is a number format, not a digit: kept, it dials 90000000010 (B10).
+  const excelDecimal = EXCEL_DECIMAL.test(s);
+  if (excelDecimal) s = s.replace(EXCEL_DECIMAL, '$1');
   let d = s.replace(/\D/g, '');
   if (!d || d.length < 7) return null;
   // 00 is the international access prefix European and Gulf exports dial
@@ -79,9 +84,16 @@ function normalize(raw) {
   // subscriber digits, eight total, so that is the floor once the prefix was
   // explicit rather than assumed.
   if (d.length < (explicitPrefix ? 8 : 11) || d.length > 15) return null;
-  return { d, guessed, shortPlus };
+  return { d, guessed, shortPlus, excelDecimal };
 }
 const normalizePhone = raw => normalize(raw)?.d ?? null;
+
+// Only a bare run of digits ending .0 is Excel's decimal; a dotted 06.12.34.56.00 is a separator style.
+const EXCEL_DECIMAL = /^(\+?\d+)\.0+$/;
+// 9.19E+11, 9,19E+11 (a comma-decimal locale), 9.19e11.
+const EXCEL_SCI = /^\+?\d+(?:[.,]\d+)?e\+?\d+$/i;
+const sciReason = raw => `Excel wrote this number as ${raw}, which has lost digits — `
+  + 'format the phone column as Text (or Number with no decimals), re-enter the numbers and save the CSV again';
 
 // Meta's business-scoped user ID: country code, a dot, then up to 128 letters/digits (parents add "ENT.").
 const BSUID = /^[A-Z]{2}\.(?:ENT\.)?[A-Za-z0-9]{1,128}$/;
@@ -213,7 +225,7 @@ function parseCSV(buffer) {
   // The same keys as the normal return: the route destructures all of them, and
   // an empty file that omits `duplicates` threw a TypeError AFTER a fresh empty
   // run had already been staged and made current.
-  if (!rows.length) return { contacts: [], skipped: [], duplicates: [], headers: [], guessedPhone: null, guessedCountry: 0, shortPlus: 0 };
+  if (!rows.length) return { contacts: [], skipped: [], duplicates: [], headers: [], guessedPhone: null, guessedCountry: 0, shortPlus: 0, excelDecimal: 0, sciNotation: 0 };
 
   let hdr = rows[0];
   let start = 1;
@@ -272,7 +284,7 @@ function parseCSV(buffer) {
   // file that lost 25 rows to a broken export and one that lists 25 dealers
   // twice look identical from the outside, and only one of them is fine.
   const contacts = [], skipped = [], duplicates = [], seen = new Map();
-  let guessedCountry = 0, shortPlus = 0;
+  let guessedCountry = 0, shortPlus = 0, excelDecimal = 0, sciNotation = 0;
   for (let i = start; i < rows.length; i++) {
     const p = rows[i];
     // A modern Google export splits the name across two columns; an older one
@@ -284,15 +296,16 @@ function parseCSV(buffer) {
     const fields = {};
     for (const col of extraCols) if (p[col]) fields[hdr[col]] = p[col];
 
-    let usable = false;
+    let usable = false, sci = null;
     for (const col of phoneCols) {
       const raw = p[col] || '';
       if (!raw) continue;
+      if (EXCEL_SCI.test(raw)) { sci = sci || raw; continue; }
       // normalize() rather than normalizePhone() here, because this loop is the
       // one place that can say WHICH rows the +91 guess actually fired for.
       const norm = normalize(raw);
       if (!norm) continue;
-      const { d, guessed, shortPlus: isShortPlus } = norm;
+      const { d, guessed, shortPlus: isShortPlus, excelDecimal: isExcelDecimal } = norm;
       usable = true;                       // the row had a number; a duplicate
       if (seen.has(d)) {                   // is not a row that failed to parse
         duplicates.push({ row: i + 1, name, dialStr: d, firstRow: seen.get(d) });
@@ -307,11 +320,13 @@ function parseCSV(buffer) {
       // shortPlus, for the same reason.
       if (guessed) guessedCountry++;
       if (isShortPlus) shortPlus++;
+      if (isExcelDecimal) excelDecimal++;
       contacts.push({ name, phone: raw, dialStr: d, fields });
     }
-    if (!usable) skipped.push({ row: i + 1, name, reason: 'no usable phone number in this row' });
+    if (!usable && sci) sciNotation++;
+    if (!usable) skipped.push({ row: i + 1, name, reason: sci ? sciReason(sci) : 'no usable phone number in this row' });
   }
-  return { contacts, skipped, duplicates, headers: hdr, guessedPhone, guessedCountry, shortPlus };
+  return { contacts, skipped, duplicates, headers: hdr, guessedPhone, guessedCountry, shortPlus, excelDecimal, sciNotation };
 }
 
 // One CSV field on the way OUT, for the directory export. The name column is a

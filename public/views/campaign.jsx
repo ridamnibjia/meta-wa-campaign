@@ -828,6 +828,20 @@ function Campaign() {
                   +91 followed by the 10 digits.
                 </p>
               )}
+              {/* B10: Excel's number formats — ".0" dropped and counted, scientific notation refused with the fix. */}
+              {contacts.breakdown?.excelDecimal > 0 && (
+                <p className="text-[11px] text-muted-foreground">
+                  {num(contacts.breakdown.excelDecimal)} number{contacts.breakdown.excelDecimal === 1 ? '' : 's'} ended in ".0"
+                  (Excel's decimal format) — the ".0" was dropped.
+                </p>
+              )}
+              {contacts.breakdown?.sciNotation > 0 && (
+                <p className="text-[11px] font-medium text-warning">
+                  {num(contacts.breakdown.sciNotation)} row{contacts.breakdown.sciNotation === 1 ? '' : 's'} not loaded: Excel
+                  wrote the number as scientific notation (like 9.19E+11), which has lost digits. Format the phone column as
+                  Text, re-enter {contacts.breakdown.sciNotation === 1 ? 'it' : 'them'} and upload again.
+                </p>
+              )}
               <div className="divide-y divide-border">
                 {(contacts.sample || []).slice(0, 3).map((c, i) => (
                   <div key={i} className="flex justify-between py-1.5 text-xs">

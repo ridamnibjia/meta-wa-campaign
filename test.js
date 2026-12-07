@@ -343,7 +343,7 @@ test('a blank sample slot is caught positionally, not by counting non-blanks els
 test('an empty CSV still answers with every key the route destructures', () => {
   // The route destructures `duplicates`; the old two-key early return threw a
   // TypeError AFTER an empty run had already replaced the queue.
-  assert.deepEqual(parseCSV(Buffer.from('')), { contacts: [], skipped: [], duplicates: [], headers: [], guessedPhone: null, guessedCountry: 0, shortPlus: 0 });
+  assert.deepEqual(parseCSV(Buffer.from('')), { contacts: [], skipped: [], duplicates: [], headers: [], guessedPhone: null, guessedCountry: 0, shortPlus: 0, excelDecimal: 0, sciNotation: 0 });
 });
 
 test('csvField — defuses formulas, strips control chars, quotes, and round-trips', () => {
@@ -3766,6 +3766,61 @@ console.log('\nidentity — who a person is (B1, BSUIDs, B5, B10, B12, B13, B17)
       assert.ok(!contacts.list({ phonesOnly: true }).some(r => r.phone === BS), 'and "run it again on the server list" stages phones only');
       assert.ok(contacts.list().some(r => r.phone === BS), 'the directory itself still shows them');
     } finally { wipe(BS); }
+  });
+
+  // ── B10: phone cells as Excel writes them ─────────────────────────────────
+  test('B10: a phone cell Excel wrote as 9000000001.0 is the number, not 90000000010, and the fix-up is counted', () => {
+    const r = parseCSV(Buffer.from('Name,Phone\nAsha,9000000001.0\nRahul,919000000002.00\nSarah,919000000003\n'));
+    const dialled = r.contacts.map(c => c.dialStr);
+    assert.deepEqual(dialled, ['919000000001', '919000000002', '919000000003'],
+      'the ".0" is a number format, not a digit — read as one it dials 90000000010, a stranger');
+    assert.ok(!dialled.includes('90000000010'));
+    assert.equal(r.excelDecimal, 2, 'every cell that had its ".0" dropped is counted, so the report can say so');
+    assert.equal(r.guessedCountry, 1, 'and the bare 10 digits underneath are still the India guess, counted as one');
+    assert.equal(normalizePhone('9000000001.0'), '919000000001', 'a typed number with the same artefact reads the same');
+    assert.equal(normalizePhone('06.12.34.56.00'), normalizePhone('0612345600'),
+      'a dotted number is untouched: only a run of digits followed by .0 is Excel\'s decimal');
+  });
+
+  test('B10: scientific notation is refused with the fix, never dialled', () => {
+    const r = parseCSV(Buffer.from('Name,Phone\nMarco,9.19E+11\nSarah,9.19000000001E+11\nRahul,"9,19E+11"\nAsha,9000000001\n'));
+    assert.deepEqual(r.contacts.map(c => c.dialStr), ['919000000001'],
+      '9.19000000001E+11 read as digits is 91900000000111 — a fourteen-digit number nobody owns');
+    assert.equal(r.sciNotation, 3);
+    assert.equal(r.skipped.length, 3);
+    for (const s of r.skipped) {
+      assert.match(s.reason, /E\+11/, 'the reason quotes what Excel wrote, so the operator can find the cell');
+      assert.match(s.reason, /Text/, 'and names the fix: format the column as Text');
+    }
+    for (const x of ['9.19E+11', '9.19000000001E+11', '9,19E+11', '9.19e11']) {
+      assert.equal(normalizePhone(x), null, `${x}: lost digits cannot be guessed back`);
+    }
+  });
+
+  testAsync('B10: the upload report says how many ".0" cells were fixed and how many Excel numbers were refused', async () => {
+    const savedPhase = S.phase;
+    S.phase = 'idle';
+    const post = async (api, body) => {
+      const form = new FormData();
+      form.append('csv', new Blob([Buffer.from(body)], { type: 'text/csv' }), 'list.csv');
+      return (await fetch(`${api}/upload-csv`, { method: 'POST', body: form })).json();
+    };
+    try {
+      await withRoutes(async api => {
+        const before = S.logs.length;
+        const res = await post(api, 'Name,Phone\nAsha,919000000101.0\nMarco,9.19000000102E+11\n');
+        assert.equal(res.ok, true, res.error);
+        assert.equal(res.excelDecimal, 1, 'on the response, where the upload screen reads it');
+        assert.equal(res.sciNotation, 1);
+        const said = S.logs.slice(before).filter(l => l.level === 'warn').map(l => l.msg).join('\n');
+        assert.match(said, /1 number.*"\.0"/, 'the fix-up is said out loud');
+        assert.match(said, /scientific notation.*Text/i, 'and the refusal names the fix');
+
+        const all = await post(api, 'Name,Phone\nMarco,9.19E+11\n');
+        assert.equal(all.ok, false);
+        assert.match(all.error, /Text/, 'a file Excel ruined entirely is refused with the fix, not "check your headers"');
+      }, 'contacts');
+    } finally { S.phase = savedPhase; }
   });
 }
 

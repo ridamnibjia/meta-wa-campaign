@@ -37,13 +37,17 @@ router.post('/upload-csv', (req, res, next) => {
     // list out from under a running send is not.
     const blocked = campaignBlocker();
     if (blocked) return res.json({ ok: false, error: blocked });
-    const { contacts: parsed, skipped, duplicates, headers, guessedPhone, guessedCountry, shortPlus } = parseCSV(req.file.buffer);
+    const { contacts: parsed, skipped, duplicates, headers, guessedPhone, guessedCountry, shortPlus, excelDecimal, sciNotation } = parseCSV(req.file.buffer);
     // Refused BEFORE stageRun: staging replaces the queue and opens a new run,
     // and an empty file must not swap a real campaign's queue for nothing.
     if (!parsed.length) {
       // Name the columns the file actually has: "check your headers" sends the
       // operator hunting through Excel, the list itself ends the hunt.
       const cols = (headers || []).filter(Boolean).map(h => `"${h}"`).join(', ');
+      if (sciNotation) {
+        return res.json({ ok: false, error: `No usable contacts — ${sciNotation} row(s) hold numbers Excel wrote in scientific notation `
+          + '(like 9.19E+11), which has lost digits. Format the phone column as Text (or Number with no decimals), re-enter the numbers and save the CSV again.' });
+      }
       return res.json({ ok: false, error: skipped.length
         ? `No usable contacts — all ${skipped.length} row(s) lacked a phone number this app can read.`
           + (cols ? ` The file's columns are ${cols}. A phone column's header should mention "phone", "mobile", "WhatsApp" or "contact number" — or the column should hold numbers with country codes.`
@@ -80,6 +84,13 @@ router.post('/upload-csv', (req, res, next) => {
     if (shortPlus) {
       log('warn', `CSV — ${shortPlus} number(s) start with + but have only 10 digits — dialled exactly as written. If they are Indian mobiles, write them as +91 followed by the 10 digits.`);
     }
+    // B10: Excel's number formats, one fixed (".0") and one refused (9.19E+11), each said out loud.
+    if (excelDecimal) {
+      log('warn', `CSV — ${excelDecimal} number(s) ended in ".0", Excel's decimal format; the ".0" was dropped. Format the phone column as Text to stop Excel adding it.`);
+    }
+    if (sciNotation) {
+      log('warn', `CSV — ${sciNotation} row(s) were not loaded: Excel wrote their numbers in scientific notation (like 9.19E+11), which has lost digits. Format the phone column as Text, re-enter those numbers and upload again.`);
+    }
     // Loudly, and at warn level. A row the parser could not read is a customer
     // who will not be messaged, and the operator is the only one who can tell
     // whether that is a blank line at the end of the file or a broken export.
@@ -106,7 +117,7 @@ router.post('/upload-csv', (req, res, next) => {
       // Contract C3 (B5 → B7): both guesses, on the response itself, not just
       // in the server log — the frontend preview has no other way to ask.
       // shortPlus rides beside them (item 6b) for the same reason.
-      guessedCountry, guessedPhone, shortPlus,
+      guessedCountry, guessedPhone, shortPlus, excelDecimal, sciNotation,
       billable, estimate: estimateCost(billable, rate), rate,
     });
   } catch (e) { res.json({ ok: false, error: e.message }); }
