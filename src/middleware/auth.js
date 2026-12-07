@@ -94,14 +94,16 @@ function validSession(token) {
 
 const destroySession = token => sessions.delete(token);
 
-// No cookie-parser dependency for something this small.
+// Never throws: a malformed cookie on the unauthenticated socket handshake crashed the process (C1).
+const MAX_COOKIE_HEADER = 8192;
 function readCookie(req, name) {
-  const raw = req.headers.cookie;
-  if (!raw) return null;
+  const raw = req?.headers?.cookie;
+  if (typeof raw !== 'string' || !raw || raw.length > MAX_COOKIE_HEADER) return null;
   for (const part of raw.split(';')) {
     const i = part.indexOf('=');
-    if (i < 0) continue;
-    if (part.slice(0, i).trim() === name) return decodeURIComponent(part.slice(i + 1).trim());
+    if (i < 0 || part.slice(0, i).trim() !== name) continue;
+    const v = part.slice(i + 1).trim();
+    try { return decodeURIComponent(v); } catch { return null; }
   }
   return null;
 }
@@ -150,9 +152,14 @@ function requireAuth(req, res, next) {
 // Without this check the password would be decorative: a stranger could open a
 // socket and stream campaign state, logs and inbound customer messages.
 function socketAuth(socket, next) {
-  if (!isConfigured()) return next(new Error('APP_PASSWORD not configured'));
-  const token = readCookie({ headers: socket.handshake.headers }, SESSION_COOKIE);
-  if (!validSession(token)) return next(new Error('Not signed in'));
+  try {
+    if (!isConfigured()) return next(new Error('APP_PASSWORD not configured'));
+    const token = readCookie({ headers: socket?.handshake?.headers }, SESSION_COOKIE);
+    if (!validSession(token)) return next(new Error('Not signed in'));
+  } catch {
+    // Pre-auth input must never reach the process: refuse, never throw.
+    return next(new Error('Not signed in'));
+  }
   next();
 }
 

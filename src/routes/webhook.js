@@ -8,61 +8,121 @@ const { processEnvelope } = require('../services/ingest');
 
 const router = express.Router();
 
-// This router is mounted *before* requireAuth on purpose: Meta cannot sign in.
-// Its authenticity comes from the HMAC signature check below, which is a
-// stronger guarantee than a shared password anyway.
+// Mounted before requireAuth and before any body parser: Meta cannot sign in, it signs (C3).
+
+// Big batched status webhooks are normal for a bulk sender; a 413 here is a batch lost for good.
+const BODY_LIMIT = '5mb';
+const SIGNATURE = /^sha256=[0-9a-f]{64}$/i;
+
+// Failed signatures per caller per minute before answering 429 without reading the body.
+const STRIKE_LIMIT = 30;
+const STRIKE_WINDOW_MS = 60 * 1000;
+const strikes = new Map();   // caller key → { n, resetAt }
+let lastSweep = 0;
+
+// IPv6 callers rotate inside their /64, so the /64 is the caller.
+function callerKey(req) {
+  const ip = String(req.ip || req.socket?.remoteAddress || 'unknown');
+  if (!ip.includes(':') || ip.startsWith('::ffff:')) return ip;
+  return ip.split(':').slice(0, 4).join(':') + '::/64';
+}
+
+function strike(req, now = Date.now()) {
+  if (now - lastSweep > STRIKE_WINDOW_MS) {
+    lastSweep = now;
+    for (const [k, v] of strikes) if (now > v.resetAt) strikes.delete(k);
+  }
+  const key = callerKey(req);
+  const rec = strikes.get(key);
+  if (!rec || now > rec.resetAt) strikes.set(key, { n: 1, resetAt: now + STRIKE_WINDOW_MS });
+  else rec.n += 1;
+}
+
+function struckOut(req, now = Date.now()) {
+  const rec = strikes.get(callerKey(req));
+  return !!rec && now <= rec.resetAt && rec.n >= STRIKE_LIMIT;
+}
+
+// One log line per reason per minute: a scan must not flood the operator's log.
+const lastWarn = new Map();
+function warnOnce(key, msg, now = Date.now()) {
+  if (now - (lastWarn.get(key) || 0) < STRIKE_WINDOW_MS) return;
+  lastWarn.set(key, now);
+  log('warn', msg);
+}
+
+// Everything decidable from headers is decided before a byte of body is read.
+function gate(req, res, next) {
+  if (struckOut(req)) return res.sendStatus(429);
+  if (!CFG.appSecret) {
+    warnOnce('secret', 'webhook POST rejected — APP_SECRET is not set, so no signature can be checked');
+    return res.sendStatus(401);
+  }
+  if (!SIGNATURE.test(req.get('x-hub-signature-256') || '')) {
+    strike(req);
+    warnOnce('sig', 'webhook POST rejected — bad or missing X-Hub-Signature-256');
+    return res.sendStatus(401);
+  }
+  // Meta signs plain JSON; inflating an unverified gzip body is a 12x amplifier.
+  const enc = String(req.get('content-encoding') || 'identity').toLowerCase();
+  if (enc !== 'identity') {
+    log('error', `webhook POST refused — body arrived ${enc}-encoded; Meta sends plain JSON`);
+    return res.sendStatus(415);
+  }
+  next();
+}
+
+const readRaw = express.raw({ type: () => true, limit: BODY_LIMIT, inflate: false });
+
 router.get('/webhook', (req, res) => {
   const mode      = req.query['hub.mode'];
   const token     = req.query['hub.verify_token'];
   const challenge = req.query['hub.challenge'];
-  // The token check must fail closed when none is configured. Without the first
-  // clause an unset WEBHOOK_VERIFY_TOKEN would match `?hub.verify_token=` and
-  // hand the challenge to anyone who asked. safeEqual so the token cannot be
-  // guessed one character at a time via response timing.
+  // Fails closed with no token set; constant-time so it cannot be guessed by timing.
   if (mode === 'subscribe' && CFG.webhookVerifyToken && safeEqual(token, CFG.webhookVerifyToken)) {
     log('info', 'Webhook verified by Meta');
-    // text/plain, not Express's default: challenge is an attacker-reachable
-    // query parameter (Meta's own challenge is just the common case), and
-    // echoing it as text/html on the origin that holds the session cookie
-    // would be a reflected-XSS surface.
+    // text/plain: the challenge is attacker-reachable and must not render as HTML here.
     return res.status(200).type('text/plain').send(String(challenge ?? ''));
   }
   if (!CFG.webhookVerifyToken) log('warn', 'webhook verification refused — WEBHOOK_VERIFY_TOKEN is not set');
   res.sendStatus(403);
 });
 
-router.post('/webhook', (req, res) => {
-  if (!verifySignature(req.rawBody, req.get('x-hub-signature-256'), CFG.appSecret)) {
-    log('warn', 'webhook POST rejected — bad or missing X-Hub-Signature-256');
+router.post('/webhook', gate, readRaw, (req, res) => {
+  // A JSON parser mounted ahead of this route would hand us an object; the HMAC needs the bytes.
+  if (!Buffer.isBuffer(req.body)) {
+    log('error', 'webhook misconfigured — a body parser ran before the webhook route; nothing stored');
+    return res.sendStatus(500);
+  }
+  const raw = req.body;
+  if (!verifySignature(raw, req.get('x-hub-signature-256'), CFG.appSecret)) {
+    strike(req);
+    warnOnce('sig', 'webhook POST rejected — bad or missing X-Hub-Signature-256');
     return res.sendStatus(401);
   }
 
-  // Durability first, acknowledgement second. If this insert fails the batch is
-  // NOT acknowledged: Meta retries, and a retry the system survives beats a 200
-  // that was not true.
+  // Verified, so now it is worth parsing; an unparseable body is still Meta's and is kept.
+  const text = raw.toString('utf8');
+  let body = null;
+  try { body = JSON.parse(text); } catch { body = null; }
+
+  // Durability first, acknowledgement second: no 200 for a batch we did not store.
   let eventId;
-  try {
-    // req.rawBody is guaranteed here: verifySignature returns false without it
-    // (lib/signature.js:9), so a request that got this far has the raw bytes.
-    // Never re-serialise req.body as a fallback — that would store a
-    // normalised copy, or `{}`, in place of what Meta actually sent.
-    eventId = recordEnvelope(req.rawBody.toString('utf8'));
-  } catch (e) {
+  try { eventId = recordEnvelope(text); } catch (e) {
     log('error', `webhook NOT stored — refusing to acknowledge so Meta retries: ${e.message}`);
     return res.sendStatus(500);
   }
-
   res.sendStatus(200);   // ~20s and Meta retries; everything below is after the ACK
 
+  if (body === null) { log('warn', 'webhook body is not valid JSON — stored unprocessed for replay'); return; }
   try {
-    processEnvelope(req.body);
+    processEnvelope(body);
     markEnvelopeProcessed(eventId);
   } catch (e) {
-    // The row keeps processed_at = NULL, so it can be replayed after a parser
-    // fix without asking Meta for anything — which the diagnostics page can now
-    // actually do. Never crash the process.
+    // processed_at stays NULL, so Diagnostics → Replay can run it again after a fix.
     log('error', `webhook ${eventId} parsed with errors — kept for replay: ${e.message}`);
   }
 });
 
 module.exports = router;
+module.exports._resetStrikes = () => { strikes.clear(); lastWarn.clear(); };

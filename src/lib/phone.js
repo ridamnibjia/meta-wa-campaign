@@ -81,6 +81,21 @@ function normalize(raw) {
 }
 const normalizePhone = raw => normalize(raw)?.d ?? null;
 
+// Meta's business-scoped user ID: country code, a dot, then up to 128 letters/digits (parents add "ENT.").
+const BSUID = /^[A-Z]{2}\.(?:ENT\.)?[A-Za-z0-9]{1,128}$/;
+const isBsuid = s => typeof s === 'string' && BSUID.test(s);
+
+// A number that is ALREADY complete (from Meta or our own rows): digits only, never a country guess (B1).
+function canonicalPhone(x) {
+  const s = String(x ?? '').trim();
+  if (!s || /[A-Za-z]/.test(s)) return null;
+  const d = s.replace(/\D/g, '');
+  return d.length >= 7 && d.length <= 15 ? d : null;
+}
+
+// Who a machine-supplied identity is: a canonical phone, or a BSUID kept verbatim.
+const personKey = x => (isBsuid(x) ? x : canonicalPhone(x));
+
 // Excel's "Unicode CSV" and several CRM exports are UTF-16 with a BOM. Decoded
 // as UTF-8 every character grows a NUL neighbour, no header check can match,
 // and a thousand-row file loads zero contacts with nothing saying why. The BOM
@@ -300,4 +315,4 @@ function csvField(v) {
   return /[",]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }
 
-module.exports = { normalizePhone, parseCSV, csvField };
+module.exports = { normalizePhone, canonicalPhone, isBsuid, personKey, parseCSV, csvField };

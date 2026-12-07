@@ -3079,13 +3079,9 @@ const crypto = require('crypto');
 const express = require('express');
 const { CFG } = require('./src/config');
 
-// limit mirrors server.js's real body-parser config (F2). Without it this
-// helper would silently test against Express's 100kb default instead of what
-// the app actually runs, and the oversized-payload test below would pass or
-// fail for the wrong reason.
+// Mounted bare, exactly as server.js does: the route reads its own raw bytes (C3).
 function startWebhookServer() {
   const app = express();
-  app.use(express.json({ limit: '5mb', verify: (req, _res, buf) => { req.rawBody = buf; } }));
   app.use('/', require('./src/routes/webhook'));
   const server = http.createServer(app);
   return new Promise(resolve => server.listen(0, () => resolve(server)));
@@ -6513,6 +6509,122 @@ testAsync('only /webhook accepts a multi-megabyte JSON body', async () => {
   }
 });
 
+console.log('\nC3 — the webhook verifies the signature before it parses anything');
+testAsync('unsigned, malformed-signature and encoded bodies are refused before parsing; a JSON parser ahead of the route fails loud', async () => {
+  const savedSecret = CFG.appSecret;
+  CFG.appSecret = 'test-secret';
+  require('./src/routes/webhook')._resetStrikes();
+  const server = await startWebhookServer();
+  const realParse = JSON.parse;
+  let parsed = 0;
+  JSON.parse = (...a) => { if (String(a[0]).includes('c3-marker')) parsed++; return realParse(...a); };
+  try {
+    const url = `http://127.0.0.1:${server.address().port}/webhook`;
+    const payload = JSON.stringify({ object: 'whatsapp_business_account', entry: [], marker: 'c3-marker' });
+    const post = headers => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: payload });
+    assert.equal((await post({})).status, 401, 'no signature header');
+    assert.equal((await post({ 'x-hub-signature-256': 'sha256=00' })).status, 401, 'a signature that is not 64 hex digits');
+    assert.equal((await post({ 'x-hub-signature-256': sign('other', 'test-secret') })).status, 401, 'a well-formed signature over different bytes');
+    assert.equal(parsed, 0, 'not one unsigned body was parsed — parsing is the cost an attacker used to get for free');
+    assert.equal((await post({ 'x-hub-signature-256': sign(payload, 'test-secret'), 'content-encoding': 'gzip' })).status, 415,
+      'an encoded body is refused, never inflated before it is verified');
+    assert.equal((await post({ 'x-hub-signature-256': sign(payload, 'test-secret') })).status, 200, 'the genuine article still lands');
+    assert.equal(parsed, 1, 'and is parsed exactly once, after verification');
+  } finally { JSON.parse = realParse; server.close(); CFG.appSecret = savedSecret; }
+
+  // Mis-wiring a JSON parser in front of the route must not silently verify a re-serialised body.
+  CFG.appSecret = 'test-secret';
+  const app2 = express();
+  app2.use(express.json());
+  app2.use('/', require('./src/routes/webhook'));
+  const s2 = http.createServer(app2);
+  await new Promise(r => s2.listen(0, '127.0.0.1', r));
+  try {
+    const payload = JSON.stringify({ object: 'whatsapp_business_account', entry: [] });
+    const r = await fetch(`http://127.0.0.1:${s2.address().port}/webhook`, {
+      method: 'POST', body: payload,
+      headers: { 'content-type': 'application/json', 'x-hub-signature-256': sign(payload, 'test-secret') },
+    });
+    assert.equal(r.status, 500, 'a parser ahead of the webhook is a wiring bug and must say so, not 200');
+  } finally { s2.close(); CFG.appSecret = savedSecret; }
+});
+testAsync('repeated bad signatures from one caller are answered 429 without reading the body; IPv6 is grouped by /64', async () => {
+  const savedSecret = CFG.appSecret;
+  CFG.appSecret = 'test-secret';
+  const wh = require('./src/routes/webhook');
+  wh._resetStrikes();
+  const server = await startWebhookServer();
+  try {
+    const url = `http://127.0.0.1:${server.address().port}/webhook`;
+    const codes = [];
+    for (let i = 0; i < 32; i++) {
+      codes.push((await fetch(url, { method: 'POST', body: '{}', headers: { 'x-hub-signature-256': 'sha256=00' } })).status);
+    }
+    assert.ok(codes.slice(0, 30).every(c => c === 401), 'the first thirty are ordinary refusals');
+    assert.equal(codes.at(-1), 429, 'then the caller is throttled');
+  } finally { wh._resetStrikes(); server.close(); CFG.appSecret = savedSecret; }
+});
+
+console.log('\nC4 + batch isolation + username users at the webhook');
+{
+  const { processEnvelope } = require('./src/services/ingest');
+  const msg = (id, from, extra = {}) => ({ id, from, timestamp: '1765100000', type: 'text', text: { body: `hello ${id}` }, ...extra });
+  const env = (phoneId, messages, contacts = [], statuses = [], entryId = 'WABA-T') => ({
+    object: 'whatsapp_business_account',
+    entry: [{ id: entryId, changes: [{ field: 'messages', value: {
+      messaging_product: 'whatsapp', metadata: { display_phone_number: '15550000000', phone_number_id: phoneId },
+      contacts, messages, statuses } }] }],
+  });
+  const threadOf = waId => testDb.prepare('SELECT * FROM threads WHERE wa_id = ?').get(waId);
+
+  test('C4: a signed envelope for ANOTHER phone number creates no thread, no opt-out, no learned account', () => {
+    const savedWaba = CFG.wabaId;
+    CFG.wabaId = '';
+    try {
+      processEnvelope(env('someone-elses-number', [
+        msg('wamid.C4-1', '919000000441', { type: 'button', button: { text: OPT_OUT_LABEL } }),
+      ], [{ wa_id: '919000000441', profile: { name: 'Asha' } }], [], 'WABA-OTHER'));
+      assert.equal(threadOf('919000000441'), undefined, 'another business\'s customer must not appear in our inbox');
+      assert.equal(contacts.isDisabled('919000000441'), false, 'nor be switched off in our campaigns');
+      assert.equal(CFG.wabaId, '', 'nor teach us their account id');
+
+      processEnvelope(env(CFG.phoneNumberId, [msg('wamid.C4-2', '919000000442')], [], [], 'WABA-OURS'));
+      assert.ok(threadOf('919000000442'), 'our own number\'s traffic still lands');
+      assert.equal(CFG.wabaId, 'WABA-OURS', 'and our account is learned from it');
+    } finally { CFG.wabaId = savedWaba; }
+  });
+
+  test('one unreadable message does not drop the rest of its batch, and the envelope stays for replay', () => {
+    let threw = null;
+    try {
+      processEnvelope(env(CFG.phoneNumberId, [
+        msg('wamid.ISO-1', '919000000451'),
+        { id: 'wamid.ISO-2', timestamp: '1765100000', type: 'text', text: { body: 'no sender at all' } },
+        msg('wamid.ISO-3', '919000000453'),
+      ]));
+    } catch (e) { threw = e; }
+    assert.ok(threadOf('919000000451') && threadOf('919000000453'), 'the messages either side of the bad one are kept');
+    assert.ok(threw && /1 item\(s\) failed/.test(threw.message), 'and the failure is reported, so the envelope is not marked processed');
+  });
+
+  test('a username user with no phone number is filed under their BSUID, never turned into digits', () => {
+    const bsuid = 'US.13491208655302741918';
+    processEnvelope(env(CFG.phoneNumberId,
+      [{ id: 'wamid.BSUID-1', from_user_id: bsuid, timestamp: '1765100000', type: 'text', text: { body: 'hi from a username' } }],
+      [{ user_id: bsuid, profile: { name: 'Marco', username: 'marco.k' } }]));
+    const t = threadOf(bsuid);
+    assert.ok(t, 'the conversation exists, keyed on the BSUID');
+    assert.equal(t.name, 'Marco', 'with the profile name matched on user_id, not wa_id');
+    assert.equal(threadOf('13491208655302741918'), undefined, 'stripping the letters would have made a fake phone number');
+  });
+
+  test('B1 at the webhook: a 10-digit wa_id from Meta (Singapore) is not given India\'s 91', () => {
+    processEnvelope(env(CFG.phoneNumberId, [msg('wamid.SG-1', '6591234567')]));
+    assert.ok(threadOf('6591234567'), 'Meta\'s wa_id is already E.164 — kept exactly');
+    assert.equal(threadOf('916591234567'), undefined, 'a guessed 91 would file it under a stranger in India');
+  });
+}
+
 console.log('\nsecurity headers');
 testAsync('the SPA shell and an API response both carry the baseline hardening headers', async () => {
   const s = http.createServer(app);
@@ -6721,6 +6833,44 @@ testAsync('a WebSocket/polling handshake from a foreign origin is refused', asyn
     // No cookie → socketAuth refuses at connect, but the transport handshake itself is allowed.
     assert.equal(ok.status, 200, 'same-origin clients (no Origin header on polling) must still connect');
   } finally {
+    await new Promise(resolve => realIo.close(resolve));
+  }
+});
+
+console.log('\nC1 — a malformed cookie can never crash the server');
+test('readCookie returns null for any cookie it cannot decode, never throws', () => {
+  const { readCookie } = require('./src/middleware/auth');
+  for (const bad of ['wa_session=%', 'wa_session=%E0%A4%A', 'wa_session=%zz', 'a=1; wa_session=%%%']) {
+    assert.equal(readCookie({ headers: { cookie: bad } }, 'wa_session'), null, `refused, not thrown: ${bad}`);
+  }
+  assert.equal(readCookie({ headers: { cookie: 'a=1; wa_session=ab%20cd' } }, 'wa_session'), 'ab cd', 'a good cookie still decodes');
+  assert.equal(readCookie({ headers: { cookie: `wa_session=${'x'.repeat(9000)}` } }, 'wa_session'), null, 'an oversized header is not parsed');
+  assert.equal(readCookie({ headers: {} }, 'wa_session'), null);
+  assert.equal(readCookie({}, 'wa_session'), null, 'no headers object at all is still just "no cookie"');
+});
+testAsync('a socket.io connect carrying wa_session=% is refused and the process keeps running', async () => {
+  const savedPw = CFG.appPassword;
+  CFG.appPassword = 'correct horse';
+  const { server: realServer, io: realIo } = require('./server');
+  const crashes = [];
+  const onRejection = e => crashes.push(e);
+  process.on('unhandledRejection', onRejection);
+  await new Promise(resolve => realServer.listen(0, '127.0.0.1', resolve));
+  try {
+    const base = `http://127.0.0.1:${realServer.address().port}/socket.io/?EIO=4&transport=polling`;
+    const headers = { cookie: 'wa_session=%' };
+    const open = await (await fetch(base, { headers })).text();
+    const sid = JSON.parse(open.slice(1)).sid;
+    // "40" is the namespace CONNECT packet: it is what runs the io.use() middleware.
+    const post = await fetch(`${base}&sid=${sid}`, { method: 'POST', headers, body: '40' });
+    assert.equal(post.status, 200);
+    const reply = await (await fetch(`${base}&sid=${sid}`, { headers })).text();
+    assert.match(reply, /^44/, 'answered with a connect_error, not a crash');
+    await new Promise(r => setTimeout(r, 50));
+    assert.deepEqual(crashes.map(e => e.message), [], 'no unhandled rejection — that is what used to exit the process');
+  } finally {
+    process.off('unhandledRejection', onRejection);
+    CFG.appPassword = savedPw;
     await new Promise(resolve => realIo.close(resolve));
   }
 });

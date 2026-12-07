@@ -2,7 +2,7 @@
 const { CFG, LIMITS, MEDIA_LIMITS } = require('../config');
 const { db } = require('../lib/db');
 const { log, emit } = require('../state');
-const { normalizePhone } = require('../lib/phone');
+const { personKey, isBsuid } = require('../lib/phone');
 const { graphSend } = require('./graph');
 const { explainError } = require('../lib/errors');
 const { INBOUND_TTL_MS, getAsset, ensureMediaId, holdAsset } = require('./media');
@@ -77,8 +77,11 @@ const touchThread = db.prepare('UPDATE threads SET last_at = max(last_at, ?) WHE
 // (services/ingest.js): summary() rebuilds every thread that ever replied, and
 // an emit per message was that rebuild once per reply in a batch Meta sent as
 // one. Null for a redelivery, which is how the caller knows nothing is new.
-function recordInbound(m, profileName) {
-  const waId = normalizePhone(m.from) || m.from;
+function recordInbound(m, profileName, from) {
+  // Meta's identity is already complete: never re-guess a country onto it (B1); a username user is their BSUID.
+  const waId = from || personKey(m.from) || personKey(m.from_user_id);
+  if (!waId) throw new Error(`inbound ${m?.id || '?'} has no phone number or user ID`);
+  if (!m.id) throw new Error('inbound message has no id');
   if (seenWamid.get(m.id)) return null;
 
   const at   = Number(m.timestamp) ? Number(m.timestamp) * 1000 : Date.now();
@@ -104,7 +107,7 @@ function recordInbound(m, profileName) {
     throw e;
   }
 
-  log('info', `reply from ${name} (+${waId}): ${text.slice(0, 60)}`);
+  log('info', `reply from ${name} (${isBsuid(waId) ? waId : '+' + waId}): ${text.slice(0, 60)}`);
   return { id: m.id, dir: 'in', type: m.type || 'text', text, at };
 }
 
