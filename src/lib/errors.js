@@ -88,7 +88,7 @@ const META_ERRORS = {
   131066: ['Meta chose not to deliver this one',      'This recipient hit their per-user marketing limit — a cap Meta applies across every business messaging them. Not your error. The campaign retries them automatically once a day, as many times as Settings › Retries allows for the marketing limit.'],
   // Inbound only: what the customer's WhatsApp shows for a message type this app cannot receive.
   131060: ['A message from this customer is not available to this app', 'WhatsApp shows it to them as "message currently unavailable". Ask them to send it again as text, a photo or a document.'],
-  131063: ['Marketing templates are disabled on the Cloud API for this account', 'This WABA is set to send marketing only through the Marketing Messages API. Turn on "Send via Marketing Messages API" in Settings, or clear disable_marketing_messages_on_cloud_api on the WABA.'],
+  131063: ['Marketing templates are disabled on the Cloud API for this account', 'This WABA is set to send marketing only through the Marketing Messages API. Turn on "Marketing Messages API" in Settings, or clear disable_marketing_messages_on_cloud_api on the WABA.'],
   132000: ['Wrong number of template variables',      'The approved template expects a different variable count than the CSV supplies. Re-run Check Template.'],
   132001: ['Template not found in that language',     'Name or language code does not match an APPROVED template. Check spelling and the language code (en vs en_US).'],
   132005: ['Filled-in template text is too long',     'A CSV value is pushing the body past 1024 characters. Shorten the longest values.'],

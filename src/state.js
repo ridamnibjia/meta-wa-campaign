@@ -52,12 +52,12 @@ const S = {
     headerFormat:     null,   // null | 'TEXT' | 'IMAGE' | 'VIDEO' | 'DOCUMENT'
     headerAssetId:    null,   // media_assets.id sent as this campaign's header
     // Route MARKETING template sends through Meta's Marketing Messages API
-    // (/marketing_messages) instead of /messages — delivery-time optimisation
-    // on Meta's side, measurably fewer refusals. Off by default: it needs a
-    // one-time ToS acceptance on the WABA, and until that is done Meta routes
-    // the send back through the Cloud API anyway (CLOUD_API_FALLBACK), so
-    // turning it on early is safe but pointless.
-    mmLite:           false,
+    // (/marketing_messages) instead of /messages. On for a fresh install:
+    // marketing on plain /messages ends on 13 Oct 2027, and until the WABA's
+    // one-time ToS acceptance Meta routes the send back through the Cloud API
+    // anyway (CLOUD_API_FALLBACK). An existing install keeps its saved value
+    // (services/campaign.js:loadCampaign).
+    mmLite:           true,
     // How many times an ordinary retryable failure is retried, three hours
     // apart, and how many times a 131049 (Meta's per-person marketing cap) is,
     // one day apart. Two settings on purpose — see lib/errors.js above

@@ -11535,6 +11535,44 @@ console.log('\nsend pipeline — params, ambiguous sends, account faults, test s
       });
     } finally { forgetOff(off); }
   });
+
+  // ── Marketing Messages API: on for a fresh install, kept for an existing one ──
+  test('a fresh install ships with the Marketing Messages API switched on', () => {
+    const id = require.resolve('./src/state');
+    const held = require.cache[id];
+    delete require.cache[id];
+    const fresh = require('./src/state').S;
+    require.cache[id] = held;
+    assert.equal(fresh.config.mmLite, true, 'marketing on plain /messages ends on 13 Oct 2027, and Meta falls back by itself until onboarding');
+  });
+
+  test('loadCampaign keeps an existing install\'s routing: a saved false stays false, and a config from before the switch reads off', () => {
+    const before = fss.existsSync(filesS.campaign) ? fss.readFileSync(filesS.campaign) : null;
+    const saved = { mm: M.S.config.mmLite, run: M.S.currentRunId, phase: M.S.phase, reason: M.S.pauseReason };
+    try {
+      for (const [file, want, why] of [
+        [{ config: { mmLite: false } }, false, 'an operator who turned it off keeps it off'],
+        [{ config: { delaySec: 2 } }, false, 'a config saved before the switch existed is an existing install: its sends do not move endpoint on an upgrade'],
+        [{ config: { mmLite: true } }, true, 'and a saved on stays on'],
+        [{}, true, 'no settings saved at all is a fresh install, which takes the new default'],
+      ]) {
+        M.S.config.mmLite = true;
+        fss.writeFileSync(filesS.campaign, JSON.stringify(file));
+        M.loadCampaign();
+        assert.equal(M.S.config.mmLite, want, why);
+      }
+    } finally {
+      if (before) fss.writeFileSync(filesS.campaign, before); else fss.rmSync(filesS.campaign, { force: true });
+      Object.assign(M.S, { currentRunId: saved.run, phase: saved.phase, pauseReason: saved.reason });
+      M.S.config.mmLite = saved.mm;
+    }
+  });
+
+  test('Settings dates the end of marketing on plain /messages while the switch is off, and 131063 names the switch by its label', () => {
+    const jsx = fss.readFileSync(require('path').join(__dirname, 'public/views/settings.jsx'), 'utf8');
+    assert.match(jsx, /!ss\.config\?\.mmLite[\s\S]{0,400}13 Oct 2027/, 'the notice shows only while it is off, with the date');
+    assert.match(M.META_ERRORS[131063][1], /"Marketing Messages API"/, 'the fix names the switch as the screen labels it');
+  });
 }
 
 // ── Campaign retries: honest status, real dates, final Stop ────────────────────

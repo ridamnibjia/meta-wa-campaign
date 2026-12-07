@@ -65,6 +65,8 @@ function loadCampaign() {
   // install that changed Settings, or a file written after a Reset, has no
   // currentRunId — and returning before this line lost every setting at boot.
   if (d.config) Object.assign(S.config, d.config);
+  // Settings saved before the switch existed are an existing install: its sends must not move endpoint on an upgrade.
+  if (d.config && !('mmLite' in d.config)) S.config.mmLite = false;
   if (d.currentRunId == null) {
     // A campaign.json written before run_recipients existed carried the queue
     // as an array in this file. There is no queue to rebuild from it — the
@@ -193,12 +195,13 @@ async function sendTemplate(contact, { set = paramSet(), tag = null, runId = nul
     return h.component;
   };
 
-  // MM Lite: Meta's Marketing Messages API takes the identical payload on a
-  // sibling endpoint and optimises delivery timing on Meta's side. MARKETING
+  // Meta's Marketing Messages API takes the identical payload on a sibling
+  // endpoint and optimises delivery timing on Meta's side. MARKETING
   // templates only — /marketing_messages rejects every other category — and a
-  // WABA that has not finished MM Lite onboarding is routed back through the
+  // WABA that has not finished onboarding is routed back through the
   // Cloud API by Meta itself (CLOUD_API_FALLBACK is the default product
   // policy), so the flag is safe to have on before onboarding completes.
+  // Marketing on plain /messages ends on 13 Oct 2027.
   const endpoint = S.config.mmLite && S.config.templateCategory === 'MARKETING'
     ? 'marketing_messages' : 'messages';
 

@@ -303,6 +303,13 @@ function SettingsView() {
           <Switch checked={!!ss.config?.mmLite} onChange={mmLite => api.post('/api/config', { mmLite })} label="On" />
         </CardHeader>
         <CardContent>
+          {!ss.config?.mmLite && (
+            <p className="mb-2 text-xs font-medium text-warning">
+              Off. Meta stops accepting marketing templates through the plain Cloud API on 13 Oct 2027
+              (13 Apr 2027 for accounts created on or after that date) — after that, every marketing
+              campaign needs this switched on.
+            </p>
+          )}
           <p className="text-xs text-muted-foreground">
             Needs a one-time Terms of Service acceptance on the WhatsApp Business Account
             (WhatsApp Manager → Account tools → Marketing Messages). Until that is done, Meta
