@@ -89,6 +89,8 @@ webhook cannot be re-fetched from Meta's push-only API, which would make the
 | `service_notices` | One claim row per month per threshold (800, 1,000), so each service-count warning is logged once. |
 | `audit_log` | Who did what: every state-changing request and every export, with session, device and IP. Kept 365 days. |
 | `repairs` | One row per one-time data repair that has run, with its summary. The marker is what stops it running twice. |
+| `template_events` | What Meta changed about a template, in order: `category`, `category_soon`, `status`, `quality`. `seen_at` is the banner's dismissal, never a delete. |
+| `template_seen` | The last category, status and quality this server saw per (name, language), so a change found by polling is a change. |
 
 ## Decisions that look changeable but are not
 
@@ -1375,6 +1377,39 @@ line; walked one at a time, 5,000 of them froze the process for 151 s.
 never does. `log()` then masks the number (above), so no call site formats a
 person's identity by hand.
 
+**What Meta changes about a template is recorded once, from two sources.**
+`services/templateEvents.js`. Webhooks (category done or announced, status,
+quality) and every Graph template list (`fetchTemplates` — the screens' fetch
+and `startTemplateWatch`, six-hourly under `require.main`) feed one table. A
+change is new only when the latest row for that (name, language, kind) says
+something different (`to_value` and `effective_at`), so a replay, a redelivery
+and a webhook-plus-poll of the same change are one row, while a template that
+flips back and forth keeps every flip. A first sighting is a baseline — upgrading
+must not announce history — except when Graph names `previous_category`, which
+is a recategorisation still inside Meta's 60-day appeal window. A webhook writes
+an event only for `provenOurs`: the banner is louder than a log line. Languages
+are stored as Graph spells them (`en_US`); the webhooks' `en-US` is converted.
+Meta documents no appeal API and no per-account WhatsApp Manager link, so the
+app shows the documented page and the clicks (Request Review, 60 days) — do not
+invent a deep link that may open the wrong account. Asking Graph for
+`previous_category` and `correct_category` is safe only because both are
+documented fields: an unknown field fails the whole template list.
+
+**Template languages are Meta's codes, checked before review.**
+`validateTemplateInput` refuses anything but `xx`, `xxx` or `xx_YY` — `hindi` or
+`en-US` would otherwise wait for review and then fail. The composer suggests
+common codes; it does not restrict to them. A campaign sends one language
+version; per-contact language is not built (each version can differ in
+variables and header, so it is its own design).
+
+**131064 halts.** Meta's cap on utility sends for category misuse lasts at
+least 7 days and fails every utility send, so it is in `HALT`, and its
+explanation says to use MARKETING for promotions — never the reverse.
+
+**`.env.example` is the setup contract.** `.gitignore` ignores every `.env*`
+except it; a test fails when the code reads a setting the example does not
+list, and when the example holds any value.
+
 **One-line comments (owner rule, 2026-12).** Every comment in new or changed
 code is one line. The long reasons live here.
 
@@ -1459,6 +1494,11 @@ code is one line. The long reasons live here.
   time zone.** "a rolling park wakes at IST midnight when that comes first"
   compares against `nextIstMidnight`, which adds two minutes of slack. Run the
   suite again after 00:02 before treating it as a regression.
+- **A hook's dependency list is read on every render, so order matters in
+  `App`.** An effect whose deps name a `useCallback` declared further down
+  throws "Cannot access … before initialization" and the whole dashboard renders
+  blank. The Babel test only proves the scripts compile; load the page in a
+  browser after touching `app.jsx`.
 - **Every wait in the loop must yield, even one whose time has passed.** A test's
   stubbed `fetch` is an `async` function, so it resolves on the microtask queue
   and never gives timers a turn. The rate-limit park computes its deadline before

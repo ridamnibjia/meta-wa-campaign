@@ -189,6 +189,44 @@ Still supported if you prefer it: **WhatsApp Manager** → **Message Templates**
 
 Meta monitors how recipients interact with your messages. High block or report rates will lower your quality rating and can result in template suspension. Only send to people who have opted in to receive messages from you.
 
+### When Meta changes a template
+
+Meta can move an approved template to another category (UTILITY → MARKETING is
+the usual one, and it changes what every message costs), pause it for low
+quality, disable it, or change its quality rating. The app records each change
+with its date and shows a banner on every screen until you dismiss it; the
+Campaign screen keeps the full history under the template picker.
+
+It learns about changes two ways, so neither has to be set up perfectly: from
+the webhooks (`template_category_update`, `message_template_status_update`,
+`message_template_quality_update` — §10), and by comparing every template list
+it fetches from Meta with the last one it saw, which the screens do when they
+open and the server does every six hours. Meta's list also says when a move has
+been announced but not yet made, and which category a template had before, so
+a recategorisation from before you upgraded still shows up once.
+
+**Appealing a recategorisation.** Meta has no API for it. In WhatsApp Manager
+open **Message Templates**, click **Go to Business Support**, then **Template
+Category Updates**, select the template and click **Request Review**. Meta
+allows 60 days from the change. If the message really is promotional, the
+honest fix is a MARKETING template — sending promotions as UTILITY is what gets
+an account's utility sends capped (error `131064`, at least 7 days), which the
+app treats as a reason to pause the campaign.
+
+### Templates in other languages
+
+One template name can hold a version in each language you need, and each is
+reviewed separately: create `diwali_offer` in `en`, then again in `hi`. The
+Language box suggests Meta's codes with their names (`hi` Hindi, `ar` Arabic,
+`pt_BR` Portuguese (Brazil) …) and refuses a code Meta would refuse after
+review, such as `hindi` or `en-US`. Arabic, Hebrew, Urdu and Persian read right
+to left in the composer, the preview and the inbox.
+
+A campaign sends one language version to everyone on its list. To reach a list
+that reads different languages, split the CSV by language and run one campaign
+per version. Meta does not translate and does not fall back: a send names the
+exact language that was approved.
+
 ---
 
 ## 5. Rate Limits, Tiers and the Warm-up Ladder
@@ -823,6 +861,63 @@ first-run screen asking for the backend's URL); neither the login nor that
 screen exist, and both are gone. Every option below serves the frontend and
 the API from the same origin — including Render, which works fine as a
 single Node web service (`npm install` / `node server.js`) serving both.
+
+### One server per business
+
+Each business gets its own server, its own `.env` and its own Meta credentials;
+nothing is shared between two businesses, and no business's data is ever in
+another's database. To set one up:
+
+1. Create the business's Meta app, WhatsApp number, payment method and
+   permanent token (§2–3). Choose the account's billing currency carefully —
+   Meta does not let you change it later.
+2. Provision a small server (any option below) and clone this repository.
+3. `cp .env.example .env` and fill it in. Every setting is listed there with what
+   it does; the business's clock, night and country (`TZ_OFFSET`,
+   `QUIET_START`/`QUIET_END`, `DEFAULT_COUNTRY_CODE`) and its currency and prices
+   are the ones that differ between businesses. Set `WABA_ID` and `PUBLIC_URL`.
+4. `npm ci --omit=dev`, start it under systemd (or Docker), and put a tunnel or
+   reverse proxy with HTTPS in front of it.
+5. Point the Meta app's webhook at `https://<their address>/webhook` and subscribe
+   the fields in §10.
+6. Sign in, send yourself a test, and watch it arrive.
+
+### Upgrading a running server
+
+```bash
+cd ~/app                       # wherever the checkout lives
+scripts/backup.sh              # a consistent copy of the live database (VACUUM INTO), never a plain cp
+git pull && npm ci --omit=dev
+sudo systemctl restart wa-campaign
+curl -s localhost:3000/health
+```
+
+Then read the new settings in `.env.example` against your `.env` — a release can
+add one — and subscribe any webhook fields §10 has gained. Schema changes apply
+themselves at start, and one-time repairs run once and are recorded in the
+`repairs` table, so a restart never repeats them. Avoid upgrading mid-campaign:
+it is survivable (the queue is on disk and resumes), but it can cost one
+duplicate message.
+
+### Sending outside India
+
+The app works for a business anywhere: its clock, quiet hours, country code and
+currency come from `.env`, and people who appear only as a WhatsApp user ID
+rather than a phone number are handled. Three things to know before relying on
+it across borders:
+
+- **Prices depend on the recipient's country.** Meta charges each message at the
+  rate of the country it is delivered to, in the account's currency. The
+  estimate on screen uses the one rate per category you set in Settings, so a
+  list spread over several countries is estimated, not billed, by it.
+- **Quiet hours are the business's, not the recipient's.** A list in many time
+  zones still receives messages during someone's night; split such a list by
+  region and run each campaign in its own daytime.
+- **Some countries do not receive marketing templates.** Meta does not deliver
+  marketing templates to US numbers, and refuses some countries for some
+  accounts (error `130497`). Those contacts are reported, never retried.
+
+The dashboard itself is in English.
 
 ### Docker
 
