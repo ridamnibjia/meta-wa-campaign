@@ -3822,6 +3822,31 @@ console.log('\nidentity — who a person is (B1, BSUIDs, B5, B10, B12, B13, B17)
       }, 'contacts');
     } finally { S.phase = savedPhase; }
   });
+
+  // ── B5: a quote inside an unquoted field ───────────────────────────────────
+  test('B5: an inch mark in a note is a character, not the start of a quoted field that swallows the rest of the file', () => {
+    const file = 'Name,Phone,Notes\n'
+      + 'Asha,919000000201,regular\n'
+      + 'Rahul,919000000202,wants 4" pipes\n'
+      + 'Marco,919000000203,\n'
+      + 'Sarah,919000000204,call after 5\n'
+      + 'Asha K,919000000205,\n'
+      + 'Rahul M,919000000206,bulk order\n';
+    const r = parseCSV(Buffer.from(file));
+    assert.equal(r.contacts.length, 6, 'six rows are six contacts — the old tokenizer read 4" as an opening quote and made them two');
+    assert.equal(r.skipped.length, 0);
+    assert.equal(r.contacts[1].fields.Notes, 'wants 4" pipes', 'the inch mark is kept as written');
+    assert.deepEqual(r.contacts.map(c => c.name), ['Asha', 'Rahul', 'Marco', 'Sarah', 'Asha K', 'Rahul M']);
+  });
+
+  test('B5: a quote that starts a field still quotes it — commas, newlines and doubled quotes inside', () => {
+    const r = parseCSV(Buffer.from('Name,Phone,Notes\n"Rao, Asha",919000000211,"line one\nline two, with ""quotes"""\n'
+      + 'Sarah "Sal" Lee,919000000212, "padded, quoted"\n'));
+    assert.deepEqual(r.contacts.map(c => [c.name, c.fields.Notes]), [
+      ['Rao, Asha', 'line one\nline two, with "quotes"'],
+      ['Sarah "Sal" Lee', 'padded, quoted'],
+    ], 'RFC 4180 quoting is unchanged where the quote opens the field, after spaces too; a quote mid-name is literal');
+  });
 }
 
 console.log('\nreply');

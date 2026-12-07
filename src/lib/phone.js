@@ -148,10 +148,12 @@ function sniffDelimiter(text) {
   const eol  = text.indexOf('\n');
   const line = eol < 0 ? text : text.slice(0, eol);
   const counts = { ',': 0, ';': 0, '\t': 0 };
-  let quoted = false;
+  let quoted = false, field = '';
   for (const c of line) {
-    if (c === '"') quoted = !quoted;
-    else if (!quoted && c in counts) counts[c]++;
+    // The tokenizer's rule: only a quote that opens a field quotes it (B5).
+    if (c === '"' && (quoted || !field.trim())) quoted = !quoted;
+    else if (!quoted && c in counts) { counts[c]++; field = ''; }
+    else field += c;
   }
   let best = ',';
   if (counts[';']  > counts[best]) best = ';';
@@ -169,11 +171,11 @@ function sniffDelimiter(text) {
 // the phone slot.
 function tokenizeCsv(text, delim) {
   const rows = [];
-  let row = [], field = '', quoted = false, any = false;
-  const endField = () => { row.push(field.trim()); field = ''; };
+  let row = [], field = '', quoted = false, any = false, opened = false;
+  const endField = () => { row.push(field.trim()); field = ''; opened = false; };
   const endRow = () => {
     if (any || field.trim()) { endField(); rows.push(row); }
-    row = []; field = ''; any = false;
+    row = []; field = ''; any = false; opened = false;
   };
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
@@ -181,7 +183,8 @@ function tokenizeCsv(text, delim) {
       if (c !== '"') { field += c; continue; }
       if (text[i + 1] === '"') { field += '"'; i++; continue; }
       quoted = false;
-    } else if (c === '"') quoted = true;
+    // Only a quote that OPENS a field quotes it; mid-field it is a character (4" pipes), or it swallows every row after it (B5).
+    } else if (c === '"' && !field.trim() && !opened) { quoted = true; opened = true; field = ''; }
     else if (c === delim) { endField(); any = true; }
     else if (c === '\n' || c === '\r') {
       if (c === '\r' && text[i + 1] === '\n') i++;
