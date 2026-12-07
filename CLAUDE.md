@@ -84,6 +84,11 @@ webhook cannot be re-fetched from Meta's push-only API, which would make the
 | `run_recipients` | The send queue on disk. Resume point is derived from it. |
 | `forwards` | Forwarding queue to the mirror number, one row per inbound wamid. Pending = `sent_at IS NULL AND gave_up_at IS NULL`. |
 | `forward_reminders` | One claim row per mirror window, so the pre-close reminder goes once. |
+| `forward_links` | A private 24-hour download link per forwarded file WhatsApp will not carry. Only the token's SHA-256 is stored. |
+| `forward_cap_notes` | One claim row per sender per hour, so the "sent N more files" note goes once. |
+| `service_notices` | One claim row per month per threshold (800, 1,000), so each service-count warning is logged once. |
+| `audit_log` | Who did what: every state-changing request and every export, with session, device and IP. Kept 365 days. |
+| `repairs` | One row per one-time data repair that has run, with its summary. The marker is what stops it running twice. |
 
 ## Decisions that look changeable but are not
 
@@ -905,14 +910,17 @@ every inbound message is copied to one person's own WhatsApp (Settings ›
 Forwarding: `forwardEnabled`, `forwardTo`, `forwardRemindMins`).
 Design: `docs/superpowers/specs/2026-11-29-forward-to-mirror-design.md`.
 
-**Free only, never a template.** A forward is a free-form service message, which
+**Never a template.** A forward is a free-form service message, which
 Meta accepts only inside the MIRROR's 24-hour window — opened by the mirror
-messaging the business number. The owner chose free over a paid template ping.
+messaging the business number. The owner chose that over a paid template ping.
+It is not free, though (2026-12 correction): since 1 Oct 2026 Meta gives only the
+first 1,000 delivered service messages per number per month free, then charges
+each — see "Service messages are counted" below. Never call forwards free.
 While the window is closed, forwards wait in `forwards` and go out oldest first
 the moment the mirror writes in. Do not add a template fallback "to make it
 reliable": it is the cost the owner refused.
 
-**The reminder is free because it is sent INSIDE the window.**
+**The reminder is sent INSIDE the window**, so it needs no template.
 `forwardRemindMins` (0–720, default 120, 0 = off) before the window closes, one
 text asks the mirror to reply. Once per window: `forward_reminders` is claimed
 BEFORE the send and released on failure. The 720 ceiling exists because a lead
@@ -1135,6 +1143,157 @@ volume.
 `sandbox; default-src 'none'`. socket.io refuses a cross-origin handshake in
 `allowRequest`, because CORS never applied to a WebSocket upgrade.
 
+## Hardening, identity and forwarding (2026-12) — owner decisions and rules
+
+From the 2026-12 review (the report is under `docs/review/`, gitignored). These
+sit beside the older rules above and win where they differ.
+
+**One server per business, configured from `.env`.** No invites, no tenants in
+one process. A business's clock, night and country are `TZ_OFFSET`, `TZ_LABEL`,
+`QUIET_START`, `QUIET_END` and `DEFAULT_COUNTRY_CODE`, parsed once in
+`config.js:parseLocale`. Unset, each is India's (IST, 23:00–05:00, +91), so an
+existing deployment changes nothing. A value that does not parse keeps the
+default and is printed at boot — never silently used. `lib/schedule.js` keeps its
+`IST_` names: they mean "the business's clock". The browser gets the same five
+values from `GET /locale.js` (outside the password gate; display settings only,
+never an id or a token), loaded before `ui.jsx`; the `<ist-dates>` block reads
+`window.WA_LOCALE` and falls back to IST. Every screen and pause reason that names
+the sending hours goes through `quietSentence()` (server) or `QUIET_SENTENCE`
+(browser). `ponytail:` a fixed offset, so a zone with daylight saving changes
+`TZ_OFFSET` twice a year; the upgrade is an IANA zone and `offsetAt(at)`.
+
+**India's number rules run only for country code 91.** `normalize(raw, cc)`:
+for 91, everything in "Phone numbers" above. For any other code, a leading 0 is
+replaced by that code (counted as a guess) and every other number must carry its
+own code — a bare 10 digits is refused, never dialled as somebody else's. `none`
+guesses nothing. `shortPlus` is India's alone.
+
+**`normalizePhone` is for what a person typed, never for a stored key (B1).** It
+guesses a country, so re-applying it to a key that is already complete (a Meta
+`wa_id`, a CSV dial string, our own rows) filed a Singapore or US 860 contact
+under a stranger's Indian number. Stored keys are read with `personKey()` /
+`canonicalPhone()`, which never guess. test.js had 341 Indian literals and never
+fed a non-Indian key back in, which is why this hid; tests that use a foreign
+number as a stored key are the guard. `services/repair.js` re-keyed the rows the
+old code mis-filed, once, in one transaction, marked in `repairs`.
+
+**People without a phone number (BSUIDs) are first-class.** Meta may send a
+business-scoped user ID (`CC.` + letters and digits) instead of a phone number.
+It is filed and replied to as itself: sends use `recipient`, never `to`
+(`lib/phone.js:addressee`); it is never given a `+` (`displayId`, `whoLabel`);
+`normalizePhone` refuses one rather than dialling its digits. Campaign lists stay
+phone-only — export and staging skip user IDs. `user_changed_user_id` moves the
+thread and any switch-off; `user_changed_number` is a visible line, never a silent
+re-key. A `user_preferences` "stop" suppresses as an opt-out; "resume" re-enables
+nobody and says where to do it. BSUIDs stay readable in logs — they cannot be
+dialled.
+
+**An opt-out keeps its reason and date (B13).** A later `disable()` with
+`manual` or `failed_hard` does not overwrite `opt_out` in either table; only an
+explicit re-enable clears it. The disabled-list download reads `suppressed`, so a
+deleted contact's opt-out stays in the proof (B12).
+
+**The CSV reader's quote and Excel rules (B5, B10).** Only a quote that opens a
+field starts quoting; `4" pipes` mid-field is a character, or every row after it
+vanished into one cell. `9000000001.0` drops its `.0`; scientific notation
+(`9.19E+11`) has lost digits and is refused with "format the column as Text".
+
+**Every CSV cell a spreadsheet opens is defused (C5).** A cell starting `=`,
+`+`, `-` or `@` (after optional spaces) gets a leading apostrophe, unless it is a
+plain number. Server: `lib/phone.js:csvField`. Browser: `ui.jsx:csvCell`, inside
+the `<csv-cell>` fence test.js evaluates. A customer's profile name is attacker
+text.
+
+**Full numbers are hidden in logs, not on screens (owner decision).**
+`lib/mask.js:maskPhones` runs inside `log()`, so no caller can forget, and on the
+audit trail's detail. It masks `+`numbers with up to three separators, grouped
+digits of 10–15 digits, and bare 8–15 digit runs, to first four and last three.
+Only Meta's own id labels directly before a 14+ digit run (`waba_id`,
+`phone_number_id`, `app_id`, `business_id`, `account`) stay readable — a free
+word like "account holder" must not exempt a phone. Times and dates stay readable.
+
+**Who did what is a session — device + IP — until named logins exist.**
+`audit_log` records every state-changing request and every export
+(`services/audit.js`). Secrets are redacted by key; message text is stored as its
+length (it is already in `messages`); arrays keep five items and a count; detail
+is cut as a JSON value, never mid-string. Diagnostics › Activity lists it and can
+sign out every other device. Sessions end after 12 h idle inside their 7 days,
+and signing out closes that session's live sockets.
+
+**The webhook is verified before it is parsed, and only our number's changes
+count (C3, C4).** `/webhook` reads raw bytes and checks the HMAC before
+`JSON.parse`; no header, a malformed header or an encoded body is refused unread;
+repeated bad signatures per caller get 429. A change addressed to another
+`phone_number_id` or account is ignored, and the WABA id is learned only from our
+own number's traffic. Each message and status in an envelope is applied on its
+own; a failure is reported after the rest landed, so the envelope stays for replay.
+
+**Cookies and errors never crash the server (C1, C7).** `readCookie` and the
+socket handshake never throw — `Cookie: wa_session=%` used to exit the process.
+The last error handler answers with a status and a sentence, never a stack; a
+stray promise rejection is logged, not fatal.
+
+**Choosing a template is a POST (C11).** `/api/validate-template` adopts what a
+campaign sends, so it must pass the Origin check that guards every unsafe method.
+
+**Stored paths are data, and every read checks them (C14).** Both download
+routes, `readBytes()`, the forward and the link route ask `insideDir()` before a
+byte leaves the disk. A saved file whose bytes are gone reads as not saved, and
+Save fetches it again through every check, keeping a kept file kept (B15).
+
+**Service messages are counted, never held back (owner decision).** Replies,
+inbox files, forwards and the reminder are service messages: 1,000 delivered per
+number per month free, then about ₹0.115 each (`PRICE_SERVICE`), and without a
+payment method Meta stops delivering them after the 1,000th.
+`services/servicecount.js` derives the month from Meta's own pricing labels on
+each status (written once, so a replay never reprices); nothing is incremented.
+Warnings at 800 and 1,000 are logged once per month through `service_notices`.
+Inbox sends go through `recordOutbound`, so an instant refusal is claimed, not lost.
+
+**A file WhatsApp will not carry is forwarded as a private link.** Meta's
+`/media` takes no archives, so a zip used to end as "not forwarded". A document
+whose type `/media` refuses goes as one text with `PUBLIC_URL/f/<token>`, valid
+24 hours. The token is 32 random bytes; only its SHA-256 is stored; the transcript
+copy masks it. `/f/:token` sits before the password gate (the token is the
+credential), is rate-limited, answers every miss with the same 404, and is always
+an attachment. Without `PUBLIC_URL` the mirror gets a note naming it. A sender
+past 10 files an hour gets one "sent N more files" note instead of the rest
+(`forward_cap_notes`); text is never capped.
+
+**Inbound content is kept as content (B2).** `inbox.js:describe` writes a
+location with its map link, shared contacts with their numbers, orders, list and
+Flow answers (never the flow token), captions, "(Forwarded)" and the ad an
+enquiry came from. The raw envelope was always stored, so the `b2-inbound-bodies`
+repair rebuilt old rows from it once.
+
+**Graph v24 is the floor (`API_VERSION` default `v24.0`).** Messaging limits are
+portfolio-wide (250 / 2K / 10K / 100K / unlimited) and the field that says so,
+`whatsapp_business_manager_messaging_limit`, exists only on v24+. Asking an older
+version for it fails the whole account read, so `fetchAccountInfo` asks for the
+field the pinned version has, and boot warns below v24. `business_capability_update`
+is handled for our own account only.
+
+**ClamAV: one frame at a time, and PING decides a hang-up (B9).** clamd answers
+"size limit exceeded" mid-stream and hangs up; with every frame queued at once
+Node saw EPIPE and lost the answer, so a big video read as "scanner down". Frames
+go one by one with backpressure, the reply settles the scan the moment its NUL
+arrives, and a hang-up mid-stream is resolved by PING on a fresh connection —
+PONG means oversize, silence means down.
+
+**Files the app writes are private to it.** Under `require.main`, the process
+runs with `umask 077` and fixes existing data files to 0600 and media folders to
+0700. A backup job running as another user needs read access granted on purpose.
+
+**CI fails on a high advisory in a production dependency** (`npm audit
+--omit=dev --audit-level=high`), on Node 22 and 24. Package floors sit above
+every patched advisory so an install without the lockfile cannot fall back.
+
+**Test sends count toward today's cap** (owner decision): they are messages the
+number sent, and they are refused once the cap is full.
+
+**One-line comments (owner rule, 2026-12).** Every comment in new or changed
+code is one line. The long reasons live here.
+
 ## Gotchas
 
 - **`node:sqlite` binds anonymous `?` placeholders strictly by position.**
@@ -1212,6 +1371,10 @@ volume.
   `127.0.0.1:port` then reaches THAT process ("Healthy", "404 page not found").
   test.js's `createServer` override enforces it and answers `Connection: close`,
   so no pooled keep-alive socket outlives a test's server.
+- **One test fails by design in the two minutes after midnight in the business's
+  time zone.** "a rolling park wakes at IST midnight when that comes first"
+  compares against `nextIstMidnight`, which adds two minutes of slack. Run the
+  suite again after 00:02 before treating it as a regression.
 - **A timing assertion must out-margin the wait it measures.** `sleepUntil`
   polls once a second, so "Stop answered within 1.5 s" failed one run in
   twenty under load. The budget is 2.5 s, which still proves Stop is not ignored.
@@ -1238,6 +1401,8 @@ volume.
 - `ponytail:` marks a deliberate simplification and names its ceiling and
   upgrade path.
 - Tests assert behaviour, and the assertion message says why it matters.
+- Every comment in new or changed code is **one line** (owner rule, 2026-12).
+  The long reason goes in this file.
 - **Commits carry no `Co-Authored-By` trailer.**
 
 ## Public repo

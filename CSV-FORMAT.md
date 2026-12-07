@@ -20,7 +20,8 @@ for a plain list of numbers.
 >
 > Do that and the rest of this page is trivia. A number that already carries a
 > country code is passed through untouched, so nothing can be guessed wrong.
-> Numbers *without* one are guessed at, and the guess is India (see below).
+> Numbers *without* one are guessed at, and the guess is India unless the server's
+> `.env` sets `DEFAULT_COUNTRY_CODE` (see below).
 
 ## Which columns are read
 
@@ -101,6 +102,11 @@ Duplicates are removed by the **cleaned** number, so `9000000001`,
 > This is exactly why the rule at the top of this page exists. Write
 > `+14155550123` and no guess is made. The `91` fallback is a convenience for
 > Indian lists that predate this guidance — do not rely on it.
+>
+> A business outside India sets `DEFAULT_COUNTRY_CODE` in `.env` (e.g. `971`).
+> Then only a leading `0` is replaced by that code (`050 123 4567` →
+> `971501234567`), a bare 10 digits is refused rather than guessed, and `none`
+> refuses every number that has no country code.
 
 ## Limits and gotchas
 
@@ -113,6 +119,14 @@ Duplicates are removed by the **cleaned** number, so `9000000001`,
   parsed. Comma stays the default when in doubt.
 - Blank lines are ignored. There is no row limit, but the whole file is held in
   memory — past ~50k rows, split it.
+- **Format the phone column as Text in Excel before you type or paste numbers.**
+  Left as a number, Excel stores `9000000001` and may save it as
+  `9000000001.0` (read correctly — the `.0` is dropped and counted) or as
+  `9.00E+09`, which has already lost digits and is refused with the row named.
+- **A `"` inside a cell is just a character** unless it opens the cell, so a note
+  like `wants 4" pipes` no longer swallows the rows after it.
+- Cells that start with `=`, `+`, `-` or `@` are written with a leading `'` in
+  every CSV this app exports, so a name cannot run as a spreadsheet formula.
 
 ## Before you upload
 
