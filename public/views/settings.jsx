@@ -45,10 +45,13 @@ function SettingsView() {
   // response carries `counts` regardless of how many contacts come with it.
   const [counts, setCounts] = useState({ total: 0, enabled: 0, disabled: 0 });
 
+  // The first load is the operator opening Settings; a reload an opt-out pushed is not them using it.
+  const countsOpened = useRef(false);
   useEffect(() => {
-    api.get('/api/contacts/directory?size=1')
+    (countsOpened.current ? api.poll : api.get)('/api/contacts/directory?size=1')
       .then(d => setCounts(d.counts || { total: 0, enabled: 0, disabled: 0 }))
       .catch(() => {});
+    countsOpened.current = true;
   }, [ss.disabledCount]);
 
   // `??` on the cap: 0 is a real setting — "no cap of mine" — and `||` would

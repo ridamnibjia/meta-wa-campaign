@@ -179,12 +179,13 @@ function parseRemindMins(raw) {
 let refusedWindow = null;      // { to, at }
 // Why the drain last stopped without sending, for the Settings card. Cleared
 // by the next accepted send or a settings change.
-let stopped = null;            // { error, at }
+let stopped = null;            // { error, at, pause } — pause: set by a timed pause, cleared when it ends
 // A queue-wide pause set by a late refusal that is about the account or a rate
 // limit (see RATE above). Until it passes, nothing is sent.
 let pausedUntil = 0;
-// Sends in a row Meta did not answer; each pauses the queue longer (1, 2, 4, 8, then 15 minutes), so a dead network is not walked row by row.
+// Sends Meta did not answer, each within 30 minutes of the last; each pauses the queue longer (1, 2, 4, 8, then 15 minutes).
 let noAnswer = 0;
+let lastNoAnswerAt = 0;
 // Audio/sticker forwards whose "From …" header already went: a retry after a
 // STOP sends only the file. In memory — a restart costs one repeated header.
 const headerSent = new Set();
@@ -483,6 +484,10 @@ async function maybeRemind(now = Date.now()) {
     reminderError = null;
     log('info', `Forwarding: reminder sent to +${S.config.forwardTo} — window closes ${istDateTime(w.closesAt)}`);
     if (r.failure) onDeliveryFailure(r.failure);
+  } else if (r.code === -2) {
+    // It may have arrived, so the claim is kept: one reminder a window, never one a minute into the silence.
+    reminderError = r.error;
+    pauseNoAnswer(r.error);
   } else {
     releaseReminder.run(w.lastInboundAt);
     if (reminderError !== r.error) log('warn', `Forwarding: reminder to +${S.config.forwardTo} failed — ${r.error}`);
@@ -515,6 +520,8 @@ async function announceCapped(now = Date.now()) {
       if (r.failure) onDeliveryFailure(r.failure);
       continue;
     }
+    // No answer: the claim is kept (the note may have arrived) and the pass ends, like a forward that got none.
+    if (r.code === -2) { pauseNoAnswer(r.error); return false; }
     // A fault about the mirror hands the claim back; any other keeps it, so a note Meta refuses is retried hourly, not per tick.
     if (r.stop) {
       if (prev == null) dropCapNote.run(waId); else restoreCapNote.run(prev, waId);
@@ -588,8 +595,11 @@ async function work() {
     catch { return; }
   }
   if (pausedUntil && Date.now() < pausedUntil) return;
+  // The pause is over; its line on the card names a time already past, and the next send says whether the fault remains.
+  if (pausedUntil && stopped?.pause) stopped = null;
   pausedUntil = 0;
   await maybeRemind();
+  if (pausedUntil) return;
   if (live() && windowState().open && !(await announceCapped())) return;
   for (;;) {
     // Re-read every row: an operator can switch it off mid-drain. A late
@@ -624,8 +634,8 @@ async function work() {
         n = await sendText(`${header(msg)}\n\n[${LABEL[msg.type] || 'Message'}] could not be forwarded after `
           + `${MAX_ATTEMPTS} tries. Open the dashboard inbox to read it.`);
       } finally { sendTag = null; }
+      if (answered(n)) noAnswer = 0;
       if (n.ok) {
-        noAnswer = 0;
         if (!pausedUntil) stopped = null;
         if (!recordSent(row.wamid, { ...n, note: `Sent as a notice after ${MAX_ATTEMPTS} failed tries` })) return;
         log('warn', `Forwarding: a message from ${who} would not go after ${MAX_ATTEMPTS} tries — sent a notice instead`);
@@ -655,8 +665,9 @@ async function work() {
     }
     finally { sendTag = null; }
 
+    // Any answer from Meta, a refusal included, shows the line works again.
+    if (answered(r)) noAnswer = 0;
     if (r.ok) {
-      noAnswer = 0;
       if (!pausedUntil) stopped = null;
       if (!recordSent(row.wamid, r)) return;
       if (r.note) log('warn', `Forwarding: ${r.note}`);
@@ -683,11 +694,19 @@ async function work() {
   }
 }
 
+// An HTTP answer, a refusal included (code 0 is one without a Meta code); -1 never left and -2 got nothing back.
+const answered = r => r.ok || (typeof r.code === 'number' && r.code >= 0);
+
 // No answer is about the line to Meta, not the message: the pass ends, so the rows behind it are not each sent into the same silence.
-function pauseNoAnswer(error) {
+function pauseNoAnswer(error, now = Date.now()) {
+  if (now - lastNoAnswerAt > 30 * 60 * 1000) noAnswer = 0;
   noAnswer++;
-  pausedUntil = Date.now() + Math.min(15, 2 ** (noAnswer - 1)) * 60 * 1000;
-  stopped = { error: `${error} — forwarding paused until ${istDateTime(pausedUntil)}`, at: Date.now() };
+  lastNoAnswerAt = now;
+  const until = now + Math.min(15, 2 ** (noAnswer - 1)) * 60 * 1000;
+  // A longer pause already in force (a late refusal about the account) is kept, with its own reason on the card.
+  if (until <= pausedUntil) return;
+  pausedUntil = until;
+  stopped = { error: `${error} — forwarding paused until ${istDateTime(pausedUntil)}`, at: now, pause: true };
   log('warn', `Forwarding: ${stopped.error}`);
 }
 
@@ -708,8 +727,9 @@ function onDeliveryFailure({ wamid, waId, code }) {
   // Any other stop code about the mirror pauses the queue, and says so on the
   // card — the window may be open and still nothing will land.
   if (toMirror && isStop(c) && !LATCH.has(c)) {
-    pausedUntil = Date.now() + pauseFor(c);
-    stopped = { error: `Meta refused a forward after accepting it [${c}] — pausing until ${istDateTime(pausedUntil)}`, at: Date.now() };
+    // Never shortened: a no-answer pause already longer than this one stays, and the card names the time actually in force.
+    pausedUntil = Math.max(pausedUntil, Date.now() + pauseFor(c));
+    stopped = { error: `Meta refused a forward after accepting it [${c}] — pausing until ${istDateTime(pausedUntil)}`, at: Date.now(), pause: true };
   }
   // A refused over-limit note: the files it announced wait for the next one, so the mirror is still told.
   const note = wamid ? noteByWamidQ.get(wamid) : null;
@@ -738,6 +758,7 @@ function settingsChanged() {
   stopped = null;
   pausedUntil = 0;
   noAnswer = 0;
+  lastNoAnswerAt = 0;
   reminderError = null;
   return kick();
 }

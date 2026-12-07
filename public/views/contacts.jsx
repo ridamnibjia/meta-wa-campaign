@@ -88,15 +88,18 @@ function Contacts() {
   // which looks exactly like a broken Back button.
   useEffect(() => { setText(q); }, [q]);
 
-  const load = useCallback(() => {
+  const load = useCallback((background = false) => {
     const p = new URLSearchParams({ q, status, page, size: CONTACTS_PAGE_SIZE });
-    api.get(`/api/contacts/directory?${p}`)
+    (background ? api.poll : api.get)(`/api/contacts/directory?${p}`)
       .then(d => { setData(d); setError(''); })
       .catch(() => setError('Could not read the contact list.'));
   }, [q, status, page]);
   // Re-fetch when the server-side totals move, not only on navigation: the
   // upload happens on another screen, and this one may already be mounted.
-  useEffect(() => { load(); }, [load, ss.contacts?.total, ss.contacts?.disabled]);
+  useEffect(() => { load(); }, [load]);
+  // A total moved by a push (an opt-out webhook, a run) refreshes the page without counting as someone using it.
+  const totalsSeen = useRef(false);
+  useEffect(() => { if (totalsSeen.current) load(true); totalsSeen.current = true; }, [ss.contacts?.total, ss.contacts?.disabled]);
 
   const flash = m => { setMsg(m); setTimeout(() => setMsg(''), 3000); };
 

@@ -1073,8 +1073,10 @@ async function campaignLoop() {
     } else if (result.unknown) {
       // Meta may have sent it. Parked for the confirm window, never re-sent now; its status webhook settles the row.
       if (!scheduleRetry(contact, c, result, n, runId)) {
-        recordRecipientSkipped(runId, contact.dialStr, 'failed', result.errorCode);
-        log('error', `${n} ${who(contact)} — no answer from Meta and no tries left; reported, not re-sent [-2]`);
+        // Nothing closed means Meta's report of an earlier try settled the row while this one was on the wire.
+        if (recordRecipientSkipped(runId, contact.dialStr, 'failed', result.errorCode).changes) {
+          log('error', `${n} ${who(contact)} — no answer from Meta and no tries left; reported, not re-sent [-2]`);
+        } else log('info', `${n} ${who(contact)} — no answer from Meta, but an earlier try was confirmed sent; not sending again.`);
       }
       const early = claimHeldFor(runId, c.seq);
       if (early) handleDeliveryFailure(early);

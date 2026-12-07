@@ -2762,7 +2762,7 @@ test('the schema creates every table', () => {
   const d = openDb(':memory:');
   const names = d.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map(r => r.name);
   assert.deepEqual(names, ['audit_log', 'campaign_runs', 'contacts', 'csv_uploads', 'forward_cap_notes', 'forward_links',
-                           'forward_reminders', 'forwards', 'media', 'media_assets', 'messages', 'repairs', 'run_recipients',
+                           'forward_reminders', 'forwards', 'known_devices', 'media', 'media_assets', 'messages', 'repairs', 'run_recipients',
                            'service_notices', 'suppressed', 'template_events', 'template_seen', 'templates', 'threads',
                            'webhook_events']);
 });
@@ -7716,8 +7716,9 @@ test('sessions end after 12 idle hours as well as after 7 days, and a valid use 
     assert.equal(authm.validSession(tok2), false, 'constant use still ends at the absolute 7-day limit');
   } finally { Date.now = realNow; }
 });
-testAsync('a blocked caller costs one audit row, not one per try; past the server-wide limit every sign-in waits, and none is refused', async () => {
+testAsync('a blocked caller costs one audit row; past the server-wide limit strangers share one capped lane, and a browser that signed in before skips it', async () => {
   const authm = require('./src/middleware/auth');
+  const devices = require('./src/services/devices');
   authm._reset();
   const savedPw = CFG.appPassword, savedSlow = { ...authm.LOGIN_SLOW };
   CFG.appPassword = 'correct horse battery';
@@ -7726,8 +7727,8 @@ testAsync('a blocked caller costs one audit row, not one per try; past the serve
   const count = like => testDb.prepare('SELECT count(*) AS n FROM audit_log WHERE action LIKE ?').get(like).n;
   try {
     const base = `http://127.0.0.1:${s.address().port}`;
-    const login = (pw, ip) => fetch(`${base}/api/login`, { method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-forwarded-for': ip }, body: JSON.stringify({ password: pw }) });
+    const login = (pw, ip, cookie) => fetch(`${base}/api/login`, { method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-forwarded-for': ip, ...(cookie ? { cookie } : {}) }, body: JSON.stringify({ password: pw }) });
     const before = count('Login blocked%');
     const codes = [];
     for (let i = 0; i < 15; i++) codes.push((await login('wrong', '198.51.100.7')).status);
@@ -7735,15 +7736,32 @@ testAsync('a blocked caller costs one audit row, not one per try; past the serve
     assert.equal(count('Login blocked%') - before, 1, 'each refused try was a disk write anyone could buy without signing in');
 
     authm._reset();
-    Object.assign(authm.LOGIN_SLOW, { after: 2, delayMs: 150 });
+    Object.assign(authm.LOGIN_SLOW, { after: 2, delayMs: 150, maxQueue: 2 });
+    // The owner signed in once before the flood: that is what makes this browser known.
+    const first = await login('correct horse battery', '198.51.100.40');
+    const set = first.headers.getSetCookie().find(c => c.startsWith('wa_device='));
+    assert.ok(set, 'a correct password gives the browser a device cookie');
+    assert.match(set, /Path=\/api\/login/i, 'sent only to the sign-in route, never with every API call');
+    assert.match(set, /HttpOnly/i);
+    const device = set.split(';')[0];
+    const again = await login('correct horse battery', '198.51.100.40', device);
+    assert.equal(again.headers.getSetCookie().find(c => c.startsWith('wa_device=')).split(';')[0], device, 'a known browser keeps its cookie');
+    assert.equal(devices.knownDevice('A'.repeat(43)), false, 'a made-up cookie is not a known browser');
+
     await login('wrong', '198.51.100.21');
     await login('wrong', '198.51.100.22');   // the server-wide limit is reached
     const t0 = Date.now();
-    const res = await Promise.all([1, 2, 3, 4].map(i => login(i === 4 ? 'wrong' : 'correct horse battery', `198.51.100.3${i}`)
-      .then(r => ({ status: r.status, ms: Date.now() - t0 }))));
-    assert.deepEqual(res.map(r => r.status), [200, 200, 200, 401],
-      'a flood of guesses must never refuse the right password — a locked-out owner cannot press Stop');
-    assert.ok(res.every(r => r.ms >= 140), 'right or wrong, every answer waits: an early one would tell a guesser it was right');
+    const timed = p => p.then(r => ({ status: r.status, ms: Date.now() - t0 }));
+    const [owner, ...strangers] = await Promise.all([
+      timed(login('correct horse battery', '198.51.100.41', device)),
+      ...[1, 2, 3, 4].map(i => timed(login('wrong', `198.51.100.3${i}`))),
+    ]);
+    assert.equal(owner.status, 200, 'a flood of guesses must never refuse the owner\'s browser — a locked-out owner cannot press Stop');
+    assert.ok(owner.ms >= 140, 'and it still waits before the check, so the answer\'s timing names nothing');
+    assert.deepEqual(strangers.map(r => r.status).sort(), [401, 401, 429, 429],
+      'strangers get maxQueue places in the lane; the rest are refused without the password being checked');
+    const checked = strangers.filter(r => r.status === 401).map(r => r.ms).sort((a, b) => a - b);
+    assert.ok(checked[0] >= 140 && checked[1] >= 280, `one check per delay across every address, so a botnet cannot outrun it (${checked})`);
   } finally { Object.assign(authm.LOGIN_SLOW, savedSlow); authm._reset(); CFG.appPassword = savedPw; s.close(); }
 });
 test('an open socket is not use: the minute timer and a reconnect leave the idle clock alone', () => {
@@ -7800,6 +7818,9 @@ test('a request the page makes by itself is checked but not counted as use, so a
   assert.match(app, /sock\.on\('template-events', \(\) => reloadTmplEvt\.current\(true\)\)/);
   assert.match(app, /poll: +p +=> req\(p, \{ headers: \{ 'X-Background': '1' \} \}\)/);
   assert.match(read('views/inbox.jsx'), /api\.poll\(`\/api\/inbox\/\$\{waId\}`\)/, 'an open thread refreshed by each new message is not someone reading it');
+  assert.match(read('views/contacts.jsx'), /if \(totalsSeen\.current\) load\(true\)/, 'the contact list reloaded by an opt-out webhook is not use');
+  assert.match(read('views/campaign.jsx'), /\(opened\.current \? api\.poll : api\.get\)\('\/api\/campaign\/skips'\)/, 'nor is the skip report a phase change reloads');
+  assert.match(read('views/settings.jsx'), /\(countsOpened\.current \? api\.poll : api\.get\)\('\/api\/contacts\/directory\?size=1'\)/);
 });
 test('signing out closes that session\'s live sockets, and "sign out every other device" leaves only this one', () => {
   const authm = require('./src/middleware/auth');
@@ -11020,6 +11041,7 @@ console.log('\nforwarding hardening — download links, the service-message coun
       assert.ok(after.sent_at, 'settled as sent');
       assert.equal(db.prepare('SELECT status FROM messages WHERE wamid = ?').get('wamid.fwd.landed.1')?.status, 'delivered',
         'its message row exists, so the service count and the transcript see it');
+      assert.equal(FW.status().blocked, null, 'the pause is over and nothing failed since: a card naming a past time as "paused until" reads as stuck');
     } finally { global.fetch = real; off(); }
   });
 
@@ -11058,6 +11080,39 @@ console.log('\nforwarding hardening — download links, the service-message coun
       assert.equal(rowOf(a.id).sent_at > 0 && rowOf(b.id).sent_at > 0, true, 'Meta answering again sends both');
       assert.equal(FW.status().blocked, null, 'and clears the line on the card');
       assert.equal(FW.status().pausedUntil, null);
+    } finally { Date.now = realNow; g.restore(); off(); }
+  });
+
+  testAsync('a no-answer never shortens a longer pause a late refusal set, and the card keeps that refusal\'s reason', async () => {
+    fresh(); openWindow();
+    const g = graph({ onSend: () => {
+      // A late account-level refusal lands while this send is on the wire, then the send itself gets no answer.
+      FW.onDeliveryFailure({ wamid: 'wamid.fwd.other', waId: MIRROR, code: 131031 });
+      throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+    } });
+    try {
+      processEnvelope(envOf([txt(DEALER, 'anyone there?')]));
+      await FW.kick();
+      const st = FW.status();
+      assert.ok(st.pausedUntil - Date.now() > 14 * 60 * 1000, 'the 15-minute account pause stands — a 1-minute one would send into the fault');
+      assert.match(st.blocked || '', /refused a forward after accepting it \[131031\]/);
+    } finally { g.restore(); off(); }
+  });
+
+  testAsync('a reminder that got no answer is not sent again every minute: it may have arrived, so the claim is kept', async () => {
+    fresh({ forwardRemindMins: 120 }); openWindow(23 * 3600 * 1000);
+    const g = graph({ onSend: () => { throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' }); } });
+    const realNow = Date.now;
+    let shift = 0;
+    Date.now = () => realNow() + shift;
+    try {
+      await FW.kick();
+      const reminders = () => g.sent.filter(b => /Reply anything/.test(bodyText(b))).length;
+      assert.equal(reminders(), 1);
+      assert.ok(FW.status().pausedUntil, 'and the queue pauses, as for any send that got no answer');
+      shift += 61 * 1000;
+      await FW.kick();
+      assert.equal(reminders(), 1, 'one reminder a window — releasing the claim sent one a minute into the silence');
     } finally { Date.now = realNow; g.restore(); off(); }
   });
 

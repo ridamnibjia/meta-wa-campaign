@@ -84,6 +84,7 @@ webhook cannot be re-fetched from Meta's push-only API, which would make the
 | `run_recipients` | The send queue on disk. Resume point is derived from it. |
 | `forwards` | Forwarding queue to the mirror number, one row per inbound wamid. Pending = `sent_at IS NULL AND gave_up_at IS NULL`. |
 | `forward_reminders` | One claim row per mirror window, so the pre-close reminder goes once. |
+| `known_devices` | SHA-256 of each browser's `wa_device` cookie, issued on a correct password. Signs nobody in; it skips the login queue a flood builds. |
 | `forward_links` | A private 24-hour download link per forwarded file WhatsApp will not carry. Only the token's SHA-256 is stored. |
 | `forward_cap_notes` | One claim row per sender per hour, so the "sent N more files" note goes once. |
 | `service_notices` | One claim row per month per threshold (800, 1,000), so each service-count warning is logged once. |
@@ -1441,17 +1442,26 @@ same sentence.
 resuming it by itself spent five more contacts on the same fault. Halts still
 auto-resume, because their probe costs one send.
 
-**Logins: one audit row per blocked caller, and the same wait for everyone past
-the server-wide limit.** Each refused try used to be an audit row and an fsync
-that anyone could buy without signing in. Failures past `LOGIN_SLOW.after` in a
-window are not itemised (one summary row). Past it, every sign-in sleeps
-`delayMs` BEFORE the password is checked, right or wrong: the old code answered a
-correct password at once, so a guesser could drop any request not answered in
-100 ms. A one-at-a-time queue with a cap was tried and removed — a flood kept it
-full and refused the RIGHT password, and a locked-out owner cannot press Stop.
-The global wait slows a botnet; it does not cap it. The cap is per caller (10 per
-15 minutes per address or /64) and the password's strength
-(`passwordWeakness` warns at boot).
+**Logins: one audit row per blocked caller; past the server-wide limit strangers
+share one capped lane, and a browser that signed in before skips it.** Each
+refused try used to be an audit row and an fsync that anyone could buy without
+signing in; failures past `LOGIN_SLOW.after` in a window are one summary row.
+Past it, every answer waits `delayMs` BEFORE the password is checked, right or
+wrong, so timing never names a correct guess. Two designs were tried and both
+were wrong. A capped one-at-a-time queue for everyone let a flood keep it full
+and refuse the RIGHT password, and a locked-out owner cannot press Stop. An
+equal wait with no queue capped nothing: many addresses in parallel got
+unlimited guesses. The answer is both, split by `services/devices.js`. A correct
+password sets `wa_device`, a random cookie whose SHA-256 is kept in
+`known_devices`. The cookie is httpOnly, `Path=/api/login` and valid for 90 days
+of use. It signs nobody in. A browser carrying a known one waits alone; every
+other browser queues for one check per `delayMs`, at most `maxQueue` waiting, and
+is refused UNCHECKED when the queue is full. That is about 450 guesses per
+15 minutes across the whole internet, and the owner's own browser is never
+behind them. The per-caller cap (10 per 15 minutes per address or /64) applies
+to everyone, and the password's strength (`passwordWeakness` warns at boot) is
+the rest. An owner on a NEW browser during a sustained flood can still be told
+to wait; that is the residual.
 
 **An open socket is not use, and neither is a poll.** `sessionAlive` validates
 without touching `lastSeen`; the minute timer and the socket handshake use it.
@@ -1459,10 +1469,13 @@ without touching `lastSeen`; the minute timer and the socket handshake use it.
 never reached the 12-hour idle limit. The same was true over HTTP: the
 Diagnostics (15 s) and forwarding-card (20 s) polls, the template-review poll,
 the socket-driven template reloads and the open thread's refresh on each new
-message all went through `requireAuth`. Those use `api.poll`, which sends
+message all went through `requireAuth`, and so did the reloads a pushed state
+change triggers: the contact list (opt-out totals), Settings' counts, and the
+skip report (phase, retrying). Those use `api.poll`, which sends
 `X-Background: 1`, and `requireAuth` checks such a request with `sessionAlive`.
-A request someone asked for still counts. Anything new the page fetches on a
-timer or a socket event goes through `api.poll`; there is a test on each.
+A screen's FIRST load is the operator opening it and still counts, which is why
+the state-driven effects keep an "opened" ref. Anything new the page fetches on
+a timer or a socket event goes through `api.poll`; there is a test on each.
 
 **One caller rule, `lib/net.js:callerKey`.** IPv6 is expanded (`::`, leading
 zeros, zone id) before taking the /64; split on `:` as written, one /64 read as
@@ -1479,9 +1492,17 @@ retried within the minute. Every forward carries
 before a second try `settleIfLanded` asks `heldTagged` whether Meta's status for
 the first one arrived — if so the row is settled as sent and nothing is re-sent.
 No answer is about the line to Meta, not the message, so it also ENDS the pass
-and pauses the queue (`pauseNoAnswer`: 1, 2, 4, 8, then 15 minutes, reset by any
-answer and by `settingsChanged`) with the reason on the card; carrying on
-charged every queued row a try for one outage. A download link whose text got
+and pauses the queue (`pauseNoAnswer`: 1, 2, 4, 8, then 15 minutes for
+no-answers within 30 minutes of each other; reset by any HTTP answer, a refusal
+included, and by `settingsChanged`) with the reason on the card; carrying on
+charged every queued row a try for one outage. A pause is never SHORTENED:
+`pauseNoAnswer` and the late-refusal pause in `onDeliveryFailure` both keep the
+later deadline, so a no-answer landing during a 15-minute account pause cannot
+cut it to one. A pause's card line is marked `pause` and cleared when the pause
+ends; otherwise "paused until <a past time>" stayed up whenever nothing else
+was sent. The reminder and the over-limit note pause the same way, and keep
+their claims, because they may have arrived: releasing the reminder's claim
+on no answer sent one a minute. A download link whose text got
 no answer is kept, and owns the bytes from then on: the text may be in the
 owner's chat, and dropping the link made it a dead one. A last try that got no
 answer never becomes a "refused" note — the file may have arrived.

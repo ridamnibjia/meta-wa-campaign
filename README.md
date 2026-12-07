@@ -1339,6 +1339,13 @@ later is a find-and-replace rather than a rewrite.
 screen, a "set `APP_PASSWORD` first" notice, or the dashboard accordingly. The
 static files are public; everything behind them is not.
 
+**Sign-in limits:** ten tries per 15 minutes from one address. Once more than 50
+sign-ins have failed in 15 minutes from anywhere, browsers this server has never
+seen queue for one password check every two seconds, and are told to wait when
+the queue is full. A browser that has signed in before carries a `wa_device`
+cookie and is never queued behind them, so a flood of guesses cannot lock the
+owner out. A tab left open signs itself out after 12 hours without use.
+
 **Real-time updates:** one authenticated Socket.io connection. The server emits
 `state` after every send, so counters and the progress bar move live in every
 open tab.

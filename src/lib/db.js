@@ -315,6 +315,13 @@ CREATE TABLE IF NOT EXISTS forward_links (
 CREATE INDEX IF NOT EXISTS idx_forward_links_media  ON forward_links(media_id, expires_at);
 CREATE INDEX IF NOT EXISTS idx_forward_links_expiry ON forward_links(expires_at);
 
+-- Browsers that have signed in. Only the cookie's SHA-256 is kept; it signs nobody in, it only skips the queue a flood of guesses builds.
+CREATE TABLE IF NOT EXISTS known_devices (
+  token_hash TEXT PRIMARY KEY,
+  created_at INTEGER NOT NULL,
+  last_seen  INTEGER NOT NULL
+);
+
 -- The last over-the-cap note per sender, claimed before the send like forward_reminders, so one sender gets one note an hour.
 CREATE TABLE IF NOT EXISTS forward_cap_notes (
   wa_id    TEXT PRIMARY KEY,

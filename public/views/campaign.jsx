@@ -276,8 +276,11 @@ function SkipReport({ phase, retrying = 0 }) {
   // worth reading. Polling it mid-run would be a lot of noise for a list that
   // is still growing. `retrying` is a dependency too: a contact going onto or
   // coming off the retry ladder changes this list without changing the phase.
+  // The first load is the operator opening the screen; a reload a phase change pushed is not them using it.
+  const opened = useRef(false);
   useEffect(() => {
-    api.get('/api/campaign/skips').then(setData).catch(() => setData(null));
+    (opened.current ? api.poll : api.get)('/api/campaign/skips').then(setData).catch(() => setData(null));
+    opened.current = true;
   }, [phase, retrying]);
 
   if (!data || !data.total) return null;
