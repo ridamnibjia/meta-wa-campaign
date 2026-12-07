@@ -26,14 +26,60 @@ function isWindowOpen(thread, now = Date.now()) {
 // Meta's own text for the message types this app does not render. Showing
 // "[image]" is honest; showing nothing would look like an empty reply and the
 // operator would never know the customer sent something.
+// What the customer sent, as searchable text; the full envelope stays in messages.raw (B2).
 function describe(m) {
-  if (m.type === 'text')        return m.text?.body || '';
-  if (m.type === 'button')      return m.button?.text || '[button]';
-  if (m.type === 'interactive') return m.interactive?.button_reply?.title
-                                    || m.interactive?.list_reply?.title || '[interactive]';
-  if (m.type === 'reaction')    return m.reaction?.emoji || '[reaction]';
-  if (m.type === 'system')      return describeSystem(m.system || {});
-  return `[${m.type || 'unsupported'}]`;
+  const core = describeCore(m);
+  if (/^\[\w+\]$/.test(core)) return core;   // a bare placeholder stays one: the inbox and the list preview relabel it
+  const extra = [];
+  if (m.context?.frequently_forwarded) extra.push('(Forwarded many times)');
+  else if (m.context?.forwarded) extra.push('(Forwarded)');
+  const ad = m.referral;
+  if (ad && (ad.headline || ad.source_url || ad.body)) {
+    extra.push(`(From an ad${ad.headline ? `: ${ad.headline}` : ''}${ad.source_url ? ` — ${ad.source_url}` : ''})`);
+  }
+  return [core, ...extra].join('\n');
+}
+
+const money = (n, cur) => `${Number(n).toLocaleString(undefined, { maximumFractionDigits: 2 })}${cur ? ` ${cur}` : ''}`;
+
+// A Flow's answers: its JSON minus the token, one "field: value" per line, bounded.
+function formAnswers(json) {
+  let o;
+  try { o = JSON.parse(json || '{}'); } catch { return String(json || '').slice(0, 500); }
+  return Object.entries(o || {}).filter(([k]) => k !== 'flow_token')
+    .map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`).join('\n').slice(0, 1000);
+}
+
+function describeCore(m) {
+  const t = m.type;
+  if (t === 'text')        return m.text?.body || '';
+  if (t === 'button')      return m.button?.text || '[button]';
+  if (t === 'reaction')    return m.reaction?.emoji || '[reaction]';
+  if (t === 'system')      return describeSystem(m.system || {});
+  if (MEDIA_TYPES.includes(t)) return String(m[t]?.caption || '').trim() || `[${t}]`;
+  if (t === 'interactive') {
+    const i = m.interactive || {};
+    if (i.button_reply) return i.button_reply.title || '[interactive]';
+    if (i.list_reply)   return [i.list_reply.title, i.list_reply.description].filter(Boolean).join(' — ') || '[interactive]';
+    if (i.nfm_reply)    return `Form reply${i.nfm_reply.name && i.nfm_reply.name !== 'flow' ? ` (${i.nfm_reply.name})` : ''}:\n${formAnswers(i.nfm_reply.response_json)}`;
+    return '[interactive]';
+  }
+  if (t === 'location' && m.location) {
+    const l = m.location;
+    const place = [l.name, l.address].filter(Boolean).join(', ');
+    return `Location${place ? `: ${place}` : ''}\nhttps://maps.google.com/?q=${l.latitude},${l.longitude}${l.url ? `\n${l.url}` : ''}`;
+  }
+  if (t === 'contacts' && Array.isArray(m.contacts)) {
+    return m.contacts.map(c => `Shared contact: ${[c.name?.formatted_name || 'Contact',
+      ...(c.phones || []).map(p => p.phone || (p.wa_id ? `+${p.wa_id}` : '')).filter(Boolean),
+      ...(c.emails || []).map(e => e.email).filter(Boolean)].join(' — ')}`).join('\n');
+  }
+  if (t === 'order' && m.order) {
+    const items = (m.order.product_items || []).map(p =>
+      `${p.quantity ?? 1} × ${p.product_retailer_id}${p.item_price != null ? ` at ${money(p.item_price, p.currency)}` : ''}`);
+    return [`Order (${items.length} item${items.length === 1 ? '' : 's'}): ${items.join('; ')}`, m.order.text].filter(Boolean).join('\n');
+  }
+  return `[${t || 'unsupported'}]`;
 }
 
 // WhatsApp's own notices about a person; new_wa_id is the older payload's name for the new number.

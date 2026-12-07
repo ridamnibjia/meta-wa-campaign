@@ -7742,6 +7742,64 @@ test('B14: an inbox page and the shared-file check seek media by index, not by s
   assert.match(sib, /USING (COVERING )?INDEX idx_media_path/, `Discard and every sweep ask whether a file is shared — got: ${sib}`);
 });
 
+console.log('\nB2 — inbound content is kept, shown and searchable');
+
+test('B2: describe() writes what the customer actually sent, for every inbound shape Meta documents', () => {
+  const { describe } = require('./src/services/inbox');
+  assert.equal(describe({ type: 'image', image: { id: 'm1', caption: 'Rate for this tile?' } }), 'Rate for this tile?',
+    'a caption is the customer\'s words — it was replaced by "[image]"');
+  assert.equal(describe({ type: 'image', image: { id: 'm1' } }), '[image]', 'no caption keeps the placeholder the list preview relabels');
+  const loc = describe({ type: 'location', location: { latitude: 19.07, longitude: 72.87, name: 'Asha Tiles', address: 'MG Road, Pune' } });
+  assert.match(loc, /Asha Tiles/); assert.match(loc, /MG Road, Pune/);
+  assert.match(loc, /maps\.google\.com\/\?q=19\.07,72\.87/, 'a location is somewhere you can open, not "Shared a location."');
+  const card = describe({ type: 'contacts', contacts: [{ name: { formatted_name: 'Rahul Shah' }, phones: [{ phone: '+91 90000 00001', wa_id: '919000000001' }] }] });
+  assert.match(card, /Rahul Shah/); assert.match(card, /\+91 90000 00001/, 'a shared contact keeps the number they shared');
+  const order = describe({ type: 'order', order: { catalog_id: 'c1', text: 'Deliver Monday', product_items: [
+    { product_retailer_id: 'TILE-60', quantity: 2, item_price: 450, currency: 'INR' },
+    { product_retailer_id: 'GROUT-5', quantity: 1, item_price: 120.5, currency: 'INR' }] } });
+  assert.match(order, /TILE-60/); assert.match(order, /2 ×/); assert.match(order, /450/); assert.match(order, /INR/);
+  assert.match(order, /Deliver Monday/, 'the note on an order is the customer talking');
+  const form = describe({ type: 'interactive', interactive: { type: 'nfm_reply', nfm_reply: { name: 'flow', body: 'Sent',
+    response_json: JSON.stringify({ flow_token: 'secret-ish', city: 'Pune', qty: 40 }) } } });
+  assert.match(form, /city: Pune/); assert.match(form, /qty: 40/);
+  assert.doesNotMatch(form, /secret-ish/, 'the flow token is plumbing, not an answer');
+  const ad = describe({ type: 'text', text: { body: 'Is this in stock?' }, referral: { headline: 'Winter sale', source_url: 'https://fb.me/x' } });
+  assert.match(ad, /^Is this in stock\?/); assert.match(ad, /Winter sale/, 'which ad brought them in is worth knowing before replying');
+  assert.match(describe({ type: 'text', text: { body: 'see this' }, context: { forwarded: true } }), /Forwarded/);
+  assert.match(describe({ type: 'interactive', interactive: { type: 'list_reply', list_reply: { id: 'a', title: 'Tiles', description: 'Floor' } } }), /Tiles/);
+  assert.equal(describe({ type: 'unsupported' }), '[unsupported]', 'unsupported keeps its placeholder; the inbox explains it');
+});
+
+test('B2: a shared location is found by searching its address; old placeholder rows are rebuilt from the stored envelope once', () => {
+  const inbox = require('./src/services/inbox');
+  const { redescribeInbound, REDESCRIBE_NAME } = require('./src/services/repair');
+  const WA = '919000000871';
+  inbox.recordInbound({ id: 'wamid.B2-LOC', from: WA, timestamp: '1700000000', type: 'location',
+    location: { latitude: 18.5, longitude: 73.8, name: 'Marco Hardware', address: 'Kothrud, Pune' } }, 'Marco', WA);
+  const hit = inbox.search('Kothrud').messages.find(m => m.id === 'wamid.B2-LOC');
+  assert.ok(hit, 'searching the address finds the message — a "[location]" body could never be found');
+
+  const raw = { id: 'wamid.B2-OLD', from: WA, timestamp: '1700000100', type: 'order',
+    order: { catalog_id: 'c', product_items: [{ product_retailer_id: 'SKU-77', quantity: 3, item_price: 10, currency: 'INR' }] } };
+  testDb.prepare("INSERT INTO messages (wamid, wa_id, dir, type, body, raw, at) VALUES (?, ?, 'in', 'order', '[order]', ?, ?)")
+    .run(raw.id, WA, JSON.stringify(raw), 1700000100000);
+  testDb.prepare('DELETE FROM repairs WHERE name = ?').run(REDESCRIBE_NAME);
+  try {
+    const r = redescribeInbound();
+    assert.ok(r.changed >= 1, 'the old row is rebuilt from its own envelope');
+    assert.match(testDb.prepare("SELECT body FROM messages WHERE wamid = 'wamid.B2-OLD'").get().body, /SKU-77/);
+    assert.equal(redescribeInbound().skipped, true, 'and it runs once — the repairs marker says so');
+  } finally {
+    testDb.prepare("DELETE FROM messages WHERE wamid IN ('wamid.B2-LOC', 'wamid.B2-OLD')").run();
+  }
+});
+
+test('B2: the inbox shows a generic note only for a bare placeholder, never in place of real content', () => {
+  const src = fsx.readFileSync(pathx.join(__dirname, 'public', 'views', 'inbox.jsx'), 'utf8');
+  assert.match(src, /TYPE_NOTE\[m\.type\] && m\.text === `\[\$\{m\.type\}\]`/,
+    'a location, order or "changed their number" line is content; the note is only for a row with nothing else to show');
+});
+
 console.log('\nsecurity headers');
 testAsync('the SPA shell and an API response both carry the baseline hardening headers', async () => {
   const s = http.createServer(app);

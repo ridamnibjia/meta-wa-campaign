@@ -654,10 +654,8 @@ function Thread({ waId, onBack }) {
                   <span className="shrink-0 opacity-70">{mb(m.outMedia.size)}</span>
                 </p>
               )}
-              {/* describe() writes "[image]" as the body so the thread-list
-                  preview says something. Once the bubble renders the real
-                  attachment, repeating the placeholder under it is noise. */}
-              {TYPE_NOTE[m.type] ? (
+              {/* The note stands in only for a bare "[type]" placeholder; a location, order or notice with content shows the content (B2). */}
+              {TYPE_NOTE[m.type] && m.text === `[${m.type}]` ? (
                 <div>
                   <p className="text-xs font-medium">{TYPE_NOTE[m.type][0]}</p>
                   <p className="mt-0.5 text-[11px] leading-snug opacity-80">{TYPE_NOTE[m.type][1]}</p>

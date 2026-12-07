@@ -146,4 +146,32 @@ function repairMiskeyedIdentities({ handle = db, forwardTo = '', now = Date.now(
   return out;
 }
 
-module.exports = { repairMiskeyedIdentities, REPAIR_NAME };
+const REDESCRIBE_NAME = 'b2-inbound-bodies';
+
+// Old inbound rows say "[location]" or "[image]"; each kept its envelope, so its body is rebuilt from it, once (B2).
+// ponytail: reads every inbound envelope into memory at once — fine to ~10^5 rows; iterate() is the upgrade.
+function redescribeInbound({ handle = db, now = Date.now() } = {}) {
+  const q = sql => handle.prepare(sql);
+  if (q('SELECT 1 AS hit FROM repairs WHERE name = ?').get(REDESCRIBE_NAME)) return { skipped: true };
+  const { describe } = require('./inbox');
+  const rows = q("SELECT wamid, body, raw FROM messages WHERE dir = 'in' AND raw IS NOT NULL").all();
+  const put = q('UPDATE messages SET body = ? WHERE wamid = ?');
+  let changed = 0;
+  handle.exec('BEGIN');
+  try {
+    for (const r of rows) {
+      let m;
+      try { m = JSON.parse(r.raw); } catch { continue; }
+      const body = describe(m || {});
+      if (body !== r.body) { put.run(body, r.wamid); changed++; }
+    }
+    const summary = `Rebuilt ${changed} inbound message${changed === 1 ? '' : 's'} from their stored envelopes — `
+      + 'captions, locations, contact cards, orders and form replies are now shown and searchable';
+    q('INSERT INTO repairs (name, ran_at, summary) VALUES (?, ?, ?)').run(REDESCRIBE_NAME, now, summary);
+    handle.exec('COMMIT');
+    if (changed) log('info', summary);
+    return { changed, summary };
+  } catch (e) { handle.exec('ROLLBACK'); throw e; }
+}
+
+module.exports = { repairMiskeyedIdentities, REPAIR_NAME, redescribeInbound, REDESCRIBE_NAME };
