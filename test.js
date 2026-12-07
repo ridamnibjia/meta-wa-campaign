@@ -8836,7 +8836,10 @@ console.log('\nfile risk classification');
 
 console.log('\nforwarding hardening — download links, the service-message count, races, the flood cap');
 {
+  const FW = require('./src/services/forward');
   const SC = require('./src/services/servicecount');
+  const { processEnvelope } = require('./src/services/ingest');
+  const fsh = require('fs');
   const MIRROR = '919000000097', DEALER = '919000000021', DEALER2 = '919000000022';
   let hseq = 0;
   const uid = p => `wamid.hard.${p}.${Date.now()}.${++hseq}`;
@@ -9013,6 +9016,34 @@ console.log('\nforwarding hardening — download links, the service-message coun
     assert.equal(s.service.freeTier, 1000);
     assert.equal(s.service.rate, PRICES.SERVICE);
     assert.equal(PRICES.SERVICE, 0.115, 'India\'s service rate in INR');
+  });
+
+  // ── B4: a Save landing while a forward is still fetching the same file ──────
+  testAsync('a Save landing while a forward is still fetching keeps the file — one download, never demoted, never deleted', async () => {
+    fresh(); openWindow();
+    let release;
+    const hold = new Promise(r => { release = r; });
+    const jpeg = jpegOf('race');
+    const g = graph({ bytes: jpeg, mime: 'image/jpeg', holdFirst: hold });
+    try {
+      const mid = uid('media');
+      processEnvelope(envOf([img(DEALER, mid, jpeg)]));
+      const fwd = FW.kick();
+      for (let i = 0; i < 50 && g.downloads.length === 0; i++) await new Promise(r => setImmediate(r));
+      assert.equal(g.downloads.length, 1, 'the forward is mid-download');
+      const save = saveInbound(mid);              // the operator presses Save now
+      await new Promise(r => setImmediate(r));
+      release();
+      const saved = await save;
+      await fwd;
+      assert.equal(saved.ok, true, saved.error);
+      assert.equal(g.downloads.length, 1, 'one fetch per media id at a time — the Save waits for the forward\'s download');
+      const row = getInbound(mid);
+      assert.ok(row.path, 'a file an operator kept must never be deleted by a forward');
+      assert.equal(row.provisional, 0, 'and never demoted back to a 24-hour preview');
+      assert.ok(fsh.existsSync(inboundPath(row)));
+      assert.equal(g.sent.at(-1).type, 'image', 'the forward still went');
+    } finally { g.restore(); off(); }
   });
 
 }
