@@ -506,7 +506,7 @@ function ForwardingStatus({ st }) {
           <ul className="list-disc pl-5">
             {gaveUp.map((g, i) => (
               <li key={i}>
-                {g.name && g.name !== g.waId ? `${g.name} (+${g.waId})` : `+${g.waId || '?'}`}, written {whenIST(g.writtenAt, now)}
+                {g.name && g.name !== g.waId ? `${g.name} (${idLabel(g.waId, g.username)})` : (g.waId ? idLabel(g.waId, g.username) : '?')}, written {whenIST(g.writtenAt, now)}
                 {g.error ? ` — ${g.error}` : ''}
               </li>
             ))}

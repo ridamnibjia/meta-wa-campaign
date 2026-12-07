@@ -302,6 +302,18 @@ function Diagnostics() {
         </CardContent>
       </Card>
 
+      {d.repairs?.length > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle>Data repairs</CardTitle>
+            <CardDescription>One-time fixes this server made to its own records at startup, and what each changed.</CardDescription>
+          </CardHeader>
+          <CardContent className="divide-y divide-border pt-0">
+            {d.repairs.map(r => <Row key={r.name} label={`${r.name} · ${stampIST(r.ranAt)}`} value={r.summary} />)}
+          </CardContent>
+        </Card>
+      )}
+
       <Activity />
 
       {/* Rows */}

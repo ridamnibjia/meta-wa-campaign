@@ -121,6 +121,13 @@ CREATE TABLE IF NOT EXISTS suppressed (
   at     INTEGER NOT NULL
 );
 
+-- One-time data repairs, each marked in the same transaction as its edits, so it runs once and Diagnostics can say what it did.
+CREATE TABLE IF NOT EXISTS repairs (
+  name    TEXT PRIMARY KEY,
+  ran_at  INTEGER NOT NULL,
+  summary TEXT
+);
+
 -- Provenance. Which upload introduced which contacts, and what the file was.
 -- skipped_count is the number this app used to throw away in silence.
 CREATE TABLE IF NOT EXISTS csv_uploads (
@@ -449,6 +456,8 @@ function openDb(file) {
   addColumn(d, 'forwards', 'capped_at', 'INTEGER');
   addColumn(d, 'forwards', 'noted_at',  'INTEGER');
   d.exec('CREATE INDEX IF NOT EXISTS idx_forwards_unnoted ON forwards(capped_at) WHERE capped_at IS NOT NULL AND noted_at IS NULL');
+  // The @username Meta sends in contacts[].profile: the only handle a person with no visible number has.
+  addColumn(d, 'threads', 'username', 'TEXT');
   // Backfill: every contact disabled before the suppressed table existed. An
   // INSERT OR IGNORE over a table that is usually empty, so it is idempotent and
   // free on every later boot. Without it, the first CSV re-upload after this

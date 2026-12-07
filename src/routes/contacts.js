@@ -2,7 +2,7 @@
 const express = require('express');
 const multer  = require('multer');
 const { S, log, todayKey } = require('../state');
-const { parseCSV, normalizePhone, csvField } = require('../lib/phone');
+const { parseCSV, normalizePhone, personKey, displayId, csvField } = require('../lib/phone');
 const contacts = require('../services/contacts');
 const { recipientsForRun, progressForRun } = require('../services/messages');
 const { saveCampaignNow, stageRun, campaignBlocker } = require('../services/campaign');
@@ -37,13 +37,17 @@ router.post('/upload-csv', (req, res, next) => {
     // list out from under a running send is not.
     const blocked = campaignBlocker();
     if (blocked) return res.json({ ok: false, error: blocked });
-    const { contacts: parsed, skipped, duplicates, headers, guessedPhone, guessedCountry, shortPlus } = parseCSV(req.file.buffer);
+    const { contacts: parsed, skipped, duplicates, headers, guessedPhone, guessedCountry, shortPlus, excelDecimal, sciNotation } = parseCSV(req.file.buffer);
     // Refused BEFORE stageRun: staging replaces the queue and opens a new run,
     // and an empty file must not swap a real campaign's queue for nothing.
     if (!parsed.length) {
       // Name the columns the file actually has: "check your headers" sends the
       // operator hunting through Excel, the list itself ends the hunt.
       const cols = (headers || []).filter(Boolean).map(h => `"${h}"`).join(', ');
+      if (sciNotation) {
+        return res.json({ ok: false, error: `No usable contacts — ${sciNotation} row(s) hold numbers Excel wrote in scientific notation `
+          + '(like 9.19E+11), which has lost digits. Format the phone column as Text (or Number with no decimals), re-enter the numbers and save the CSV again.' });
+      }
       return res.json({ ok: false, error: skipped.length
         ? `No usable contacts — all ${skipped.length} row(s) lacked a phone number this app can read.`
           + (cols ? ` The file's columns are ${cols}. A phone column's header should mention "phone", "mobile", "WhatsApp" or "contact number" — or the column should hold numbers with country codes.`
@@ -80,6 +84,13 @@ router.post('/upload-csv', (req, res, next) => {
     if (shortPlus) {
       log('warn', `CSV — ${shortPlus} number(s) start with + but have only 10 digits — dialled exactly as written. If they are Indian mobiles, write them as +91 followed by the 10 digits.`);
     }
+    // B10: Excel's number formats, one fixed (".0") and one refused (9.19E+11), each said out loud.
+    if (excelDecimal) {
+      log('warn', `CSV — ${excelDecimal} number(s) ended in ".0", Excel's decimal format; the ".0" was dropped. Format the phone column as Text to stop Excel adding it.`);
+    }
+    if (sciNotation) {
+      log('warn', `CSV — ${sciNotation} row(s) were not loaded: Excel wrote their numbers in scientific notation (like 9.19E+11), which has lost digits. Format the phone column as Text, re-enter those numbers and upload again.`);
+    }
     // Loudly, and at warn level. A row the parser could not read is a customer
     // who will not be messaged, and the operator is the only one who can tell
     // whether that is a blank line at the end of the file or a broken export.
@@ -106,7 +117,7 @@ router.post('/upload-csv', (req, res, next) => {
       // Contract C3 (B5 → B7): both guesses, on the response itself, not just
       // in the server log — the frontend preview has no other way to ask.
       // shortPlus rides beside them (item 6b) for the same reason.
-      guessedCountry, guessedPhone, shortPlus,
+      guessedCountry, guessedPhone, shortPlus, excelDecimal, sciNotation,
       billable, estimate: estimateCost(billable, rate), rate,
     });
   } catch (e) { res.json({ ok: false, error: e.message }); }
@@ -122,7 +133,7 @@ router.post('/stage-contacts', (req, res) => {
   try {
     const blocked = campaignBlocker();
     if (blocked) return res.json({ ok: false, error: blocked });
-    const parsed = contacts.list().map(r => ({ name: r.name, dialStr: r.phone }));
+    const parsed = contacts.list({ phonesOnly: true }).map(r => ({ name: r.name, dialStr: r.phone }));
     if (!parsed.length) return res.json({ ok: false, error: 'No contacts on this server yet — upload a CSV first.' });
     S.phase = 'idle'; S.failLog = [];
     stageRun(parsed, `${S.config.templateName || 'campaign'} (server list)`);
@@ -148,7 +159,7 @@ router.post('/stage-contacts', (req, res) => {
 // csvField (lib/phone.js) defuses formula injection and strips control chars —
 // the name is a customer-controlled string and this file opens in Excel.
 router.get('/contacts/directory/export.csv', (req, res) => {
-  const rows = contacts.list();
+  const rows = contacts.list({ phonesOnly: true });
   const csv = '\ufeff' + ['Name,Mobile Phone',
     ...rows.map(r => `${csvField(r.name || r.phone)},+${r.phone}`)].join('\r\n') + '\r\n';
   res.setHeader('Content-Disposition', `attachment; filename="contacts-${todayKey()}.csv"`);
@@ -208,7 +219,7 @@ router.get('/contacts/directory', (req, res) => {
 router.patch('/contacts/directory/:phone', (req, res) => {
   const r = contacts.rename(req.params.phone, req.body?.name);
   if (!r.ok) return res.status(400).json(r);
-  log('info', `Contacts — renamed +${r.contact.phone} to "${r.contact.name}"`);
+  log('info', `Contacts — renamed ${displayId(r.contact.phone)} to "${r.contact.name}"`);
   res.json({ ok: true, contact: shape(r.contact) });
 });
 
@@ -218,7 +229,7 @@ router.patch('/contacts/directory/:phone', (req, res) => {
 router.delete('/contacts/directory/:phone', (req, res) => {
   const r = contacts.remove(req.params.phone);
   if (!r.ok) return res.status(400).json(r);
-  log('info', `Contacts — deleted +${r.phone}${r.stillSuppressed ? ' (their opt-out is kept)' : ''}`);
+  log('info', `Contacts — deleted ${displayId(r.phone)}${r.stillSuppressed ? ' (their opt-out is kept)' : ''}`);
   broadcast();
   res.json({ ok: true, counts: contacts.counts(), stillSuppressed: r.stillSuppressed });
 });
@@ -227,14 +238,16 @@ router.delete('/contacts/directory/:phone', (req, res) => {
 // arrive from outside WhatsApp (a reply, a shop visit) that must never be sent
 // to. Re-enabling is always manual and always explicit — every automatic path
 // into `disabled` is a reason to stay there.
+// `disable`/`enable` carry row keys from the list; `add` is a number typed by hand, the one input read with a country guess (B1).
 router.post('/contacts/directory', (req, res) => {
-  const off = [].concat(req.body.disable || []);
+  const typed = [].concat(req.body.add || []);
+  const off = [...[].concat(req.body.disable || []), ...typed.map(p => normalizePhone(p)).filter(Boolean)];
   const on  = [].concat(req.body.enable  || []);
   const disabled = off.filter(p => contacts.disable(p, 'manual'));
   const enabled  = on.filter(p => contacts.enable(p));
-  const invalid  = [...off, ...on].filter(p => !normalizePhone(p));
+  const invalid  = [...typed.filter(p => !normalizePhone(p)), ...[].concat(req.body.disable || [], on).filter(p => !personKey(p))];
   if (disabled.length) log('info', `Contacts — disabled ${disabled.length} by hand`);
-  if (enabled.length)  log('warn', `Contacts — re-enabled ${enabled.join(', ')} by hand`);
+  if (enabled.length)  log('warn', `Contacts — re-enabled ${enabled.map(displayId).join(', ')} by hand`);
   broadcast();
   res.json({ ok: true, counts: contacts.counts(), disabled: disabled.length, enabled: enabled.length, invalid });
 });
@@ -247,6 +260,7 @@ router.get('/contacts/directory/download', (req, res) => {
   res.send(JSON.stringify(contacts.disabledRows().map(r => ({
     phone: r.phone, name: r.name, reason: r.disabled_reason,
     disabledAt: r.disabled_at ? new Date(r.disabled_at).toISOString() : null,
+    contactDeleted: !!r.deleted,
   })), null, 2));
 });
 

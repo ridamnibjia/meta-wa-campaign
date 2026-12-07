@@ -10,14 +10,14 @@ const { CFG, OPT_OUT_LABEL } = require('../config');
 const { db } = require('../lib/db');
 const { S, log, emit } = require('../state');
 const { broadcast } = require('./status');
-const { disable } = require('./contacts');
+const { disable, isDisabled, reasonFor } = require('./contacts');
 const { applyStatus, markEnvelopeProcessed, waIdForWamid } = require('./messages');
 const { handleDeliveryFailure } = require('./campaign');
 const { fetchAccountInfo } = require('./graph');
 const { QUALITY_RATINGS, adoptQuality } = require('./warmup');
 const inbox = require('./inbox');
 const forward = require('./forward');
-const { personKey } = require('../lib/phone');
+const { personKey, displayId, isBsuid, canonicalPhone } = require('../lib/phone');
 
 // Another number's traffic (one Meta app, several businesses) must never become our threads or opt-outs (C4).
 const forOurNumber = change => {
@@ -32,6 +32,22 @@ const limitWords = l => (typeof l === 'number' || /^\d+$/.test(String(l)) ? Numb
 
 // The sender: their phone number, or their business-scoped user ID when Meta withholds the number.
 const senderOf = m => personKey(m?.from) || personKey(m?.from_user_id);
+
+// WhatsApp's notices about a person. Both halves are safe to repeat: a replay finds nothing left to move or switch off.
+function onSystem(m, from, isNew) {
+  const sys = m.system || {};
+  if (sys.type === 'user_changed_user_id') {
+    const prev = personKey(sys.previous_user_id), next = personKey(sys.user_id);
+    if (!isBsuid(prev) || !isBsuid(next) || prev === next) return;
+    if (inbox.rekeyThread(prev, next)) log('info', `${prev} is now ${next} — WhatsApp changed this user's ID; their conversation moved with them`);
+    const why = isDisabled(prev) ? reasonFor(prev) : null;
+    if (why && disable(next, why)) log('warn', `switched off (${why}) — kept for ${next}, the new ID of ${prev}`);
+  } else if (sys.type === 'user_changed_number' && isNew) {
+    const now = canonicalPhone(sys.wa_id || sys.new_wa_id);
+    log('warn', `${displayId(from)} changed their WhatsApp number to ${now ? `+${now}` : 'a new number'} — `
+      + 'campaigns still dial the old one; add the new number to your list if they should get them');
+  }
+}
 
 // One broadcast and one inbox refresh per envelope: Meta batches, and each rebuild is several aggregates.
 // Each message and status is applied on its own, so one bad item cannot drop the rest of the batch.
@@ -94,16 +110,40 @@ function processEnvelope(body) {
         continue;
       }
 
+      // The person turned marketing off (or back on) inside WhatsApp. "stop" is an opt-out under every identity
+      // it names; "resume" is theirs to ask and the operator's to grant, so nothing here re-enables anyone.
+      if (change.field === 'user_preferences') {
+        if (!accountOk) continue;
+        for (const p of (change.value?.user_preferences || [])) {
+          attempt(`preference ${p?.user_id || p?.wa_id || '?'}`, () => {
+            const keys = [...new Set([personKey(p?.wa_id), personKey(p?.user_id)].filter(Boolean))];
+            if (!keys.length) throw new Error('no phone number or user ID to file it under');
+            if (p.value === 'stop') {
+              for (const k of keys) {
+                if (disable(k, 'opt_out')) log('warn', `opt-out — ${displayId(k)} turned off marketing messages in WhatsApp; campaigns skip them from now on`);
+              }
+            } else if (p.value === 'resume') {
+              log('info', `${keys.map(displayId).join(' / ')} asked WhatsApp for marketing messages again — they stay switched off here; re-enable them in Contacts if they should get campaigns`);
+            }
+            changed = true;
+          });
+        }
+        continue;
+      }
+
       // Resolved per MESSAGE: one change can carry several senders with parallel messages[]/contacts[].
       const contactsArr = change.value?.contacts || [];
       for (const m of (change.value?.messages || [])) {
         attempt(`message ${m?.id || '?'}`, () => {
           const from = senderOf(m);
           if (!from) throw new Error('no phone number or user ID to file it under');
-          const profileName = contactsArr.find(c => (m.from && c.wa_id === m.from)
-            || (m.from_user_id && c.user_id === m.from_user_id))?.profile?.name;
+          const profile = contactsArr.find(c => (m.from && c.wa_id === m.from)
+            || (m.from_user_id && c.user_id === m.from_user_id))?.profile;
+          const profileName = profile?.name;
           // Counted only when something new landed: a redelivery returns null.
-          if (inbox.recordInbound(m, profileName, from)) inbound++;
+          const isNew = !!inbox.recordInbound(m, profileName, from, profile?.username);
+          if (isNew) inbound++;
+          if (m.type === 'system') onSystem(m, from, isNew);
           // Offered for EVERY message: the queue is OR IGNORE on the wamid, so a replay cannot forward twice.
           if (forward.enqueue(m, from) || from === S.config.forwardTo) forwardWork = true;
 
@@ -111,12 +151,12 @@ function processEnvelope(body) {
           if (label && label.trim().toLowerCase() === OPT_OUT_LABEL.toLowerCase()) {
             // Campaigns only: someone who opted out and then asks a question still gets an answer.
             if (disable(from, 'opt_out', profileName)) {
-              log('warn', `opt-out — ${from} will be skipped by campaigns from now on`);
+              log('warn', `opt-out — ${displayId(from)} will be skipped by campaigns from now on`);
             }
             // The tap answers a template whose row names the number we DIALED (Brazil/Mexico/Argentina differ).
             const dialed = m.context?.id ? waIdForWamid(m.context.id) : null;
             if (dialed && dialed !== from && disable(dialed, 'opt_out', profileName)) {
-              log('warn', `opt-out — ${dialed} (the number campaigns dial for ${from}) will be skipped too`);
+              log('warn', `opt-out — ${displayId(dialed)} (the number campaigns dial for ${displayId(from)}) will be skipped too`);
             }
           }
           changed = true;

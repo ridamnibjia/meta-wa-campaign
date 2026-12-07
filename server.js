@@ -189,6 +189,9 @@ if (require.main === module) {
   // because that file went missing in a move or a restore.
   require('./src/services/warmup').reconcileWarmupDays();
   resumeIfInterrupted();
+  // After resumeIfInterrupted loads S.config (the mirror number) and before its grace timer lets a send through.
+  try { require('./src/services/repair').repairMiskeyedIdentities({ forwardTo: S.config.forwardTo }); }
+  catch (e) { log('error', `Identity repair failed and changed nothing — it runs again at the next start: ${e.message}`); }
   startRetention();
   // Forwarding to the mirror number: a minute timer for the pre-close
   // reminder and for retrying a drain a fault stopped, plus one pass now so a

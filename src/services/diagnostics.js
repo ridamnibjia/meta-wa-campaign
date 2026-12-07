@@ -60,6 +60,8 @@ const stuckSample = one(`
     FROM webhook_events WHERE processed_at IS NULL ORDER BY id LIMIT 5
 `);
 
+const repairsQ = one('SELECT name, ran_at, summary FROM repairs ORDER BY ran_at DESC');
+
 const rowCounts = {
   messages:       one('SELECT count(*) AS n FROM messages'),
   threads:        one('SELECT count(*) AS n FROM threads'),
@@ -187,6 +189,9 @@ function snapshot({ now = Date.now() } = {}) {
     },
 
     rows: Object.fromEntries(Object.entries(rowCounts).map(([k, q]) => [k, q.get().n])),
+
+    // One-time repairs this database has had, so a thread that moved can be traced to the repair that moved it.
+    repairs: repairsQ.all().map(r => ({ name: r.name, ranAt: r.ran_at, summary: r.summary })),
   };
 }
 

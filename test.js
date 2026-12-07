@@ -343,7 +343,7 @@ test('a blank sample slot is caught positionally, not by counting non-blanks els
 test('an empty CSV still answers with every key the route destructures', () => {
   // The route destructures `duplicates`; the old two-key early return threw a
   // TypeError AFTER an empty run had already replaced the queue.
-  assert.deepEqual(parseCSV(Buffer.from('')), { contacts: [], skipped: [], duplicates: [], headers: [], guessedPhone: null, guessedCountry: 0, shortPlus: 0 });
+  assert.deepEqual(parseCSV(Buffer.from('')), { contacts: [], skipped: [], duplicates: [], headers: [], guessedPhone: null, guessedCountry: 0, shortPlus: 0, excelDecimal: 0, sciNotation: 0 });
 });
 
 test('csvField — defuses formulas, strips control chars, quotes, and round-trips', () => {
@@ -2625,7 +2625,7 @@ test('the schema creates every table', () => {
   const d = openDb(':memory:');
   const names = d.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map(r => r.name);
   assert.deepEqual(names, ['audit_log', 'campaign_runs', 'contacts', 'csv_uploads', 'forward_cap_notes', 'forward_links',
-                           'forward_reminders', 'forwards', 'media', 'media_assets', 'messages', 'run_recipients',
+                           'forward_reminders', 'forwards', 'media', 'media_assets', 'messages', 'repairs', 'run_recipients',
                            'service_notices', 'suppressed', 'templates', 'threads', 'webhook_events']);
 });
 test('the schema creates the thread and run indexes', () => {
@@ -3170,6 +3170,774 @@ testAsync('GET /webhook echoes the challenge as text/plain, and a wrong token is
     CFG.webhookVerifyToken = savedToken;
   }
 });
+
+// ── Who a person is: stored keys are never re-guessed, and username users are people too ──
+console.log('\nidentity — who a person is (B1, BSUIDs, B5, B10, B12, B13, B17)');
+{
+  const { canonicalPhone, personKey, isBsuid: isBsuidLib } = require('./src/lib/phone');
+  const { processEnvelope } = require('./src/services/ingest');
+  const SG = '6591234567', DK = '4512345678', US = '18605551234', IN = '919000000123', BS = 'US.13491208655302741918';
+  const PHONES = [SG, DK, US, IN];
+  const KEYS = [...PHONES, BS];
+  // The stranger the old code filed each key under: normalizePhone re-applied to a stored key.
+  const wrongKey = k => { const n = normalizePhone(k); return n && n !== k ? n : null; };
+  const everyKey = ks => [...ks, ...ks.map(wrongKey)].filter(Boolean);
+  const wipe = (...keys) => {
+    for (const k of keys) {
+      for (const [t, c] of [['contacts', 'phone'], ['suppressed', 'phone'], ['threads', 'wa_id'], ['messages', 'wa_id']]) {
+        testDb.prepare(`DELETE FROM ${t} WHERE ${c} = ?`).run(k);
+      }
+    }
+  };
+  const suppressedUnder = k => testDb.prepare('SELECT reason FROM suppressed WHERE phone = ?').get(k);
+  const threadOf = k => testDb.prepare('SELECT * FROM threads WHERE wa_id = ?').get(k);
+  const openThread = (k, name, at = Date.now()) =>
+    testDb.prepare('INSERT OR REPLACE INTO threads (wa_id, name, unread, last_inbound_at, last_at) VALUES (?,?,0,?,?)').run(k, name, at, at);
+  const env = (messages, contactsArr = [], statuses = []) => ({
+    object: 'whatsapp_business_account',
+    entry: [{ changes: [{ field: 'messages', value: {
+      messaging_product: 'whatsapp', metadata: { display_phone_number: '15550000000', phone_number_id: CFG.phoneNumberId },
+      contacts: contactsArr, messages, statuses } }] }],
+  });
+  // A bare app with only the routers under test: auth has its own tests, and these are about identity.
+  const withRoutes = async (fn, ...routers) => {
+    const a = express(); a.use(express.json());
+    for (const r of routers) a.use('/api', require(`./src/routes/${r}`));
+    const srv = http.createServer(a);
+    await new Promise(r => srv.listen(0, '127.0.0.1', r));
+    try { return await fn(`http://127.0.0.1:${srv.address().port}/api`); } finally { srv.close(); }
+  };
+  const call = async (url, method = 'GET', body) => {
+    const r = await fetch(url, { method, headers: { 'content-type': 'application/json' }, body: body && JSON.stringify(body) });
+    return { status: r.status, body: await r.json() };
+  };
+  const withCreds = async fn => {
+    const saved = [CFG.accessToken, CFG.phoneNumberId];
+    CFG.accessToken = 'test-token'; CFG.phoneNumberId = 'test-phone';
+    try { return await fn(); } finally { [CFG.accessToken, CFG.phoneNumberId] = saved; }
+  };
+
+  test('B1: canonicalPhone is idempotent, and every normalizePhone answer is already its own person key', () => {
+    const inputs = ['9000000001', '09000000001', '+91 90000-00001', IN, '+65 9123 4567', SG, '+45 1234 5678',
+      '0045 1234 5678', DK, '+1 860 555 1234', US, '1860 123 4567', '+91 1800 123 4567', '0044 20 7946 0958',
+      '00971 50 123 4567', '+0 98765 43210', '+98765 43210', '5511988887777', '+1 (415) 555-0100',
+      '+679 123 4567', '+372 5123 4567', '+354 612 3456', '+960 791 2345', '+64 21 123 4567', '+47 412 34 567',
+      '9.19E+11', '9000000001.0', '12345', '', '   ', 'abc', null, undefined, BS, 'US.ENT.1180000000000000001'];
+    for (const x of inputs) {
+      const c = canonicalPhone(x);
+      if (c !== null) assert.equal(canonicalPhone(c), c, `canonicalPhone(${JSON.stringify(x)}) must be a fixed point — it is how stored keys are re-read`);
+      const k = personKey(x);
+      if (k !== null) assert.equal(personKey(k), k, `personKey(${JSON.stringify(x)}) must be a fixed point`);
+      const n = normalizePhone(x);
+      if (n !== null) assert.equal(personKey(n), n, `normalizePhone(${JSON.stringify(x)}) = ${n} must survive being read back as a stored key unchanged`);
+    }
+    assert.notEqual(normalizePhone(SG), SG,
+      'normalizePhone re-guesses India onto a stored Singapore key — which is why it must only ever see human input');
+  });
+
+  test('B1: disable / isDisabled / enable / remove / rename / markMessaged act on the stored key, never a re-guessed one', () => {
+    try {
+      for (const k of KEYS) {
+        wipe(k, wrongKey(k));
+        assert.equal(contacts.disable(k, 'opt_out', 'Asha'), true, `${k}: an opt-out must be recorded, not dropped as unreadable`);
+        assert.equal(contacts.isDisabled(k), true, `${k}: and read back under the same key, or the person keeps getting campaigns`);
+        assert.equal(suppressedUnder(k)?.reason, 'opt_out', `${k}: the suppression is filed under the key itself`);
+        if (wrongKey(k)) assert.equal(suppressedUnder(wrongKey(k)), undefined, `${k}: never under ${wrongKey(k)}, a stranger`);
+        assert.equal(contacts.getRow(k)?.phone, k, `${k}: getRow finds the row it just wrote`);
+        contacts.markMessaged(k, 1234);
+        assert.equal(contacts.getRow(k).last_messaged, 1234, `${k}: the last-messaged stamp lands on the right person`);
+        assert.equal(contacts.rename(k, 'Rahul').ok, true, `${k}: a stored key is a valid key to rename`);
+        assert.equal(contacts.enable(k), true, `${k}: a manual re-enable reaches the row it is about`);
+        assert.equal(contacts.isDisabled(k), false, `${k}: and lifts the suppression it is about`);
+        contacts.disable(k, 'opt_out');
+        const r = contacts.remove(k);
+        assert.equal(r.ok, true, `${k}: delete finds the row`);
+        assert.equal(r.phone, k);
+        assert.equal(r.stillSuppressed, true, `${k}: and reports the opt-out it keeps`);
+      }
+    } finally { wipe(...everyKey(KEYS)); }
+  });
+
+  test('B1: a CSV contact Meta reports undeliverable is switched off on THEIR row, whatever their country', () => {
+    const { contacts: parsed } = parseCSV(Buffer.from(
+      'Name,Phone\nAsha,+65 9123 4567\nRahul,+45 1234 5678\nMarco,+1 860 555 1234\nSarah,+91 90000 00123\n'));
+    assert.deepEqual(parsed.map(c => c.dialStr), PHONES, 'the CSV half was already right — a + names the country');
+    try {
+      contacts.upsertFromCsv(parsed);
+      for (const c of parsed) {
+        suppressIfPermanent(c.dialStr, 131026, c.name);
+        assert.equal(contacts.getRow(c.dialStr).enabled, 0, `${c.dialStr}: the contact row the CSV wrote is the one switched off`);
+        assert.equal(contacts.isDisabled(c.dialStr), true, `${c.dialStr}: so the next campaign skips them`);
+      }
+    } finally { wipe(...everyKey(PHONES)); }
+  });
+
+  test('B1: an opt-out tap answering a template is recorded under the number that template was sent to', () => {
+    try {
+      for (const k of PHONES) {
+        wipe(k, wrongKey(k), BS);
+        recordOutbound({ wamid: `wamid.ID-OUT-${k}`, waId: k, name: 'Asha', body: 'Diwali offer' });
+        processEnvelope(env([{ id: `wamid.ID-TAP-${k}`, from_user_id: BS, timestamp: '1765100000', type: 'button',
+          button: { text: OPT_OUT_LABEL }, context: { id: `wamid.ID-OUT-${k}` } }], [{ user_id: BS, profile: { name: 'Asha' } }]));
+        assert.equal(contacts.isDisabled(k), true, `${k}: waIdForWamid hands back a stored key, and it must be used as-is`);
+        if (wrongKey(k)) assert.equal(suppressedUnder(wrongKey(k)), undefined, `${k}: not ${wrongKey(k)}, who never asked`);
+        assert.equal(contacts.isDisabled(BS), true, 'and the username identity that tapped is suppressed too');
+      }
+    } finally {
+      wipe(...everyKey(PHONES), BS);
+      testDb.prepare("DELETE FROM messages WHERE wamid LIKE 'wamid.ID-%'").run();
+    }
+  });
+
+  test('B1: a 131026 delivery failure switches off the number the message was actually sent to', () => {
+    try {
+      for (const k of PHONES) {
+        wipe(k, wrongKey(k));
+        recordOutbound({ wamid: `wamid.ID-FAIL-${k}`, waId: k, name: 'Rahul', body: 'Diwali offer' });
+        processEnvelope(env([], [], [{ id: `wamid.ID-FAIL-${k}`, status: 'failed', timestamp: '1765100001',
+          recipient_id: k, errors: [{ code: 131026, title: 'Message undeliverable' }] }]));
+        assert.equal(contacts.isDisabled(k), true, `${k}: the suppression lands on the person Meta could not reach`);
+        if (wrongKey(k)) assert.equal(suppressedUnder(wrongKey(k)), undefined, `${k}: not on ${wrongKey(k)}`);
+      }
+    } finally {
+      wipe(...everyKey(PHONES));
+      testDb.prepare("DELETE FROM messages WHERE wamid LIKE 'wamid.ID-%'").run();
+    }
+  });
+
+  testAsync('B1: the inbox routes open, mark and search the conversation in the URL, never a re-guessed one', async () => {
+    try {
+      await withRoutes(async api => {
+        for (const k of KEYS) {
+          wipe(k, wrongKey(k));
+          openThread(k, 'Marco');
+          testDb.prepare("INSERT INTO messages (wamid, wa_id, dir, type, body, at) VALUES (?, ?, 'in', 'text', 'hello there', ?)")
+            .run(`wamid.ID-IN-${k}`, k, Date.now());
+          const id = encodeURIComponent(k);
+          const t = await call(`${api}/inbox/${id}`);
+          assert.equal(t.status, 200, `${k}: GET /inbox/:waId must find the thread it was linked from`);
+          assert.equal(t.body.waId, k);
+          const u = await call(`${api}/inbox/${id}/unread`, 'POST');
+          assert.equal(u.status, 200, `${k}: mark-unread must reach the same thread`);
+          assert.equal(threadOf(k).unread, 1);
+          const s = await call(`${api}/inbox/search?q=hello&waId=${id}`);
+          assert.equal(s.body.scope, k, `${k}: a scoped search stays inside this conversation`);
+          assert.ok(s.body.messages.length >= 1 && s.body.messages.every(m => m.waId === k));
+          if (wrongKey(k)) assert.equal(threadOf(wrongKey(k)), undefined, `${k}: nothing is created under ${wrongKey(k)}`);
+        }
+      }, 'inbox');
+    } finally {
+      wipe(...everyKey(KEYS));
+      testDb.prepare("DELETE FROM messages WHERE wamid LIKE 'wamid.ID-%'").run();
+    }
+  });
+
+  testAsync('B1: an inbox reply and a file are sent to the number in the thread, not to a stranger in India', async () => {
+    const before = global.fetch;
+    const sent = [];
+    // Only Graph is stubbed: the test's own calls to the local routes still go out for real.
+    global.fetch = async (url, opts) => {
+      if (!String(url).startsWith('https://graph.facebook.com/')) return before(url, opts);
+      sent.push(JSON.parse(opts.body));
+      return { ok: true, headers: new Map(), json: async () => ({ messages: [{ id: `wamid.ID-R${sent.length}` }] }) };
+    };
+    const asset = saveUpload({ buffer: Buffer.from(`%PDF-1.7 identity ${Math.random()}`),
+      originalname: 'price-list.pdf', mimetype: 'application/pdf' }).asset;
+    testDb.prepare('UPDATE media_assets SET media_id = ?, media_id_at = ? WHERE id = ?').run(`mid-${asset.id}`, Date.now(), asset.id);
+    try {
+      await withCreds(() => withRoutes(async api => {
+        for (const k of PHONES) {
+          wipe(k, wrongKey(k));
+          openThread(k, 'Sarah');
+          const r = await call(`${api}/inbox/${encodeURIComponent(k)}/reply`, 'POST', { text: 'on my way' });
+          assert.equal(r.status, 200, `${k}: ${r.body.error}`);
+          assert.equal(sent.at(-1).to, k, `${k}: the reply is POSTed to the customer, not to ${wrongKey(k) || 'nobody'}`);
+          const m = await call(`${api}/inbox/${encodeURIComponent(k)}/media`, 'POST', { assetId: asset.id });
+          assert.equal(m.status, 200, `${k}: ${m.body.error}`);
+          assert.equal(sent.at(-1).to, k, `${k}: and so is the file`);
+        }
+      }, 'inbox'));
+    } finally {
+      global.fetch = before;
+      wipe(...everyKey(PHONES));
+      testDb.prepare("DELETE FROM messages WHERE wamid LIKE 'wamid.ID-R%'").run();
+    }
+  });
+
+  testAsync('B1: the forwarding number is stored canonical, a re-save of the stored value keeps it, and its window is found', async () => {
+    const saved = { ...S.config };
+    try {
+      await withRoutes(async api => {
+        for (const [typed, k] of [['+65 9123 4567', SG], ['+45 1234 5678', DK], ['+1 860 555 1234', US], ['+91 90000 00123', IN]]) {
+          S.config.forwardTo = '';
+          const a = await call(`${api}/config`, 'POST', { forwardTo: typed });
+          assert.equal(a.body.ok, true, `${typed}: ${a.body.error}`);
+          assert.equal(S.config.forwardTo, k, `${typed}: typed with its country code, stored as Meta's wa_id`);
+          const b = await call(`${api}/config`, 'POST', { forwardTo: k });
+          assert.equal(b.body.ok, true, `${k}: re-saving the stored value must not be refused — ${b.body.error}`);
+          assert.equal(S.config.forwardTo, k, `${k}: re-saving the stored value must not re-guess a country onto it`);
+          wipe(k, wrongKey(k));
+          openThread(k, 'Mirror');
+          assert.equal(require('./src/services/forward').windowState().open, true,
+            `${k}: the mirror's own thread is found, so its window opens`);
+        }
+        const r = await call(`${api}/config`, 'POST', { forwardTo: BS });
+        assert.equal(r.body.ok, false, 'a username ID is not a phone the owner can forward to');
+        assert.match(r.body.error, /country code/i, 'and the refusal names the fix');
+      }, 'settings');
+    } finally {
+      Object.assign(S.config, saved);
+      saveCampaignNow();
+      wipe(...everyKey(PHONES));
+    }
+  });
+
+  testAsync('B1: the directory buttons act on the row key; the typed box is the one place a guess is made', async () => {
+    try {
+      await withRoutes(async api => {
+        for (const k of PHONES) {
+          wipe(k, wrongKey(k));
+          contacts.upsertFromCsv([{ dialStr: k, name: 'Asha' }]);
+          const off = await call(`${api}/contacts/directory`, 'POST', { disable: [k] });
+          assert.equal(off.body.disabled, 1, `${k}: the Disable button reaches its own row`);
+          assert.equal(contacts.getRow(k).enabled, 0);
+          if (wrongKey(k)) assert.equal(suppressedUnder(wrongKey(k)), undefined, `${k}: and nobody else`);
+          const on = await call(`${api}/contacts/directory`, 'POST', { enable: [k] });
+          assert.equal(on.body.enabled, 1, `${k}: so does Re-enable`);
+          const ren = await call(`${api}/contacts/directory/${k}`, 'PATCH', { name: 'Asha R' });
+          assert.equal(ren.status, 200, `${k}: rename finds the row`);
+          const del = await call(`${api}/contacts/directory/${k}`, 'DELETE');
+          assert.equal(del.status, 200, `${k}: delete finds the row`);
+        }
+        wipe(IN);
+        const typed = await call(`${api}/contacts/directory`, 'POST', { add: ['90000 00123'] });
+        assert.equal(typed.body.disabled, 1, 'a number typed by hand is read as human input');
+        assert.equal(contacts.isDisabled(IN), true, 'with the India guess the CSV parser makes, for a bare 10 digits');
+        const sg = await call(`${api}/contacts/directory`, 'POST', { add: ['+65 9123 4567'] });
+        assert.equal(sg.body.disabled, 1);
+        assert.equal(contacts.isDisabled(SG), true, 'and a typed + names the country');
+        const bad = await call(`${api}/contacts/directory`, 'POST', { add: ['hello'] });
+        assert.deepEqual(bad.body.invalid, ['hello'], 'and anything unreadable is handed back, not silently dropped');
+      }, 'contacts');
+    } finally { wipe(...everyKey(PHONES)); }
+  });
+
+  // ── B1 repair: rows the old code already filed under a stranger ─────────────
+  // A private database per test, seeded the way the old code left it, so the repair can be run, asserted and re-run.
+  const { repairMiskeyedIdentities, REPAIR_NAME } = require('./src/services/repair');
+  const seedCorrupt = () => {
+    const d = openDb(':memory:');
+    const t1 = 1765000000000, t2 = t1 + 60000, t3 = t1 + 120000, t4 = t1 + 180000;
+    const msg = d.prepare('INSERT INTO messages (wamid, wa_id, dir, type, body, raw, at) VALUES (?, ?, ?, ?, ?, ?, ?)');
+    const thread = d.prepare('INSERT INTO threads (wa_id, name, unread, last_inbound_at, last_at) VALUES (?, ?, ?, ?, ?)');
+    const tap = from => JSON.stringify({ from, id: 'x', type: 'button', button: { text: OPT_OUT_LABEL } });
+    const text = from => JSON.stringify({ from, id: 'x', type: 'text', text: { body: 'hi' } });
+    // Singapore: a chat and an opt-out tap filed under 91+, one reply sent to that stranger, and a later chat filed right.
+    msg.run('w-sg-1', '916591234567', 'in', 'text', 'hi', text(SG), t1);
+    msg.run('w-sg-2', '916591234567', 'in', 'button', OPT_OUT_LABEL, tap(SG), t2);
+    msg.run('w-sg-3', '916591234567', 'out', 'text', 'sure, sending it', null, t3);
+    msg.run('w-sg-4', SG, 'in', 'text', 'hello again', text(SG), t4);
+    thread.run('916591234567', 'Asha', 2, t2, t3);
+    thread.run(SG, SG, 1, t4, t4);
+    d.prepare("INSERT INTO contacts (phone, name, first_seen, enabled, disabled_reason, disabled_at) VALUES ('916591234567', 'Asha', ?, 0, 'opt_out', ?)").run(t2, t2);
+    d.prepare("INSERT INTO suppressed (phone, reason, at) VALUES ('916591234567', 'opt_out', ?)").run(t2);
+    // Denmark: an opt-out tap filed under 91+, at a number a real Indian customer also writes from.
+    msg.run('w-dk-1', '914512345678', 'in', 'button', OPT_OUT_LABEL, tap(DK), t1);
+    msg.run('w-dk-2', '914512345678', 'in', 'text', 'namaste', text('914512345678'), t2);
+    thread.run('914512345678', 'Rahul', 2, t2, t2);
+    d.prepare("INSERT INTO suppressed (phone, reason, at) VALUES ('914512345678', 'opt_out', ?)").run(t1);
+    // A Singapore CSV contact the operator switched off by hand, which the old code wrote under 91+ (the alias).
+    d.prepare("INSERT INTO contacts (phone, name, first_seen, enabled) VALUES ('6598765432', 'Marco', ?, 1)").run(t1);
+    d.prepare("INSERT INTO suppressed (phone, reason, at) VALUES ('916598765432', 'manual', ?)").run(t3);
+    // Rows that are already right and must not move: an Indian chat, a username user, a migrated row with no envelope.
+    msg.run('w-in-1', IN, 'in', 'text', 'hi', text(IN), t1);
+    msg.run('w-bs-1', BS, 'in', 'text', 'hi', JSON.stringify({ from_user_id: BS, id: 'x', type: 'text' }), t1);
+    msg.run('w-old-1', '919000000777', 'in', 'text', 'from inbox.json', null, t1);
+    // A forward queued for the mirror's own chat: an echo, once the chat is filed under the mirror's number.
+    d.prepare('INSERT INTO forwards (wamid, queued_at) VALUES (?, ?)').run('w-sg-1', t1);
+    return { d, t1, t2, t3, t4 };
+  };
+  const rowsOf = (d, k) => d.prepare('SELECT wamid FROM messages WHERE wa_id = ? ORDER BY wamid').all(k).map(r => r.wamid);
+
+  test('B1 repair: mis-filed chats move to the right person, merging into the thread they already have', () => {
+    const { d, t2, t4 } = seedCorrupt();
+    const r = repairMiskeyedIdentities({ handle: d, forwardTo: SG });
+    assert.equal(r.skipped, false);
+    assert.deepEqual(rowsOf(d, SG), ['w-sg-1', 'w-sg-2', 'w-sg-4'], 'every chat Singapore sent is now in Singapore\'s thread');
+    assert.deepEqual(rowsOf(d, '916591234567'), ['w-sg-3'],
+      'the reply that was POSTed to the stranger stays with the number it went to — it never reached Singapore');
+    const sg = d.prepare('SELECT * FROM threads WHERE wa_id = ?').get(SG);
+    assert.equal(sg.unread, 3, 'unread is summed, so nothing the customer wrote loses its badge');
+    assert.equal(sg.last_inbound_at, t4, 'the window is the newest inbound of the two');
+    assert.equal(sg.name, 'Asha', 'the real name beats a bare number');
+    const stranger = d.prepare('SELECT * FROM threads WHERE wa_id = ?').get('916591234567');
+    assert.equal(stranger.last_inbound_at, 0, 'the stranger never wrote, so their thread has no reply window');
+    assert.equal(stranger.unread, 0);
+    assert.equal(stranger.name, null, 'and no longer wears Asha\'s name');
+    assert.deepEqual(rowsOf(d, DK), ['w-dk-1'], 'Denmark\'s tap moves');
+    assert.deepEqual(rowsOf(d, '914512345678'), ['w-dk-2'], 'the real Indian customer at that number keeps their chat');
+    assert.equal(d.prepare('SELECT unread FROM threads WHERE wa_id = ?').get(DK).unread, 1, 'one unread moves with the one chat');
+    assert.equal(d.prepare('SELECT unread FROM threads WHERE wa_id = ?').get('914512345678').unread, 1);
+    for (const k of ['w-in-1', 'w-bs-1', 'w-old-1']) {
+      assert.equal(d.prepare('SELECT wa_id FROM messages WHERE wamid = ?').get(k).wa_id,
+        { 'w-in-1': IN, 'w-bs-1': BS, 'w-old-1': '919000000777' }[k], `${k}: a row with no evidence against its key is not touched`);
+    }
+    assert.equal(d.prepare("SELECT count(*) AS n FROM forwards WHERE wamid = 'w-sg-1'").get().n, 0,
+      'the mirror\'s own chat queued as a forward is an echo once filed under the mirror, and is dropped');
+    assert.equal(r.echoes, 1);
+    assert.ok(t2);
+  });
+
+  test('B1 repair: an opt-out tap is re-recorded under the right number; the stranger\'s copy goes only when the tap was its only evidence', () => {
+    const { d, t1, t2 } = seedCorrupt();
+    const r = repairMiskeyedIdentities({ handle: d, forwardTo: '' });
+    const sup = k => d.prepare('SELECT reason, at FROM suppressed WHERE phone = ?').get(k);
+    const row = k => d.prepare('SELECT * FROM contacts WHERE phone = ?').get(k);
+    assert.deepEqual({ ...sup(SG) }, { reason: 'opt_out', at: t2 }, 'Singapore asked to stop, dated by their own tap');
+    assert.equal(row(SG).enabled, 0, 'and their contact row says so');
+    assert.equal(sup('916591234567'), undefined, 'the stranger\'s copy had only the mis-filed tap behind it, so it goes');
+    assert.equal(row('916591234567'), undefined, 'with the phantom contact the tap created');
+    assert.deepEqual({ ...sup(DK) }, { reason: 'opt_out', at: t1 }, 'Denmark asked to stop');
+    assert.equal(sup('914512345678')?.reason, 'opt_out',
+      'a real person writes from the Indian number, so its opt-out is kept — failing closed');
+    assert.equal(sup('6598765432')?.reason, 'manual',
+      'a switch-off the old code wrote under the alias is carried to the contact it was about, or they get messaged again');
+    assert.equal(row('6598765432').enabled, 0, 'and the directory shows them off');
+    assert.equal(sup('916598765432')?.reason, 'manual', 'the alias keeps its row: nothing proves it is only an artifact');
+    assert.deepEqual([r.optOuts, r.carried, r.removed], [2, 1, 1]);
+  });
+
+  test('B1 repair: one transaction, run once, and a second run would change nothing anyway', () => {
+    const { d } = seedCorrupt();
+    d.exec("CREATE TRIGGER boom BEFORE INSERT ON repairs BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+    assert.throws(() => repairMiskeyedIdentities({ handle: d }), /disk full/);
+    assert.deepEqual(rowsOf(d, SG), ['w-sg-4'], 'a repair that cannot record itself undoes everything it did');
+    assert.ok(d.prepare("SELECT 1 FROM suppressed WHERE phone = '916591234567'").get(), 'including the suppression moves');
+    d.exec('DROP TRIGGER boom');
+
+    const first = repairMiskeyedIdentities({ handle: d });
+    assert.equal(first.skipped, false);
+    assert.match(d.prepare('SELECT summary FROM repairs WHERE name = ?').get(REPAIR_NAME).summary, /re-filed/,
+      'the marker says what the repair did, for Diagnostics');
+    assert.equal(repairMiskeyedIdentities({ handle: d }).skipped, true, 'the marker in the database stops a second run');
+
+    const snap = () => JSON.stringify([d.prepare('SELECT * FROM messages ORDER BY wamid').all(),
+      d.prepare('SELECT * FROM threads ORDER BY wa_id').all(), d.prepare('SELECT * FROM suppressed ORDER BY phone').all(),
+      d.prepare('SELECT * FROM contacts ORDER BY phone').all()]);
+    const before = snap();
+    d.prepare('DELETE FROM repairs WHERE name = ?').run(REPAIR_NAME);
+    const again = repairMiskeyedIdentities({ handle: d });
+    assert.deepEqual([again.messages, again.optOuts, again.carried, again.removed], [0, 0, 0, 0],
+      'with the marker gone the evidence is gone too: every moved row now matches its own envelope');
+    assert.equal(snap(), before, 'so a lost marker costs a scan, never a second edit');
+  });
+
+  test('B1 repair: server.js runs it at boot, after the config load and only when started directly', () => {
+    const src = require('fs').readFileSync(require('path').join(__dirname, 'server.js'), 'utf8');
+    const boot = src.slice(src.indexOf('if (require.main === module)'));
+    assert.match(boot, /resumeIfInterrupted\(\);[\s\S]*repairMiskeyedIdentities\(\{ forwardTo: S\.config\.forwardTo \}\)/,
+      'it needs the mirror number campaign.json holds, and must never run at require time — npm test would repair its own fixtures');
+  });
+
+  test('B1 repair: what it did is on the Diagnostics page', () => {
+    testDb.prepare('INSERT OR REPLACE INTO repairs (name, ran_at, summary) VALUES (?, ?, ?)')
+      .run('identity-test', 1765000000000, '3 messages re-filed');
+    try {
+      const rep = require('./src/services/diagnostics').snapshot().repairs;
+      assert.ok(rep.some(x => x.name === 'identity-test' && x.summary === '3 messages re-filed' && x.ranAt === 1765000000000),
+        'an operator wondering why a thread moved can read that it was this repair');
+    } finally { testDb.prepare("DELETE FROM repairs WHERE name = 'identity-test'").run(); }
+  });
+
+  // ── Username users: Meta names them by a business-scoped user ID (BSUID), not a number ──
+  const logsSince = n => S.logs.slice(n).map(l => l.msg).join('\n');
+  const prefsEnv = items => ({ object: 'whatsapp_business_account', entry: [{ changes: [{ field: 'user_preferences',
+    value: { messaging_product: 'whatsapp', metadata: { phone_number_id: CFG.phoneNumberId }, user_preferences: items } }] }] });
+  const sysMsg = (id, extra) => ({ id, timestamp: '1765100200', type: 'system', ...extra });
+
+  test('BSUID: a status naming only recipient_user_id moves the message on, and the log never prints "+US."', () => {
+    wipe(BS);
+    try {
+      recordOutbound({ wamid: 'wamid.ID-BS-OUT-1', waId: BS, name: 'Marco', type: 'text', body: 'hello' });
+      recordOutbound({ wamid: 'wamid.ID-BS-OUT-2', waId: BS, name: 'Marco', type: 'text', body: 'again' });
+      const mark = S.logs.length;
+      processEnvelope(env([], [], [
+        { id: 'wamid.ID-BS-OUT-1', status: 'delivered', timestamp: '1765100100', recipient_user_id: BS,
+          recipient_parent_user_id: 'US.ENT.1180000000000000001' },
+        { id: 'wamid.ID-BS-OUT-2', status: 'failed', timestamp: '1765100101', recipient_user_id: BS,
+          errors: [{ code: 131062, title: 'BSUID recipients are not supported for this message' }] },
+      ]));
+      const st = id => testDb.prepare('SELECT status FROM messages WHERE wamid = ?').get(id).status;
+      assert.equal(st('wamid.ID-BS-OUT-1'), 'delivered', 'the wamid is the key; a missing recipient_id must not matter');
+      assert.equal(st('wamid.ID-BS-OUT-2'), 'failed', 'and a failure with no contacts block is still recorded');
+      const said = logsSince(mark);
+      assert.match(said, /delivery failed — US\.13491208655302741918/, 'the log names the user ID as it is');
+      assert.doesNotMatch(said, /\+US\./, '"+US.…" is not a phone number, and the log masker looks for +digits');
+    } finally { wipe(BS); testDb.prepare("DELETE FROM messages WHERE wamid LIKE 'wamid.ID-BS-%'").run(); }
+  });
+
+  test('BSUID: the thread keeps the username Meta sends, and a later message without one does not erase it', () => {
+    wipe(BS, SG);
+    try {
+      processEnvelope(env([{ id: 'wamid.ID-BS-U1', from_user_id: BS, timestamp: '1765100000', type: 'text', text: { body: 'hi' } }],
+        [{ user_id: BS, profile: { name: 'Marco', username: 'marco.k' } }]));
+      assert.equal(threadOf(BS).username, 'marco.k', 'the only handle an operator has for someone with no number');
+      processEnvelope(env([{ id: 'wamid.ID-BS-U2', from_user_id: BS, timestamp: '1765100010', type: 'text', text: { body: 'hello?' } }],
+        [{ user_id: BS, profile: { name: 'Marco' } }]));
+      assert.equal(threadOf(BS).username, 'marco.k', 'a payload that leaves it out is not a removal');
+      processEnvelope(env([{ id: 'wamid.ID-BS-U3', from: SG, from_user_id: BS, timestamp: '1765100020', type: 'text', text: { body: 'hey' } }],
+        [{ wa_id: SG, user_id: BS, profile: { name: 'Asha', username: 'asha.r' } }]));
+      assert.equal(threadOf(SG).username, 'asha.r', 'a phone user with a username keeps it too');
+      const t = inboxSummary({ all: true }).threads.find(x => x.waId === BS);
+      assert.equal(t.username, 'marco.k', 'the inbox list carries it to the screen');
+      assert.equal(inboxThread(BS).username, 'marco.k', 'and so does the open conversation');
+    } finally { wipe(BS, SG); }
+  });
+
+  test('BSUID: a username user with no profile name is listed as their @username, never as the raw ID', () => {
+    wipe(BS);
+    try {
+      processEnvelope(env([{ id: 'wamid.ID-BS-N1', from_user_id: BS, timestamp: '1765100000', type: 'text', text: { body: 'hi' } }],
+        [{ user_id: BS, profile: { username: 'marco.k' } }]));
+      assert.equal(inboxSummary({ all: true }).threads.find(x => x.waId === BS).name, '@marco.k');
+      testDb.prepare('UPDATE threads SET username = NULL WHERE wa_id = ?').run(BS);
+      assert.equal(inboxThread(BS).name, 'Username user', 'with neither, a plain description rather than US.1349…');
+    } finally { wipe(BS); }
+  });
+
+  testAsync('BSUID: a reply or a file to a username thread goes to "recipient", never "to"; 131062 is a sentence', async () => {
+    const before = global.fetch;
+    const sent = [];
+    let refuse = false;
+    global.fetch = async (url, opts) => {
+      if (!String(url).startsWith('https://graph.facebook.com/')) return before(url, opts);
+      sent.push(JSON.parse(opts.body));
+      if (refuse) return { ok: false, headers: new Map(), json: async () => ({ error: { code: 131062, message: '(#131062) BSUID recipients are not supported for this message' } }) };
+      return { ok: true, headers: new Map(), json: async () => ({ messages: [{ id: `wamid.ID-BS-R${sent.length}` }] }) };
+    };
+    const asset = saveUpload({ buffer: Buffer.from(`%PDF-1.7 bsuid ${Math.random()}`),
+      originalname: 'price-list.pdf', mimetype: 'application/pdf' }).asset;
+    testDb.prepare('UPDATE media_assets SET media_id = ?, media_id_at = ? WHERE id = ?').run(`mid-${asset.id}`, Date.now(), asset.id);
+    try {
+      await withCreds(async () => {
+        wipe(BS, IN);
+        openThread(BS, 'Marco');
+        openThread(IN, 'Sarah');
+        assert.equal((await sendReply(BS, 'on my way')).ok, true);
+        assert.equal(sent.at(-1).recipient, BS, 'Meta addresses a username user by their BSUID');
+        assert.equal('to' in sent.at(-1), false, 'and "to" must be absent — if both are given, "to" wins');
+        assert.equal((await sendMedia(BS, asset.id, 'list')).ok, true);
+        assert.equal(sent.at(-1).recipient, BS, 'a file goes the same way');
+        assert.equal('to' in sent.at(-1), false);
+        assert.equal((await sendReply(IN, 'hello')).ok, true);
+        assert.equal(sent.at(-1).to, IN, 'a phone thread is still addressed by "to"');
+        assert.equal('recipient' in sent.at(-1), false);
+        refuse = true;
+        const r = await sendReply(BS, 'one more');
+        assert.equal(r.ok, false);
+        assert.match(r.error, /131062/, 'the code, so the operator can search for it');
+        assert.match(r.error, /phone number/i, 'and the fix: this message cannot reach a username-only contact');
+        const m = await sendMedia(BS, asset.id, 'list');
+        assert.match(m.error, /131062/, 'the file path says the same');
+      });
+    } finally {
+      global.fetch = before;
+      wipe(BS, IN);
+      testDb.prepare("DELETE FROM messages WHERE wamid LIKE 'wamid.ID-BS-R%'").run();
+    }
+  });
+
+  test('BSUID: user_changed_user_id moves the conversation (and any opt-out) to the new ID; a replay changes nothing', () => {
+    const OLD = 'US.11111111111111111111', NEW = 'US.22222222222222222222';
+    wipe(OLD, NEW);
+    try {
+      processEnvelope(env([{ id: 'wamid.ID-SYS-1', from_user_id: OLD, timestamp: '1765100000', type: 'text', text: { body: 'hi' } }],
+        [{ user_id: OLD, profile: { name: 'Rahul', username: 'rahul.v' } }]));
+      contacts.disable(OLD, 'opt_out');
+      const change = env([sysMsg('wamid.ID-SYS-2', { from_user_id: NEW,
+        system: { type: 'user_changed_user_id', user_id: NEW, previous_user_id: OLD, body: 'User ID changed' } })]);
+      processEnvelope(change);
+      assert.equal(threadOf(OLD), undefined, 'the old ID no longer has a conversation of its own');
+      assert.equal(threadOf(NEW).name, 'Rahul', 'it is the same person, under the ID Meta will now use');
+      assert.equal(threadOf(NEW).username, 'rahul.v');
+      assert.equal(threadOf(NEW).unread, 1, 'the unread chat came with them');
+      assert.deepEqual(rowsOf(testDb, NEW), ['wamid.ID-SYS-1', 'wamid.ID-SYS-2'], 'their history and the change itself');
+      assert.equal(contacts.isDisabled(NEW), true, 'an opt-out follows the person to their new ID');
+      assert.equal(contacts.isDisabled(OLD), true, 'and is never lifted from the old one');
+      processEnvelope(change);
+      assert.equal(threadOf(OLD), undefined, 'a redelivered or replayed change does not recreate the old thread');
+      assert.equal(threadOf(NEW).unread, 1, 'nor count anything twice');
+    } finally { wipe(OLD, NEW); }
+  });
+
+  test('BSUID: user_changed_number is a visible line in the conversation — the phone thread is not silently re-keyed', () => {
+    const NEWNUM = '6598765432';
+    wipe(SG, NEWNUM);
+    try {
+      processEnvelope(env([{ id: 'wamid.ID-NUM-1', from: SG, timestamp: '1765100000', type: 'text', text: { body: 'hi' } }],
+        [{ wa_id: SG, profile: { name: 'Asha' } }]));
+      const before = threadOf(SG);
+      const mark = S.logs.length;
+      processEnvelope(env([sysMsg('wamid.ID-NUM-2', { from: SG,
+        system: { type: 'user_changed_number', wa_id: NEWNUM, body: 'Asha changed from +65 9123 4567 to +65 9876 5432' } })]));
+      assert.ok(threadOf(SG), 'the conversation stays where it was — campaigns and opt-outs still name the old number');
+      assert.equal(threadOf(NEWNUM), undefined, 'and nothing is invented under the new one');
+      const line = testDb.prepare("SELECT body FROM messages WHERE wamid = 'wamid.ID-NUM-2'").get();
+      assert.equal(line.body, `Changed their number to +${NEWNUM}`, 'the operator reads what happened, in the thread');
+      assert.equal(threadOf(SG).last_inbound_at, before.last_inbound_at,
+        'a notice from WhatsApp is not the customer writing, so it does not reopen the reply window');
+      // Written +digits so the masker finds them: the log shows both numbers masked, never in full.
+      const { maskPhones } = require('./src/lib/mask');
+      assert.ok(logsSince(mark).includes(maskPhones(`+${SG} changed their WhatsApp number to +${NEWNUM}`)),
+        'and the log says it in words, both numbers masked like every other phone in the log');
+      assert.ok(!logsSince(mark).includes(SG), 'the full number never reaches the log');
+      processEnvelope(env([sysMsg('wamid.ID-NUM-3', { from: SG,
+        system: { type: 'user_changed_number', new_wa_id: '6591112222', body: 'changed' } })]));
+      assert.equal(testDb.prepare("SELECT body FROM messages WHERE wamid = 'wamid.ID-NUM-3'").get().body,
+        'Changed their number to +6591112222', 'the older payload names the new number new_wa_id');
+    } finally { wipe(SG, NEWNUM); }
+  });
+
+  test('BSUID: user_preferences "stop" suppresses both identities as an opt-out; "resume" never re-enables', () => {
+    wipe(SG, BS, DK);
+    try {
+      const stop = prefsEnv([{ wa_id: SG, user_id: BS, detail: 'User requested to stop marketing messages',
+        category: 'marketing_messages', value: 'stop', timestamp: 1765100000 }]);
+      processEnvelope(stop);
+      assert.equal(suppressedUnder(SG)?.reason, 'opt_out', 'the phone they asked from is switched off as an opt-out');
+      assert.equal(suppressedUnder(BS)?.reason, 'opt_out', 'and so is their user ID');
+      const mark = S.logs.length;
+      processEnvelope(stop);
+      assert.equal(logsSince(mark), '', 'a replay is a no-op: nothing new to say');
+      processEnvelope(prefsEnv([{ wa_id: SG, user_id: BS, category: 'marketing_messages', value: 'resume', timestamp: 1765100100 }]));
+      assert.equal(contacts.isDisabled(SG), true, 'resuming is their wish, but turning someone back on is the operator\'s call');
+      assert.match(logsSince(mark), /re-enable.*Contacts/i, 'so the log tells the operator where to do it');
+      let threw = null;
+      try {
+        processEnvelope(prefsEnv([{ value: 'stop', category: 'marketing_messages' },
+          { user_id: 'US.33333333333333333333', value: 'stop', category: 'marketing_messages' },
+          { wa_id: DK, value: 'stop', category: 'marketing_messages' }]));
+      } catch (e) { threw = e; }
+      assert.equal(contacts.isDisabled(DK), true, 'one unreadable item does not stop the rest of the batch');
+      assert.equal(contacts.isDisabled('US.33333333333333333333'), true, 'wa_id can be missing; the user ID is enough');
+      assert.ok(threw && /1 item\(s\) failed/.test(threw.message), 'and the bad one is reported, so the envelope stays for replay');
+    } finally { wipe(SG, BS, DK, 'US.33333333333333333333'); }
+  });
+
+  testAsync('BSUID: a forward from a username user names them by name and @username, never "+US."', async () => {
+    const F = require('./src/services/forward');
+    const MIRROR2 = '919000000098';
+    const saved = { ...S.config }, gap = F.PACE.gapMs;
+    const before = global.fetch;
+    const sent = [];
+    global.fetch = async (url, opts) => {
+      if (!String(url).startsWith('https://graph.facebook.com/')) return before(url, opts);
+      sent.push(JSON.parse(opts.body));
+      return { ok: true, status: 200, json: async () => ({ messages: [{ id: `wamid.ID-FWD-${sent.length}` }] }) };
+    };
+    try {
+      wipe(BS, MIRROR2);
+      Object.assign(S.config, { forwardEnabled: true, forwardTo: MIRROR2, forwardRemindMins: 0, forwardEnabledAt: 0 });
+      F.settingsChanged(); F.PACE.gapMs = 0;
+      openThread(MIRROR2, 'Owner');
+      processEnvelope(env([{ id: 'wamid.ID-FWD-IN', from_user_id: BS, timestamp: String(Math.floor(Date.now() / 1000)),
+        type: 'text', text: { body: 'do you deliver?' } }], [{ user_id: BS, profile: { name: 'Marco', username: 'marco.k' } }]));
+      await F.kick();
+      const body = sent.map(s => s.text?.body || '').find(t => t.includes('do you deliver?'));
+      assert.ok(body, 'the forward went out');
+      assert.match(body, /^From Marco \(@marco\.k\)/, 'the mirror is told who wrote, the way WhatsApp shows them');
+      assert.doesNotMatch(body, /\+US\./, 'a user ID with a + in front reads as a broken phone number');
+    } finally {
+      global.fetch = before;
+      Object.assign(S.config, saved); F.settingsChanged(); F.PACE.gapMs = gap;
+      testDb.prepare("DELETE FROM forwards WHERE wamid = 'wamid.ID-FWD-IN'").run();
+      testDb.prepare("DELETE FROM messages WHERE wamid LIKE 'wamid.ID-FWD-%'").run();
+      wipe(BS, MIRROR2);
+    }
+  });
+
+  test('BSUID: the screens label an ID the way the server does — @username, or "username user", never "+US."', () => {
+    const src = require('fs').readFileSync(require('path').join(__dirname, 'public', 'ui.jsx'), 'utf8');
+    const block = /\/\/ <identity>\n([\s\S]*?)\/\/ <\/identity>/.exec(src);
+    assert.ok(block, 'ui.jsx keeps its identity label inside the <identity> fence this test reads');
+    const { idLabel } = new Function(`${block[1]}; return { idLabel };`)();
+    assert.equal(idLabel(SG), `+${SG}`, 'a phone is +digits');
+    assert.equal(idLabel(BS, 'marco.k'), '@marco.k');
+    assert.equal(idLabel(BS), 'username user');
+    for (const k of KEYS) assert.equal(idLabel(k).startsWith('+'), isBsuidLib(k) === false, `${k}: the same rule as lib/phone`);
+    const inbox = require('fs').readFileSync(require('path').join(__dirname, 'public', 'views', 'inbox.jsx'), 'utf8');
+    assert.doesNotMatch(inbox, /\+\{(data|p|t|m)\.waId\}/, 'the inbox renders every id through idLabel, not a bare + in front');
+  });
+
+  testAsync('BSUID: campaign lists stay phone-only — a user ID never reaches a CSV, the export or a staged run', async () => {
+    const { contacts: parsed, skipped } = parseCSV(Buffer.from('Name,Phone\nMarco,US.1234567890\nAsha,+65 9123 4567\n'));
+    assert.deepEqual(parsed.map(c => c.dialStr), [SG], 'a user ID typed into a phone column is not a phone number');
+    assert.equal(skipped.length, 1, 'and is reported as a row that could not be read, not dialled as 911234567890');
+    wipe(BS);
+    contacts.disable(BS, 'opt_out', 'Marco');
+    try {
+      await withRoutes(async api => {
+        const csv = await (await fetch(`${api}/contacts/directory/export.csv`)).text();
+        assert.doesNotMatch(csv, /US\.1349/, 'the re-uploadable list holds phone numbers only');
+      }, 'contacts');
+      assert.equal(contacts.isDisabled(BS), true, 'while the opt-out itself is kept');
+      assert.ok(!contacts.list({ phonesOnly: true }).some(r => r.phone === BS), 'and "run it again on the server list" stages phones only');
+      assert.ok(contacts.list().some(r => r.phone === BS), 'the directory itself still shows them');
+    } finally { wipe(BS); }
+  });
+
+  // ── B10: phone cells as Excel writes them ─────────────────────────────────
+  test('B10: a phone cell Excel wrote as 9000000001.0 is the number, not 90000000010, and the fix-up is counted', () => {
+    const r = parseCSV(Buffer.from('Name,Phone\nAsha,9000000001.0\nRahul,919000000002.00\nSarah,919000000003\n'));
+    const dialled = r.contacts.map(c => c.dialStr);
+    assert.deepEqual(dialled, ['919000000001', '919000000002', '919000000003'],
+      'the ".0" is a number format, not a digit — read as one it dials 90000000010, a stranger');
+    assert.ok(!dialled.includes('90000000010'));
+    assert.equal(r.excelDecimal, 2, 'every cell that had its ".0" dropped is counted, so the report can say so');
+    assert.equal(r.guessedCountry, 1, 'and the bare 10 digits underneath are still the India guess, counted as one');
+    assert.equal(normalizePhone('9000000001.0'), '919000000001', 'a typed number with the same artefact reads the same');
+    assert.equal(normalizePhone('06.12.34.56.00'), normalizePhone('0612345600'),
+      'a dotted number is untouched: only a run of digits followed by .0 is Excel\'s decimal');
+  });
+
+  test('B10: scientific notation is refused with the fix, never dialled', () => {
+    const r = parseCSV(Buffer.from('Name,Phone\nMarco,9.19E+11\nSarah,9.19000000001E+11\nRahul,"9,19E+11"\nAsha,9000000001\n'));
+    assert.deepEqual(r.contacts.map(c => c.dialStr), ['919000000001'],
+      '9.19000000001E+11 read as digits is 91900000000111 — a fourteen-digit number nobody owns');
+    assert.equal(r.sciNotation, 3);
+    assert.equal(r.skipped.length, 3);
+    for (const s of r.skipped) {
+      assert.match(s.reason, /E\+11/, 'the reason quotes what Excel wrote, so the operator can find the cell');
+      assert.match(s.reason, /Text/, 'and names the fix: format the column as Text');
+    }
+    for (const x of ['9.19E+11', '9.19000000001E+11', '9,19E+11', '9.19e11']) {
+      assert.equal(normalizePhone(x), null, `${x}: lost digits cannot be guessed back`);
+    }
+  });
+
+  testAsync('B10: the upload report says how many ".0" cells were fixed and how many Excel numbers were refused', async () => {
+    const savedPhase = S.phase;
+    S.phase = 'idle';
+    const post = async (api, body) => {
+      const form = new FormData();
+      form.append('csv', new Blob([Buffer.from(body)], { type: 'text/csv' }), 'list.csv');
+      return (await fetch(`${api}/upload-csv`, { method: 'POST', body: form })).json();
+    };
+    try {
+      await withRoutes(async api => {
+        const before = S.logs.length;
+        const res = await post(api, 'Name,Phone\nAsha,919000000101.0\nMarco,9.19000000102E+11\n');
+        assert.equal(res.ok, true, res.error);
+        assert.equal(res.excelDecimal, 1, 'on the response, where the upload screen reads it');
+        assert.equal(res.sciNotation, 1);
+        const said = S.logs.slice(before).filter(l => l.level === 'warn').map(l => l.msg).join('\n');
+        assert.match(said, /1 number.*"\.0"/, 'the fix-up is said out loud');
+        assert.match(said, /scientific notation.*Text/i, 'and the refusal names the fix');
+
+        const all = await post(api, 'Name,Phone\nMarco,9.19E+11\n');
+        assert.equal(all.ok, false);
+        assert.match(all.error, /Text/, 'a file Excel ruined entirely is refused with the fix, not "check your headers"');
+      }, 'contacts');
+    } finally { S.phase = savedPhase; }
+  });
+
+  // ── B5: a quote inside an unquoted field ───────────────────────────────────
+  test('B5: an inch mark in a note is a character, not the start of a quoted field that swallows the rest of the file', () => {
+    const file = 'Name,Phone,Notes\n'
+      + 'Asha,919000000201,regular\n'
+      + 'Rahul,919000000202,wants 4" pipes\n'
+      + 'Marco,919000000203,\n'
+      + 'Sarah,919000000204,call after 5\n'
+      + 'Asha K,919000000205,\n'
+      + 'Rahul M,919000000206,bulk order\n';
+    const r = parseCSV(Buffer.from(file));
+    assert.equal(r.contacts.length, 6, 'six rows are six contacts — the old tokenizer read 4" as an opening quote and made them two');
+    assert.equal(r.skipped.length, 0);
+    assert.equal(r.contacts[1].fields.Notes, 'wants 4" pipes', 'the inch mark is kept as written');
+    assert.deepEqual(r.contacts.map(c => c.name), ['Asha', 'Rahul', 'Marco', 'Sarah', 'Asha K', 'Rahul M']);
+  });
+
+  test('B5: a quote that starts a field still quotes it — commas, newlines and doubled quotes inside', () => {
+    const r = parseCSV(Buffer.from('Name,Phone,Notes\n"Rao, Asha",919000000211,"line one\nline two, with ""quotes"""\n'
+      + 'Sarah "Sal" Lee,919000000212, "padded, quoted"\n'));
+    assert.deepEqual(r.contacts.map(c => [c.name, c.fields.Notes]), [
+      ['Rao, Asha', 'line one\nline two, with "quotes"'],
+      ['Sarah "Sal" Lee', 'padded, quoted'],
+    ], 'RFC 4180 quoting is unchanged where the quote opens the field, after spaces too; a quote mid-name is literal');
+  });
+
+  // ── B17: searching for a person by the number as people write it ──────────
+  testAsync('B17: inbox people search finds a number typed with +, spaces or dashes, and a username typed with @', async () => {
+    wipe(SG, BS);
+    openThread(SG, 'Asha');
+    testDb.prepare("INSERT INTO threads (wa_id, name, unread, last_inbound_at, last_at, username) VALUES (?, ?, 0, ?, ?, 'marco.k')")
+      .run(BS, BS, Date.now(), Date.now());
+    try {
+      const inbox = require('./src/services/inbox');
+      for (const q of ['+65 9123 4567', '+6591234567', '+65-9123-4567', '9123 4567', '6591234567']) {
+        assert.ok(inbox.search(q).people.some(p => p.waId === SG), `"${q}" finds +${SG} — the + was searched as a literal character before`);
+      }
+      assert.ok(inbox.search('@marco.k').people.some(p => p.waId === BS && p.username === 'marco.k'),
+        'a username user is found by the handle the screen shows for them');
+      assert.ok(!inbox.search('+44 20').people.some(p => p.waId === SG), 'digits still have to match');
+      await withRoutes(async api => {
+        const r = await call(`${api}/inbox/search?q=${encodeURIComponent('+65 9123 4567')}`);
+        assert.ok(r.body.people.some(p => p.waId === SG), 'and through the route the inbox calls');
+      }, 'inbox');
+      contacts.disable(SG, 'manual', 'Asha');
+      assert.ok(contacts.page({ q: '+65 9123-4567' }).rows.some(r => r.phone === SG),
+        'the Contacts directory search reads a typed number the same way');
+    } finally { wipe(SG, BS); }
+  });
+
+  // ── B13: an opt-out is never downgraded ────────────────────────────────────
+  test('B13: a later manual or failed_hard switch-off never overwrites an opt-out, or its date', () => {
+    wipe(SG);
+    try {
+      assert.equal(contacts.disable(SG, 'opt_out', 'Asha'), true);
+      const at = testDb.prepare('SELECT at FROM suppressed WHERE phone = ?').get(SG).at;
+      for (const why of ['manual', 'failed_hard']) {
+        assert.equal(contacts.disable(SG, why), false, `${why}: they are already off, for the stronger reason`);
+        assert.equal(contacts.getRow(SG).disabled_reason, 'opt_out', `${why} must not turn "they asked us to stop" into "we switched them off"`);
+        assert.deepEqual({ ...testDb.prepare('SELECT reason, at FROM suppressed WHERE phone = ?').get(SG) }, { reason: 'opt_out', at },
+          'the suppression record keeps the reason and the day they asked — it is the proof');
+      }
+      contacts.remove(SG);
+      contacts.disable(SG, 'manual');
+      assert.equal(contacts.getRow(SG).disabled_reason, 'opt_out', 'a deleted contact disabled again by hand is still an opt-out');
+      assert.equal(contacts.getRow(SG).disabled_at, at, 'dated by the opt-out itself');
+    } finally { wipe(SG); }
+    wipe(DK);
+    try {
+      contacts.disable(DK, 'failed_hard');
+      assert.equal(contacts.disable(DK, 'opt_out'), true, 'an opt-out still overrides a weaker reason');
+      assert.equal(contacts.getRow(DK).disabled_reason, 'opt_out');
+      assert.equal(suppressedUnder(DK).reason, 'opt_out');
+    } finally { wipe(DK); }
+  });
+
+  // ── B12: the opt-out proof comes from the suppression record ───────────────
+  testAsync('B12: the disabled-list download includes opted-out people whose contact row was deleted', async () => {
+    wipe(SG, DK, IN);
+    try {
+      contacts.disable(SG, 'opt_out', 'Asha');
+      contacts.remove(SG);                       // deleted; the suppression outlives it
+      contacts.disable(DK, 'manual', 'Rahul');
+      testDb.prepare("INSERT INTO contacts (phone, name, first_seen, enabled, disabled_reason, disabled_at) VALUES (?, 'Sarah', 1, 0, 'manual', 1)").run(IN);
+      await withRoutes(async api => {
+        const rows = await (await fetch(`${api}/contacts/directory/download`)).json();
+        const sg = rows.find(r => r.phone === SG);
+        assert.ok(sg, 'an opt-out is proof of consent withdrawn; deleting the contact must not delete it from the record');
+        assert.equal(sg.reason, 'opt_out');
+        assert.equal(sg.contactDeleted, true, 'and the file says the contact row is gone, so nobody hunts for it');
+        assert.ok(sg.disabledAt, 'dated');
+        assert.equal(rows.find(r => r.phone === DK)?.contactDeleted, false);
+        assert.ok(rows.some(r => r.phone === IN), 'a contact switched off before the suppression table existed is still listed');
+        assert.equal(rows.filter(r => r.phone === SG).length, 1, 'each person once');
+      }, 'contacts');
+    } finally { wipe(SG, DK, IN); }
+  });
+}
 
 console.log('\nreply');
 const stubGraph = (impl) => {

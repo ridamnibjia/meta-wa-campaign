@@ -22,6 +22,7 @@ const { createLink, dropLink } = require('./links');
 const { serviceHistory } = require('./servicecount');
 const { effectiveRisk, bareMime } = require('../lib/filerisk');
 const { istDateTime } = require('../lib/schedule');
+const { whoLabel } = require('../lib/phone');
 
 // Meta allows roughly one message every six seconds from one business number
 // to ONE recipient (131056, the pair rate limit), with short bursts tolerated
@@ -119,12 +120,12 @@ const rependCharged = db.prepare(`UPDATE forwards SET sent_at = NULL, sent_wamid
   attempts = attempts + 1, next_try_at = ${BACKOFF_CASE} WHERE sent_wamid = ?`);
 // A capped row is settled, not sent: walk idx_forwards_sent_at newest first to the last real send.
 const lastSentQ     = db.prepare('SELECT sent_at AS at FROM forwards WHERE sent_at IS NOT NULL AND capped_at IS NULL ORDER BY sent_at DESC LIMIT 1');
-const gaveUpSinceQ  = db.prepare(`SELECT f.gave_up_at AS at, f.error, m.wa_id AS waId, m.at AS writtenAt, t.name
+const gaveUpSinceQ  = db.prepare(`SELECT f.gave_up_at AS at, f.error, m.wa_id AS waId, m.at AS writtenAt, t.name, t.username
   FROM forwards f LEFT JOIN messages m ON m.wamid = f.wamid LEFT JOIN threads t ON t.wa_id = m.wa_id
   WHERE f.gave_up_at >= ? ORDER BY f.gave_up_at DESC LIMIT 20`);
 const headErrorQ    = db.prepare(`SELECT error FROM forwards
   WHERE sent_at IS NULL AND gave_up_at IS NULL AND error IS NOT NULL ORDER BY queued_at, rowid LIMIT 1`);
-const getThread     = db.prepare('SELECT name, last_inbound_at FROM threads WHERE wa_id = ?');
+const getThread     = db.prepare('SELECT name, username, last_inbound_at FROM threads WHERE wa_id = ?');
 const getMessage    = db.prepare("SELECT wa_id, type, body, raw, at FROM messages WHERE wamid = ? AND dir = 'in'");
 const sentAtQ       = db.prepare('SELECT at FROM messages WHERE wamid = ?');
 const claimReminder = db.prepare('INSERT OR IGNORE INTO forward_reminders (window_start, sent_at) VALUES (?, ?)');
@@ -288,7 +289,7 @@ const sendText = (body, record = body) =>
 
 function senderOf(waId) {
   const t = getThread.get(waId);
-  return t?.name && t.name !== waId ? `${t.name} (+${waId})` : `+${waId}`;
+  return whoLabel(waId, t?.name, t?.username);
 }
 
 // The time it was WRITTEN, not forwarded: a held message can arrive hours
