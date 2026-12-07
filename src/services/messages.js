@@ -1033,6 +1033,18 @@ const recordRecipientSent = (runId, phone, wamid) =>
 const recordRecipientSkipped = (runId, phone, reason, errorCode = null) =>
   markSkipped.run(reason, errorCode, Date.now(), runId, phone);
 
+// Rows still owed a send (untried, or on the ladder) whose contact is now switched off, closed together; error_code is kept.
+const pendingPhonesQ = db.prepare(`SELECT phone FROM run_recipients
+   WHERE run_id = ? AND wamid IS NULL AND (skipped_reason IS NULL OR skipped_reason = 'retry')`);
+const markDisabledQ = db.prepare(`UPDATE run_recipients SET skipped_reason = 'disabled', attempted_at = ?, retry_after = NULL
+   WHERE run_id = ? AND phone = ? AND wamid IS NULL AND (skipped_reason IS NULL OR skipped_reason = 'retry')`);
+function skipDisabledPending(runId, isDisabled) {
+  if (runId == null) return [];
+  const phones = pendingPhonesQ.all(runId).map(r => r.phone).filter(isDisabled);
+  if (phones.length) tx(() => { const at = Date.now(); for (const ph of phones) markDisabledQ.run(at, runId, ph); });
+  return phones;
+}
+
 // Puts a contact back in the queue at a stated time instead of dropping them.
 // errorCode three times: error_code, then the two LADDER_SET terms.
 // True when the row was parked; false when a Stop had already closed it.
@@ -1412,7 +1424,7 @@ module.exports = {
   recordEnvelope, markEnvelopeProcessed, unprocessedWebhookCount,
   startRun, restampRun, runTemplate, runParams, setRunParams, filesForRun, recordOutbound,
   callbackTag, claimHeldFor, tx, recordCampaignSend,
-  buildRun, nextPending, recordRecipientSent, recordRecipientSkipped,
+  buildRun, nextPending, recordRecipientSent, recordRecipientSkipped, skipDisabledPending,
   recordRecipientRetry, recordRecipientStopped, requeueFailedRecipient, recipientFor, runExists,
   discardUnstartedRun, runWalked, closeOutRun, runStopped,
   nextRetryForRun, finishEstimate, runLabelOf, lastRunSummary, sentSince, slotFreesAt, SLOT_FREES_SQL, sendingDays, strandedWork,

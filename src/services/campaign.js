@@ -11,7 +11,7 @@ const { recordOutbound, funnelForRun, startRun, buildRun, nextPending,
         requeueFailedRecipient, recipientFor, runExists, discardUnstartedRun, runStopped,
         nextRetryForRun, progressForRun, senderThrottleUntil, slotFreesAt,
         finishEstimate, runLabelOf, runParams, setRunParams, callbackTag, claimHeldFor,
-        testSendsSince, recordCampaignSend } = require('./messages');
+        testSendsSince, recordCampaignSend, skipDisabledPending } = require('./messages');
 const { paramsFor, extraComponents, renderBody } = require('./templates');
 const { explainError, skipDisposition, haltsCampaign, disableReasonFor, requestNeverSent, retryAfterMs,
         BREAKER_RUN, tripsBreaker, META_ERRORS,
@@ -730,7 +730,20 @@ function startLoop() {
   });
 }
 
+// Everyone on the run switched off since it was staged, skipped in one transaction and one log line.
+// Walked one at a time, each cost a progress query, a save and a broadcast with no await: 5,000 froze the process for 151 s.
+function sweepDisabled(runId) {
+  const off = skipDisabledPending(runId, isDisabled);
+  if (!off.length) return 0;
+  const named = off.slice(0, 3).map(ph => `+${ph} (${getRow(ph)?.disabled_reason || 'disabled'})`).join(', ');
+  log('warn', `Skipped ${off.length} contact${off.length === 1 ? '' : 's'} switched off since the list was staged — ${named}`
+    + `${off.length > 3 ? ` and ${off.length - 3} more` : ''}. Nothing was sent to them.`);
+  saveCampaign(); broadcast();
+  return off.length;
+}
+
 async function campaignLoop() {
+  sweepDisabled(S.currentRunId);   // Start, Resume and a boot-resume all come through here
   log('info', `Campaign started — ${progressForRun(S.currentRunId).pending} contacts queued`);
   // Which contact the rate-limit branch is currently sleeping off, and how many
   // times in a row it has done so. Loop-local rather than on S: it is about this
@@ -869,6 +882,15 @@ async function campaignLoop() {
     // messaged twice on a resume. The run this message belongs to was decided
     // when nextPending returned it.
     const runId = S.currentRunId;
+    // Re-checked here, not only at run build: a customer can tap "Stop
+    // promotions" while the run this row belongs to is halfway through it.
+    // Swept with everyone else switched off since, then a yield: this branch sends nothing, so it never awaited anything.
+    if (isDisabled(contact.dialStr)) {
+      // The row by itself if the sweep somehow missed it, or nextPending would hand it back forever.
+      if (!sweepDisabled(runId)) recordRecipientSkipped(runId, contact.dialStr, 'disabled', c.error_code ?? null);
+      await sleep(0);
+      continue;   // no delay: nothing was sent
+    }
     const p = progressForRun(runId);
     // Contacts attempted, this one included. `p.attempted` already counts a row
     // the ladder put back, so a contact on their second go must not be added a
@@ -877,23 +899,6 @@ async function campaignLoop() {
     // This is why the index cannot pass the total, and why it never counts down.
     const n = `[${p.attempted + (c.skipped_reason ? 0 : 1)}/${p.total}]`;
 
-    // Re-checked here, not only at run build: a customer can tap "Stop
-    // promotions" while the run this row belongs to is halfway through it.
-    if (isDisabled(contact.dialStr)) {
-      // The reason is worth saying out loud: "opted out" and "Meta says this
-      // number is undeliverable" are the same skip to the loop and completely
-      // different problems to the operator.
-      const why = getRow(contact.dialStr)?.disabled_reason || 'disabled';
-      // c.error_code, not null: a contact parked on the retry ladder and then
-      // disabled mid-run was really attempted — nulling the code here made the
-      // skip report claim "nothing was attempted" about someone this run
-      // messaged. NULL for a fresh row, so this is a no-op on the common path.
-      recordRecipientSkipped(runId, contact.dialStr, 'disabled', c.error_code ?? null);
-      log('warn', `${n} skipped — ${who(contact)} is disabled (${why})`);
-      saveCampaign();
-      broadcast();
-      continue;   // no delay: nothing was sent
-    }
     // ── Quiet hours, asked of the clock rather than of the deadline ───────────
     // scheduleRetry defers the retry_after it WRITES, and that is right, but a
     // deadline is a promise about when a contact becomes sendable — not about

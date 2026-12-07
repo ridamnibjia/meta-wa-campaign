@@ -11484,6 +11484,57 @@ console.log('\nsend pipeline — params, ambiguous sends, account faults, test s
       });
     });
   });
+
+  // ── A10: contacts switched off after staging are skipped in bulk ─────────────
+  const offPhones = (from, n) => Array.from({ length: n }, (_, i) => `9190000${from + i}`);
+  const forgetOff = phones => {
+    const del = [M.db.prepare('DELETE FROM contacts WHERE phone = ?'), M.db.prepare('DELETE FROM suppressed WHERE phone = ?')];
+    for (const ph of phones) for (const q of del) q.run(ph);
+  };
+
+  testAsync('contacts switched off after staging are skipped in one sweep when the campaign starts', async () => {
+    const off = offPhones(46001, 400);
+    let atFirstSend = null;
+    try {
+      await withLoop(async u => {
+        if (String(u).endsWith('/messages')) {
+          atFirstSend ??= M.db.prepare("SELECT count(*) AS n FROM run_recipients WHERE run_id = ? AND skipped_reason = 'disabled'").get(M.S.currentRunId).n;
+          return graphOk(`wamid.a10.start.${Math.random()}`);
+        }
+        return { ok: true, headers: new Map(), json: async () => ({}) };
+      }, async h => {
+        const run = h.stage([{ dialStr: '919000045999', name: 'Asha' }, ...off.map(dialStr => ({ dialStr, name: 'Rahul' }))], 'a10-start');
+        for (const ph of off) M.contacts.disable(ph, 'opt_out');
+        h.M.S.currentRunId = run;
+        h.start();
+        assert.ok(await h.until(() => atFirstSend !== null && h.M.S.phase === 'done', 10000));
+        assert.equal(atFirstSend, 400, 'the switched-off rows were closed before the first send, not walked one at a time');
+        assert.equal(h.row(run, off[399]).skipped_reason, 'disabled');
+      });
+    } finally { forgetOff(off); }
+  });
+
+  testAsync('contacts switched off mid-run are swept together the first time the loop meets one, in one log line', async () => {
+    const off = offPhones(46501, 300);
+    try {
+      await withLoop(async u => {
+        if (String(u).endsWith('/messages')) {
+          if (!M.contacts.isDisabled(off[0])) for (const ph of off) M.contacts.disable(ph, 'opt_out');
+          return graphOk(`wamid.a10.mid.${Math.random()}`);
+        }
+        return { ok: true, headers: new Map(), json: async () => ({}) };
+      }, async h => {
+        const run = h.stage([{ dialStr: '919000045998', name: 'Marco' }, ...off.map(dialStr => ({ dialStr, name: 'Sarah' }))], 'a10-mid');
+        h.M.S.currentRunId = run;
+        h.M.S.logs = [];   // what /start does; the log is capped at 500, so a full one cannot be sliced from its end
+        h.start();
+        assert.ok(await h.until(() => h.M.S.phase === 'done', 10000));
+        const lines = h.M.S.logs.filter(l => /disabled|switched off/i.test(l.msg));
+        assert.ok(lines.length <= 2, `one sweep, not ${lines.length} per-contact lines (each also cost a progress query, a save and a broadcast, with no yield)`);
+        assert.ok(off.every(ph => h.row(run, ph).skipped_reason === 'disabled'));
+      });
+    } finally { forgetOff(off); }
+  });
 }
 
 // ── Campaign retries: honest status, real dates, final Stop ────────────────────
