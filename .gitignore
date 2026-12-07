@@ -6,6 +6,8 @@ node_modules
 # bare `.env` rule does not match those — one `git add -A` on a box that has
 # them is a token in a public repo.
 .env*
+# The one exception: names and blank values only, so a new business's setup has every setting in one place.
+!.env.example
 *.log
 .DS_Store
 Thumbs.db
