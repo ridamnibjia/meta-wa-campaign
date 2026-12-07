@@ -1,6 +1,7 @@
 'use strict';
 // Who did what (owner decision 2026-12): the actor is a login session — device + IP — until named logins exist.
 const { db } = require('../lib/db');
+const { maskPhones } = require('../lib/mask');
 
 const KEEP_MS = 365 * 24 * 60 * 60 * 1000;
 const PRUNE_EVERY = 500;
@@ -13,28 +14,47 @@ const prune  = db.prepare('DELETE FROM audit_log WHERE at < ?');
 const page   = db.prepare('SELECT * FROM audit_log WHERE id < ? ORDER BY id DESC LIMIT ?');
 let sincePrune = 0;
 
-// Secrets never reach the table; long values are cut so one paste cannot bloat it.
-function redact(value, depth = 0) {
+// Free text is already in the messages table; a year-long trail needs only its size.
+const FREE_TEXT = /^(text|body|caption|note|message|bodyText|header|footer|example)$/i;
+
+// Secrets never reach the table, numbers are masked like the log, and one paste cannot bloat a row.
+function redact(value, depth = 0, key = '') {
   if (value == null || typeof value === 'number' || typeof value === 'boolean') return value;
-  if (typeof value === 'string') return value.length > 120 ? `${value.slice(0, 117)}…` : value;
+  if (typeof value === 'string') {
+    if (FREE_TEXT.test(key)) return `[${value.length} characters]`;
+    const m = maskPhones(value);
+    return m.length > 120 ? `${m.slice(0, 117)}…` : m;
+  }
   if (depth > 2) return '…';
-  if (Array.isArray(value)) return value.slice(0, 10).map(v => redact(v, depth + 1));
+  if (Array.isArray(value)) {
+    const head = value.slice(0, 5).map(v => redact(v, depth + 1));
+    return value.length > 5 ? [...head, `…and ${value.length - 5} more (${value.length} in all)`] : head;
+  }
   const out = {};
-  for (const [k, v] of Object.entries(value).slice(0, 30)) out[k] = SECRET_KEY.test(k) ? '[redacted]' : redact(v, depth + 1);
+  for (const [k, v] of Object.entries(value).slice(0, 30)) out[k] = SECRET_KEY.test(k) ? '[redacted]' : redact(v, depth + 1, k);
   return out;
 }
 
+// Cut as a JSON value, never mid-string, so every stored row parses.
+function serialise(detail) {
+  if (detail == null) return null;
+  const text = JSON.stringify(redact(detail));
+  return text.length <= MAX_DETAIL ? text : JSON.stringify({ truncated: true, preview: text.slice(0, MAX_DETAIL - 40) });
+}
+
 function record({ actor = {}, action, target = null, status = null, detail = null, at = Date.now() }) {
-  const text = detail == null ? null : JSON.stringify(redact(detail)).slice(0, MAX_DETAIL);
-  insert.run(at, actor.label ?? null, actor.ip ?? null, actor.device ?? null, String(action), target, status, text);
+  insert.run(at, actor.label ?? null, actor.ip ?? null, actor.device ?? null, String(action),
+             target == null ? null : maskPhones(target), status, serialise(detail));
   if (++sincePrune >= PRUNE_EVERY) { sincePrune = 0; prune.run(at - KEEP_MS); }
 }
+
+const parseDetail = text => { try { return JSON.parse(text); } catch { return { raw: String(text) }; } };
 
 // Newest first, keyset-paged on id so a busy log never skips or repeats a row.
 function list({ before = Number.MAX_SAFE_INTEGER, limit = 100 } = {}) {
   const n = Math.min(Math.max(Number(limit) || 100, 1), 500);
   return page.all(Number(before) || Number.MAX_SAFE_INTEGER, n)
-    .map(r => ({ ...r, detail: r.detail ? JSON.parse(r.detail) : null }));
+    .map(r => ({ ...r, detail: r.detail ? parseDetail(r.detail) : null }));
 }
 
 // Plain words for the screen; an unknown route still shows its method and path.

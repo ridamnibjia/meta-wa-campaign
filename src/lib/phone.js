@@ -300,18 +300,10 @@ function parseCSV(buffer) {
   return { contacts, skipped, duplicates, headers: hdr, guessedPhone, guessedCountry, shortPlus };
 }
 
-// One CSV field on the way OUT, for the directory export. The name column is a
-// trust boundary — a WhatsApp profile name arrives over the webhook unsanitised
-// and can be anything a customer types — so two defences run before the
-// ordinary RFC 4180 quoting:
-//   · control characters (incl. CR/LF) become spaces: a newline in a name
-//     would otherwise turn one exported row into two on the way back in;
-//   · a leading = + - or @ gets Excel's apostrophe defusal — quoting alone does
-//     not stop Excel evaluating '=HYPERLINK(...)' typed as a profile name and
-//     exported onto the operator's machine.
+// A profile name is customer-typed: control chars become spaces, and a formula lead (even after spaces) gets an apostrophe.
 function csvField(v) {
   const clean = String(v).replace(/[\u0000-\u001f]/g, ' ');
-  const safe  = /^[=+\-@]/.test(clean) ? `'${clean}` : clean;
+  const safe  = /^\s*[=+\-@]/.test(clean) && !/^[+-]?\d+(\.\d+)?$/.test(clean) ? `'${clean}` : clean;
   return /[",]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }
 

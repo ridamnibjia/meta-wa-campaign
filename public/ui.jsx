@@ -417,6 +417,15 @@ const FunnelContact = ({ r, live, stop }) => (
   </div>
 );
 
+// <csv-cell>
+// Names and Meta's explanations are not ours: a leading = + - @ (even after whitespace) would run in Excel (C5).
+function csvCell(v) {
+  const clean = String(v ?? '').replace(/[\u0000-\u001f]/g, ' ');
+  const safe = /^\s*[=+\-@]/.test(clean) && !/^[+-]?\d+(\.\d+)?$/.test(clean) ? `'${clean}` : clean;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
+// </csv-cell>
+
 // The numbers on this card are clickable when the caller supplies the contact
 // rows — which History does and the live Dashboard does not, because the state
 // broadcast fires on every message and must not carry the whole list with it.
@@ -467,7 +476,7 @@ function Funnel({ funnel, recipients, title, live = true, stop = null }) {
   //
   // Attempts is `attempts + 1` for the same reason the row on screen says so —
   // the column counts retries, and a contact tried once has had zero.
-  const esc = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const esc = csvCell;
   const row = (r, bucket) => [
     r.name, '+' + r.phone, FUNNEL_LABEL[bucket] || bucket,
     r.wasRead ? 'yes' : '', r.code ?? '', triesFor(r), r.explanation ?? '',

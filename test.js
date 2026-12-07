@@ -6760,6 +6760,82 @@ test('the login limiter keys IPv6 callers by /64, and APP_PASSWORD strength is c
   assert.equal(authm.passwordWeakness('tidy-lantern-orbit-mango'), null);
 });
 
+console.log('\nCSV formula defusal (C5)');
+
+test('C5: an exported cell that a spreadsheet would run as a formula is defused, server and browser alike', () => {
+  const { csvField } = require('./server');
+  // A profile name arrives unsanitised over the webhook; leading whitespace must not smuggle the = past the check.
+  for (const evil of ['=HYPERLINK("http://x","y")', ' =1+1', '\t=1', '+SUM(1)', '-2+3', '@SUM(A1)'])
+    assert.ok(/^"?'/.test(csvField(evil)), `server export must defuse ${JSON.stringify(evil)} — got ${csvField(evil)}`);
+  assert.equal(csvField('Asha'), 'Asha', 'an ordinary name is written as it is');
+
+  const src = fsx.readFileSync(pathx.join(__dirname, 'public', 'ui.jsx'), 'utf8');
+  const block = /\/\/ <csv-cell>\n([\s\S]*?)\/\/ <\/csv-cell>/.exec(src);
+  assert.ok(block, 'ui.jsx keeps csvCell inside the <csv-cell> fence this test reads');
+  const csvCell = new Function(`${block[1]}; return csvCell;`)();
+  for (const evil of ['=HYPERLINK("http://x","y")', ' =1+1', '\t=1', '+SUM(1)', '-2+3', '@SUM(A1)', '\r=1'])
+    assert.ok(csvCell(evil).startsWith(`"'`), `campaign report must defuse ${JSON.stringify(evil)} — got ${csvCell(evil)}`);
+  assert.equal(csvCell('+919000000001'), '"+919000000001"', 'a phone number is data, not a formula, and keeps its +');
+  assert.equal(csvCell('Rahul "R" Shah'), '"Rahul ""R"" Shah"', 'RFC 4180 quoting still applies');
+  assert.ok(!/[\r\n]/.test(csvCell('Asha\nRahul')), 'a newline in a name must not split one contact into two rows');
+  assert.equal(csvCell(null), '""', 'an empty cell stays empty');
+  assert.equal(csvCell(3), '"3"', 'a count is written as it is');
+});
+
+console.log('\nsecurity review follow-ups (masking, audit detail)');
+
+test('masking: separators in any number or arrangement cannot carry seven dialable digits past the masker', () => {
+  const { maskPhones } = require('./src/lib/mask');
+  const leaks = (input) => {
+    const want = input.replace(/\D/g, '');
+    const got = maskPhones(input).replace(/[^\d]/g, '');
+    for (let i = 0; i + 7 <= want.length; i++) if (got.includes(want.slice(i, i + 7))) return true;
+    return false;
+  };
+  for (const input of ['+91 - 90000 00123', '+ 91 90000 00123', '+91  90000--00123', '90000 00123', '98765-43210',
+                       '(987) 654-3210', 'call 91 90000 00123 now'])
+    assert.ok(!leaks(input), `"${input}" must not leave seven of its digits readable — got "${maskPhones(input)}"`);
+  // What the log needs to stay useful: addresses, timestamps and the ids an operator copies into .env.
+  for (const keep of ['failed login from 192.168.100.200', '2026-12-07T18:01:00.000Z', '2026-12-07 23:31', 'WABA ID resolved: 102938475610293',
+                      'webhook for another phone number ignored (account 102938475610293)'])
+    assert.equal(maskPhones(keep), keep, `"${keep}" carries no customer number and must stay readable`);
+  assert.ok(leaks('x') === false && !maskPhones('wa id 919000000123').includes('919000000123'),
+    'a bare "id" label is not an exemption: "wa id <number>" is a customer');
+});
+
+test('audit detail: always valid JSON, customer numbers masked, free text and bulk lists summarised', () => {
+  const audit = require('./src/services/audit');
+  const { db } = require('./src/lib/db');
+  const before = db.prepare('SELECT max(id) AS m FROM audit_log').get().m || 0;
+  try {
+    audit.record({ actor: { label: 'S-test01', ip: '127.0.0.1', device: 'test' }, action: 'Replied to a customer',
+      target: '/inbox/919000000123/reply', status: 200,
+      detail: { input: { text: 'Hello Asha, your order 919000000555 is ready'.repeat(20),
+                         numbers: Array.from({ length: 50 }, (_, i) => `9190000${String(i).padStart(5, '0')}`),
+                         forwardTo: '919000000777', note: 'x'.repeat(5000), a: 'y'.repeat(119), b: 'z'.repeat(119),
+                         c: 'w'.repeat(119), d: 'v'.repeat(119), e: 'u'.repeat(119), f: 't'.repeat(119) } } });
+    const rows = audit.list({ limit: 5 }).filter(r => r.id > before);
+    assert.equal(rows.length, 1, 'the entry was written');
+    const r = rows[0];
+    assert.equal(typeof r.detail, 'object', 'an oversized detail is still parseable — the Activity list must not throw');
+    const raw = JSON.stringify(r.detail) + r.target;
+    for (const n of ['919000000123', '919000000555', '919000000777', '919000000001'])
+      assert.ok(!raw.includes(n), `${n} must not sit in the audit trail in full for a year`);
+    assert.equal(r.detail.truncated, true, 'an oversized detail says it was cut');
+    audit.record({ actor: {}, action: 'small', detail: { input: { text: 'Hi Asha', numbers: Array.from({ length: 50 }, (_, i) => i) } } });
+    const small = audit.list({ limit: 5 }).find(x => x.action === 'small').detail.input;
+    assert.equal(small.text, '[7 characters]', 'message text is summarised: the messages table already holds it');
+    assert.equal(small.numbers.length, 6, 'a bulk list keeps five examples and a count');
+    assert.match(small.numbers[5], /50 in all/, 'the count says how many there were');
+    // A broken row (written before this fix) must not take the whole list down.
+    db.prepare(`INSERT INTO audit_log (at, action, detail) VALUES (?, 'legacy', '{"cut off')`).run(Date.now());
+    const again = audit.list({ limit: 5 }).find(x => x.action === 'legacy');
+    assert.ok(again && again.detail && typeof again.detail === 'object', 'an unparseable stored detail is returned as raw text, not thrown');
+  } finally {
+    db.prepare('DELETE FROM audit_log WHERE id > ?').run(before);
+  }
+});
+
 console.log('\nsecurity headers');
 testAsync('the SPA shell and an API response both carry the baseline hardening headers', async () => {
   const s = http.createServer(app);
