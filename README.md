@@ -1012,6 +1012,11 @@ anything.
      ladder steps back a rung the moment the rating slips, instead of whenever
      someone next opens the dashboard, which matters on a campaign whose retries
      run for days
+   - `business_capability_update` — your messaging limit changed. Since October
+     2025 the limit belongs to the business portfolio and is shared by every
+     number in it (250 → 2,000 → 10,000 → 100,000 → unlimited)
+   - `user_preferences` — a customer turned marketing messages off (or back on)
+     inside WhatsApp itself, without ever writing to you
 
 Step 6 is the one people miss. Without `message_template_status_update`, the app
 falls back to polling Meta every 15 seconds for template status, which works but
@@ -1142,7 +1147,7 @@ it pushed out then cascaded past midnight.
 
 **Meta API call (one send):**
 ```
-POST https://graph.facebook.com/v23.0/{PHONE_NUMBER_ID}/messages
+POST https://graph.facebook.com/v24.0/{PHONE_NUMBER_ID}/messages
 Authorization: Bearer {ACCESS_TOKEN}
 Content-Type: application/json
 
@@ -1237,7 +1242,7 @@ a working default.
 | `TEMPLATE_NAME` | — | Pre-selected template name. |
 | `TEMPLATE_LANGUAGE` | `en` | Template language code. |
 | `TEMPLATE_CATEGORY` | `MARKETING` | Drives the cost estimate. |
-| `API_VERSION` | `v23.0` | Meta Graph API version. |
+| `API_VERSION` | `v24.0` | Meta Graph API version. v24 is the oldest that has the portfolio messaging-limit field; the server warns at boot if you pin an older one. v23 stops working on 8 Oct 2027. |
 | `PORT` | `3000` | Server port. |
 | `BIND_HOST` | `127.0.0.1` | Interface the server listens on. Auto-detected as `0.0.0.0` on Render (`process.env.RENDER` is set for you there); the Docker image sets it explicitly, since loopback inside a container is unreachable through a published port. Change it only if you know your host needs it — the default is the safe one. |
 | `WA_DATA_DIR` | the app directory | Where `wa.db`, `warmup.json`, `campaign.json` and the other state files live. The Docker image sets this to `/data`, the mounted volume; outside Docker, leave it unset unless you specifically want state kept somewhere other than the checkout. |

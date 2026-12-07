@@ -32,28 +32,39 @@ async function graphSend(method, endpoint, body) {
   return { res, data };
 }
 
-// "TIER_1K" → 1000, "TIER_250" → 250. Meta's cap on unique users per day; the
-// UI prefills Daily Cap with it so nobody has to look the number up.
+// "TIER_2K" → 2000, "TIER_250" → 250; UNLIMITED and unknown are null (no ceiling to prefill).
 function tierToCap(tier) {
   const m = /TIER_(\d+)(K?)/i.exec(tier || '');
   return m ? Number(m[1]) * (m[2] ? 1000 : 1) : null;
 }
 
-// Fetch quality rating and messaging tier for the phone number
+// The major number of API_VERSION ("v24.0" → 24), or null when it is not a version at all.
+const apiMajor = (v = CFG.apiVersion) => { const m = /^v(\d+)\.\d+$/.exec(String(v || '')); return m ? Number(m[1]) : null; };
+
+// A sentence when the pinned version predates the portfolio limit field; null when it is fine.
+function apiVersionWarning(v = CFG.apiVersion) {
+  const major = apiMajor(v);
+  if (major == null) return `API_VERSION "${v}" is not a Graph version like v24.0 — set it in .env or remove it to use the default`;
+  if (major < 24) return `API_VERSION ${v} reads the deprecated per-number messaging limit and stops working when Meta retires it (v23: 8 Oct 2027) — set API_VERSION=v24.0 or newer`;
+  return null;
+}
+
+// Messaging limits are per business portfolio since Oct 2025; v24+ names that field, older versions only the old one.
 async function fetchAccountInfo() {
   if (!CFG.phoneNumberId || !CFG.accessToken) return { error: 'Credentials not configured' };
-  const data = await graphGet(
-    CFG.phoneNumberId,
-    'id,display_phone_number,verified_name,quality_rating,messaging_limit_tier,status,name_status'
-  );
+  const portfolio = (apiMajor() ?? 0) >= 24;
+  const limitField = portfolio ? 'whatsapp_business_manager_messaging_limit' : 'messaging_limit_tier';
+  const data = await graphGet(CFG.phoneNumberId,
+    `id,display_phone_number,verified_name,quality_rating,${limitField},status,name_status`);
   if (data.error) return { error: data.error.message };
-  const tier = data.messaging_limit_tier || 'UNKNOWN';
+  const tier = data[limitField] || 'UNKNOWN';
   return {
     displayPhone:  data.display_phone_number,
     verifiedName:  data.verified_name,
     qualityRating: data.quality_rating || 'UNKNOWN',
     tier,
     tierCap:       tierToCap(tier),
+    limitScope:    portfolio ? 'portfolio' : 'phone',
     status:        data.status      || 'UNKNOWN',
     nameStatus:    data.name_status || 'UNKNOWN',
     phoneNumberId: CFG.phoneNumberId,
@@ -72,4 +83,4 @@ async function resolveWabaId() {
   return CFG.wabaId;
 }
 
-module.exports = { graphHeaders, graphUrl, graphGet, graphSend, tierToCap, fetchAccountInfo, resolveWabaId };
+module.exports = { graphHeaders, graphUrl, graphGet, graphSend, tierToCap, apiMajor, apiVersionWarning, fetchAccountInfo, resolveWabaId };

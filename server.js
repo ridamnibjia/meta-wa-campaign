@@ -138,6 +138,10 @@ if (!CFG.phoneNumberId) console.warn('[WARN] PHONE_NUMBER_ID not set in .env');
 if (!CFG.appSecret)     console.warn('[WARN] APP_SECRET not set — /webhook will REJECT every POST from Meta');
 if (!CFG.appPassword)   console.warn('[WARN] APP_PASSWORD not set — the API is LOCKED until you set one in .env');
 {
+  const v = require('./src/services/graph').apiVersionWarning();
+  if (v) console.warn(`[WARN] ${v}`);
+}
+{
   const weak = auth.passwordWeakness();
   if (weak) console.warn(`[WARN] ${weak}`);
 }

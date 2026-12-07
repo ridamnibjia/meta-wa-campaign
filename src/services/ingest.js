@@ -26,6 +26,10 @@ const forOurNumber = change => {
 };
 const forOurAccount = entry => !entry.id || !CFG.wabaId || String(entry.id) === String(CFG.wabaId);
 
+// 10000 → "10,000"; "UNLIMITED" / "TIER_2K" read as words.
+const limitWords = l => (typeof l === 'number' || /^\d+$/.test(String(l)) ? Number(l).toLocaleString()
+  : /unlimited/i.test(String(l)) ? 'unlimited' : String(l));
+
 // The sender: their phone number, or their business-scoped user ID when Meta withholds the number.
 const senderOf = m => personKey(m?.from) || personKey(m?.from_user_id);
 
@@ -65,8 +69,9 @@ function processEnvelope(body) {
       if (change.field === 'phone_number_quality_update') {
         if (!accountOk) continue;
         const v = change.value || {};
+        const limit = v.max_daily_conversations_per_business ?? v.current_limit;
         log(['UPGRADE', 'UNFLAGGED'].includes(v.event) ? 'info' : 'warn',
-            `Meta quality update: ${v.event || 'changed'}${v.current_limit ? ` · limit ${v.current_limit}` : ''}`);
+            `Meta quality update: ${v.event || 'changed'}${limit != null ? ` · messaging limit ${limitWords(limit)}` : ''}`);
         fetchAccountInfo()
           .then(i => {
             if (i?.error) throw new Error(i.error);
@@ -77,6 +82,15 @@ function processEnvelope(body) {
             if (adoptQuality(i.qualityRating)) broadcast();
           })
           .catch(e => log('warn', `Could not re-read the quality rating: ${e.message}`));
+        continue;
+      }
+
+      // The portfolio's messaging limit changed (needs the business_capability_update subscription).
+      if (change.field === 'business_capability_update') {
+        if (!accountOk) continue;
+        const v = change.value || {};
+        const limit = v.max_daily_conversations_per_business ?? v.max_daily_conversation_per_phone;
+        if (limit != null) log('info', `Meta messaging limit is now ${limitWords(limit)} unique customers per 24 hours, shared by every number in the portfolio`);
         continue;
       }
 

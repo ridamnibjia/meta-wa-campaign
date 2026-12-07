@@ -6838,6 +6838,73 @@ test('audit detail: always valid JSON, customer numbers masked, free text and bu
   }
 });
 
+console.log('\nMeta platform: portfolio messaging limit (v24+)');
+
+testAsync('the messaging limit is read from the portfolio field on v24+, and the deprecated field only on older versions', async () => {
+  const { fetchAccountInfo, apiVersionWarning } = require('./src/services/graph');
+  const saved = { fetch: global.fetch, v: CFG.apiVersion, token: CFG.accessToken, phone: CFG.phoneNumberId };
+  CFG.accessToken = 'test-token'; CFG.phoneNumberId = 'test-phone';
+  const asked = [];
+  try {
+    global.fetch = async url => {
+      asked.push(decodeURIComponent(String(url)));
+      return { json: async () => ({ quality_rating: 'GREEN', whatsapp_business_manager_messaging_limit: 'TIER_2K', messaging_limit_tier: 'TIER_1K' }) };
+    };
+    CFG.apiVersion = 'v24.0';
+    const now = await fetchAccountInfo();
+    assert.ok(asked[0].includes('whatsapp_business_manager_messaging_limit') && !asked[0].includes('messaging_limit_tier'),
+      'v24+ asks for the portfolio field: messaging_limit_tier is deprecated and limits are portfolio-wide now');
+    assert.equal(now.tier, 'TIER_2K'); assert.equal(now.tierCap, 2000, 'the first step above 250 is 2,000 since Oct 2025');
+    assert.equal(now.limitScope, 'portfolio', 'the screen can say the limit is shared by every number in the portfolio');
+
+    asked.length = 0; CFG.apiVersion = 'v23.0';
+    const old = await fetchAccountInfo();
+    assert.ok(asked[0].includes('messaging_limit_tier') && !asked[0].includes('whatsapp_business_manager'),
+      'an older pinned version must not ask for a field it does not have — Graph fails the whole read, rating included');
+    assert.equal(old.tierCap, 1000);
+
+    assert.equal(apiVersionWarning('v24.0'), null); assert.equal(apiVersionWarning('v27.0'), null);
+    assert.match(apiVersionWarning('v23.0') || '', /v24/, 'an operator pinned below v24 is told why and what to set');
+    assert.match(apiVersionWarning('latest') || '', /API_VERSION/, 'a value that is not a version is named, not guessed at');
+    assert.equal(require('./src/config').CFG.apiVersion !== undefined, true);
+  } finally {
+    global.fetch = saved.fetch; CFG.apiVersion = saved.v; CFG.accessToken = saved.token; CFG.phoneNumberId = saved.phone;
+  }
+});
+
+test('the shipped API version is one where the portfolio limit field exists', () => {
+  const src = fsx.readFileSync(pathx.join(__dirname, 'src', 'config.js'), 'utf8');
+  const v = /API_VERSION\s*\|\|\s*'v(\d+)\.0'/.exec(src);
+  assert.ok(v && Number(v[1]) >= 24, 'the default must be v24.0 or newer — v23 lacks the field and expires 8 Oct 2027');
+});
+
+testAsync('business_capability_update and the new quality-webhook field are read for our account only', async () => {
+  const { setIO } = require('./src/state');
+  const { processEnvelope } = require('./src/services/ingest');
+  const listening = async fn => {
+    const heard = [];
+    setIO({ emit: (event, payload) => heard.push({ event, payload }) });
+    try { await fn(); } finally { setIO(require('./server').io); }
+    return heard;
+  };
+  const saved = { fetch: global.fetch, waba: CFG.wabaId };
+  global.fetch = async () => ({ json: async () => ({}) });
+  try {
+    CFG.wabaId = '102938475610293';
+    const env = (field, value, id = '102938475610293') => ({ object: 'whatsapp_business_account', entry: [{ id, changes: [{ field, value }] }] });
+    const heard = await listening(async () => {
+      processEnvelope(env('business_capability_update', { max_daily_conversations_per_business: 10000, max_phone_numbers_per_business: 2 }));
+      processEnvelope(env('business_capability_update', { max_daily_conversations_per_business: 100000 }, '999999999999999'));
+      processEnvelope(env('phone_number_quality_update', { event: 'UPGRADE', max_daily_conversations_per_business: 'UNLIMITED', current_limit: 'TIER_10K' }));
+      await new Promise(r => setImmediate(r));
+    });
+    const msgs = heard.filter(h => h.event === 'log').map(h => h.payload.msg);
+    assert.ok(msgs.some(m => /messaging limit/i.test(m) && /10,000/.test(m)), 'the new portfolio limit is said in the log');
+    assert.equal(msgs.filter(m => /messaging limit is now/i.test(m)).length, 1, "another business's capability update is not ours to report");
+    assert.ok(msgs.some(m => /unlimited/i.test(m)), 'the quality webhook reports the portfolio limit, not the retiring current_limit');
+  } finally { global.fetch = saved.fetch; CFG.wabaId = saved.waba; }
+});
+
 console.log('\nsecurity headers');
 testAsync('the SPA shell and an API response both carry the baseline hardening headers', async () => {
   const s = http.createServer(app);
