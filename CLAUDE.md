@@ -309,10 +309,13 @@ Querying it for a null run reports every reply as campaign traffic.
 
 **The resume point is a query, not a counter.** `run_recipients` is walked with
 `WHERE wamid IS NULL AND (skipped_reason IS NULL OR (skipped_reason = 'retry' AND
-retry_after <= ?)) ORDER BY seq LIMIT 1`. The recipient row is stamped *before*
-the message row, so the residual risk is one duplicate message — never an
-omission. The previous design saved an index, and an index a crash leaves ahead
-of reality silently skips people.
+retry_after <= ?)) ORDER BY seq LIMIT 1`. The queue stamp and the message row
+commit in ONE transaction once Meta answers (`messages.js:recordCampaignSend`),
+so neither can exist without the other; the residual risk is one duplicate — a
+crash between Meta's accept and that commit — never an omission. A request that
+timed out unanswered is not that case: it is parked as `-2` and settled by its
+status webhook (see "Sends that never answered" below). The previous design saved
+an index, and an index a crash leaves ahead of reality silently skips people.
 
 **The retry deadline is a column, not a timer.** A failure `skipDisposition()`
 calls `retry` gets `skipped_reason = 'retry'` plus `retry_after`, and becomes
@@ -396,7 +399,12 @@ over one bad CSV cell is the opposite failure. A crash during the halt is fine:
 `pauseReason ≠ USER_PAUSE`, so `resumeIfInterrupted` retries once, hits the
 same fault, and re-pauses — the probe costs one send.
 
-**MM Lite is an opt-in flag, off by default, and only for MARKETING.**
+**The Marketing Messages API switch is on for a fresh install, off for an
+upgrade that never chose, and only for MARKETING.** Marketing over plain
+`/messages` ends on 13 Apr 2027 for new accounts and 13 Oct 2027 for everyone, so
+`state.js` ships `mmLite: true`; `loadCampaign` sets it false for a saved
+campaign.json that has no `mmLite` key, because flipping an existing deployment's
+routing on upgrade is a change nobody chose. It is locked while a campaign is live.
 `S.config.mmLite` routes template sends to `/PHONE_NUMBER_ID/marketing_messages`
 when the adopted template's category is MARKETING — the endpoint rejects every
 other category, so the gate lives in `sendTemplate`, the one door both the loop
@@ -1290,6 +1298,77 @@ every patched advisory so an install without the lockfile cannot fall back.
 
 **Test sends count toward today's cap** (owner decision): they are messages the
 number sent, and they are refused once the cap is full.
+
+**Sends that never answered are parked, never re-sent blind (-2).** A request
+that timed out may have reached Meta. Every campaign send carries
+`biz_opaque_callback_data = run:<run>:<seq>:<attempt>` (`callbackTag`), the row is
+parked on the ladder as `-2` for the confirm window, and the status webhook that
+names the tag settles it — sent if Meta has it, requeued if it failed. A status
+that beats the park is held and claimed right after it (`claimHeldFor`). With no
+tries left it is reported, not re-sent. `-1` (fetch threw before the request
+left) is still the plain network retry.
+
+**A header file Meta refuses halts the run (-3).** A file every send carries is
+one fault for the whole run, so `-3` is in `haltsCampaign` and the pause names the
+file. The send re-uploads the media once; a run where that did not cure it is
+remembered (`reuploadDidNotHelp`) so the next contact does not re-upload again,
+and Start and Resume forget it.
+
+**Five different contacts failing the same way pauses the run (circuit
+breaker).** `BREAKER_RUN = 5` in `lib/errors.js`. The send entrance counts strictly
+in a row; the webhook entrance counts within 15 minutes, because failures arrive
+out of order. Codes about the recipient (`RECIPIENT_LEVEL`: 131049, 131026,
+130472 …) never trip it — a long run of those is the list's shape, not the
+account's fault. The pause names the code and is operator-resumable.
+
+**An account rate limit parks the loop on the same contact (130429, 80007, 4).**
+Nobody is skipped and no rung is spent: the loop sleeps Meta's `Retry-After`
+(floor `BACKOFF.rateFloorMs`), else 60 s doubling per repeat up to 15 minutes,
+then sends the same contact first. A Pause or Stop that lands mid-send wins.
+
+**A run sends the values it was started with.** `campaign_runs.param_values` is
+stamped at Start (`snapshotRunParams`); a later change is logged as before → after
+and applies from the next contact. The template's name, language, header file,
+category, Phone Number ID and the Marketing Messages switch are locked while a
+campaign is live (`/api/config` refuses before writing anything). `delaySec` is a
+whole 1–3600: below 1 removed pacing, above an hour a campaign never visibly moves.
+
+**Templates are keyed on (name, language).** One name approved in English and
+Hindi is two rows; a table from before the pair key is rebuilt once in
+`openDb`. Deleting a template at Meta deletes every language variant, so once
+Meta confirms, every local row of that name goes and its header file is free to
+delete (B16); a refused delete leaves both.
+
+**Meta's account and template notices are said, and one is acted on (B18).**
+`template_category_update`: an announced change is a warning with its date; a
+finished one updates the stored row and, for the template campaigns send,
+`S.config.templateCategory` — the cost estimate and the MM API routing follow
+the truth, even mid-campaign, because Meta is already billing it that way (the
+`/api/config` lock is about the operator, not about Meta). Languages are compared
+as `en_US` because these webhooks write `en-US`. `message_template_quality_update`
+YELLOW/RED and every `account_update` ban, scheduled ban, restriction (with its
+end) and violation are log lines at warn/error; REINSTATE is success. All of them
+are ignored for another account's `entry.id`.
+
+**Test sends are rows like any other, marked.** `messages.test = 1` keeps them in
+today's cap (owner decision above) but out of the warm-up's sending days — a test
+is not evidence the number sends steadily — and they never reach the funnel,
+which reads the queue. `sendingDays()` buckets days with `sqlDayShift()`, the
+same clock as `todayKey()`, because `reconcileWarmupDays` merges the two. At most 20 an
+hour (`TEST_SENDS_PER_HOUR`), refused with the time the next one is allowed: the
+button is one click from the live number.
+
+**Warm-up holds survive a restart.** `W.quality` keeps the last real rating, so
+a restart does not read UNKNOWN and lift a RED hold, and `W.heldDays` records
+sending days spent under YELLOW/RED, which climb no rung. Held days never expire.
+
+**Contacts switched off mid-run are swept in one transaction.** `sweepDisabled`
+skips every pending contact who is now disabled in one statement and one log
+line; walked one at a time, 5,000 of them froze the process for 151 s.
+
+**Log lines name people with `displayId`.** A phone number gets its `+`; a BSUID
+never does. `log()` then masks the number (above), so no call site formats a
+person's identity by hand.
 
 **One-line comments (owner rule, 2026-12).** Every comment in new or changed
 code is one line. The long reasons live here.

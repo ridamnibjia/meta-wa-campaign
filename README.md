@@ -427,13 +427,16 @@ the fix, and **Resume** retries that same contact first. Which codes qualify is
 `haltsCampaign` in `src/lib/errors.js` — deliberately not every "fix" code,
 because a bad value in one CSV cell is one row's problem.
 
-**MM Lite (optional).** Settings → *Marketing Messages API* routes MARKETING
-templates through Meta's `/marketing_messages` endpoint; Meta then optimises
-delivery timing on their side (a measured ~9% delivery lift in Meta's own A/B
-test on engaged audiences). It needs a one-time Terms of Service acceptance in
-WhatsApp Manager — until then Meta falls back to the Cloud API automatically,
-so the switch is safe to flip early. It is **not** an exemption from the
-per-user marketing cap.
+**Marketing Messages API (on for a new install).** Settings → *Marketing
+Messages API* routes MARKETING templates through Meta's `/marketing_messages`
+endpoint; Meta then optimises delivery timing on their side (a measured ~9%
+delivery lift in Meta's own A/B test on engaged audiences). It is on by default
+for a fresh install because marketing over plain `/messages` ends on 13 October
+2027 (13 April 2027 for accounts created from then on). An install upgraded from
+an older version keeps the switch where it was, which is off unless you turned it
+on. It needs a one-time Terms of Service acceptance in WhatsApp Manager — until
+then Meta routes the send through the Cloud API automatically, so having it on
+early is safe. It is **not** an exemption from the per-user marketing cap.
 
 ### Quiet hours
 
@@ -1128,8 +1131,12 @@ when the CSV is uploaded rather than when sending starts, and
 `resumeIfInterrupted()` runs at boot. There is deliberately **no cursor**: the
 resume point is a query for the first row that has no message id yet, so a crash
 cannot leave a saved index ahead of what was actually sent and silently skip
-people. The recipient row is stamped before the message row, which means the
-worst case is one duplicate rather than one omission. A crash, a redeploy or a
+people. The recipient row and the message row are written in one transaction
+once Meta answers, so a crash can never leave one without the other; a crash in
+the second between Meta accepting a send and that write is the one way a contact
+can get a message twice, and nobody can be skipped. A request that timed out
+without an answer is not re-sent blindly: the contact is parked and settled by
+the status webhook Meta sends for it, matched by a tag the send carried. A crash, a redeploy or a
 `systemctl restart` mid-campaign picks up at the next unsent contact.
 
 **Late receipts.** Every message — inbound or outbound, campaign or reply — lives
