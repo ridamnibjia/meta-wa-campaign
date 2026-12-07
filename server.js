@@ -66,6 +66,8 @@ app.use((req, res, next) => {
 
 // The webhook reads its own raw bytes and must run before any JSON parser (C3).
 app.use(require('./src/routes/webhook'));
+// Forwarded-file links are opened on a phone with no session, so they too sit before requireAuth; the token is the credential.
+app.use(require('./src/routes/download'));
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true }));
 
@@ -137,6 +139,7 @@ if (!CFG.accessToken)   console.warn('[WARN] ACCESS_TOKEN not set in .env');
 if (!CFG.phoneNumberId) console.warn('[WARN] PHONE_NUMBER_ID not set in .env');
 if (!CFG.appSecret)     console.warn('[WARN] APP_SECRET not set — /webhook will REJECT every POST from Meta');
 if (!CFG.appPassword)   console.warn('[WARN] APP_PASSWORD not set — the API is LOCKED until you set one in .env');
+if (process.env.PUBLIC_URL && !CFG.publicUrl) console.warn('[WARN] PUBLIC_URL must be a plain https:// address — forwarded zip files will arrive as notes, not download links, until it is');
 {
   const v = require('./src/services/graph').apiVersionWarning();
   if (v) console.warn(`[WARN] ${v}`);

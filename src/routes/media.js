@@ -6,7 +6,7 @@ const multer  = require('multer');
 const { MEDIA_KINDS, saveUpload, listAssets, getAsset, assetPath,
         getInbound, inboundPath, saveInbound, rescanIfNeeded,
         keepInbound, discardInbound, deleteAsset } = require('../services/media');
-const { effectiveRisk, downloadName } = require('../lib/filerisk');
+const { effectiveRisk, downloadName, contentDisposition } = require('../lib/filerisk');
 const storage = require('../services/storage');
 const { sweepMedia } = require('../services/retention');
 const { log } = require('../state');
@@ -83,25 +83,8 @@ router.delete('/media/:id', (req, res) => {
 });
 
 
-// Content-Disposition with a non-ASCII filename is only portable through
-// RFC 5987's filename*= form. The plain filename= stays as a fallback for
-// anything that predates it, stripped to ASCII so a quote or a backslash in a
-// customer's filename cannot break out of the header.
-// encodeURIComponent leaves !'()* alone, and none of those are attr-char in
-// RFC 5987's ext-value grammar — an apostrophe in particular is the delimiter,
-// so a filename containing one would split the header. Percent-encode them too.
-//
-// Both file routes below name through this. A percent-escape inside the QUOTED
-// filename= is decoded by some browsers and saved literally by others (RFC 6266
-// calls it non-interoperable): the asset route used to put them there, and
-// "Price list.pdf" saved as "Price%20list.pdf".
-const rfc5987 = s => encodeURIComponent(s).replace(/['()!*]/g,
-  c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
-
-const disposition = (kind, name) => {
-  const ascii = String(name).replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
-  return `${kind}; filename="${ascii}"; filename*=UTF-8''${rfc5987(String(name))}`;
-};
+// Both file routes name through one Content-Disposition builder, shared with the public download route.
+const disposition = contentDisposition;
 
 // pipeline(), not .pipe(). The file can vanish between a route's existsSync
 // and this open — the hourly sweep, a Discard — and a read stream's 'error'

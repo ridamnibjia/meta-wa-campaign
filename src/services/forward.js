@@ -3,13 +3,8 @@
 // (the "mirror", Settings › Forwarding), because dealers write to the business
 // number and nobody watches the dashboard inbox.
 //
-// FREE ONLY, by owner decision. A forward is a free-form service message, which
-// Meta accepts only inside the mirror's 24-hour customer service window — the
-// window the MIRROR opens by messaging the business number. Nothing here ever
-// sends a template, so nothing here ever costs money. While the window is
-// closed, forwards wait in the `forwards` table and go out the moment the
-// mirror writes in again; shortly before it closes, one free reminder asks
-// them to reply (forwardRemindMins, 0 = none).
+// Never a template (owner decision): forwards and the reminder are service messages, sent only inside the window the
+// mirror opens by writing in — the first 1,000 delivered a month are free, then about ₹0.115 each (servicecount.js).
 //
 // The one promise this module keeps above all: a dealer's enquiry is never
 // LOST in silence. Every way a forward can fail ends in one of three places —
@@ -22,7 +17,9 @@ const { S, log, sleep } = require('../state');
 const { graphSend } = require('./graph');
 const { recordOutbound } = require('./messages');
 const { WINDOW_MS, CAPTION_LIMIT, describe } = require('./inbox');
-const { saveInbound, inboundPath, uploadMedia, insideDir, discardInbound } = require('./media');
+const { saveInbound, inboundPath, uploadMedia, insideDir, discardInbound, MEDIA_KINDS } = require('./media');
+const { createLink, dropLink } = require('./links');
+const { serviceHistory } = require('./servicecount');
 const { effectiveRisk, bareMime } = require('../lib/filerisk');
 const { istDateTime } = require('../lib/schedule');
 
@@ -54,6 +51,11 @@ const SKIP_TYPES = new Set(['unsupported', 'unknown']);
 
 const MEDIA_TYPES = ['image', 'video', 'audio', 'document', 'sticker'];
 const CAPTIONED = new Set(['image', 'video', 'document']);
+const MEDIA_IN = `('${MEDIA_TYPES.join("', '")}')`;
+
+// Files from one sender per rolling hour; past it the rest become one note an hour. An object so test.js can lower it.
+const MEDIA_CAP = { perHour: 10 };
+const HOUR_MS = 60 * 60 * 1000;
 
 // ── How a failure is treated ───────────────────────────────────────────────────
 // STOP: a fault about the mirror, the account or the network, not about the
@@ -115,7 +117,8 @@ const bySentWamid   = db.prepare('SELECT wamid FROM forwards WHERE sent_wamid = 
 const repend        = db.prepare('UPDATE forwards SET sent_at = NULL, sent_wamid = NULL, error = ? WHERE sent_wamid = ?');
 const rependCharged = db.prepare(`UPDATE forwards SET sent_at = NULL, sent_wamid = NULL, error = ?,
   attempts = attempts + 1, next_try_at = ${BACKOFF_CASE} WHERE sent_wamid = ?`);
-const lastSentQ     = db.prepare('SELECT max(sent_at) AS at FROM forwards');
+// A capped row is settled, not sent: walk idx_forwards_sent_at newest first to the last real send.
+const lastSentQ     = db.prepare('SELECT sent_at AS at FROM forwards WHERE sent_at IS NOT NULL AND capped_at IS NULL ORDER BY sent_at DESC LIMIT 1');
 const gaveUpSinceQ  = db.prepare(`SELECT f.gave_up_at AS at, f.error, m.wa_id AS waId, m.at AS writtenAt, t.name
   FROM forwards f LEFT JOIN messages m ON m.wamid = f.wamid LEFT JOIN threads t ON t.wa_id = m.wa_id
   WHERE f.gave_up_at >= ? ORDER BY f.gave_up_at DESC LIMIT 20`);
@@ -128,6 +131,25 @@ const claimReminder = db.prepare('INSERT OR IGNORE INTO forward_reminders (windo
 const releaseReminder = db.prepare('DELETE FROM forward_reminders WHERE window_start = ?');
 const pruneReminders  = db.prepare('DELETE FROM forward_reminders WHERE sent_at < ?');
 const reminderForQ    = db.prepare('SELECT sent_at FROM forward_reminders WHERE window_start = ?');
+// The flood cap (C12): files this sender had forwarded in the last hour; CROSS JOIN keeps the hour's range seek outermost.
+const filesSentQ    = db.prepare(`SELECT count(*) AS n FROM forwards f CROSS JOIN messages m ON m.wamid = f.wamid
+  WHERE f.sent_at >= ? AND f.capped_at IS NULL AND m.wa_id = ? AND m.type IN ${MEDIA_IN}`);
+// Every pending file from that sender is settled at once without a fetch — the bytes are what the cap protects.
+const capPendingQ   = db.prepare(`UPDATE forwards SET sent_at = ?, capped_at = ?, error = 'Over the hourly file limit for this sender — not forwarded'
+  WHERE sent_at IS NULL AND gave_up_at IS NULL
+    AND wamid IN (SELECT wamid FROM messages WHERE wa_id = ? AND dir = 'in' AND type IN ${MEDIA_IN})`);
+const unnotedQ      = db.prepare(`SELECT m.wa_id AS waId, count(*) AS n FROM forwards f CROSS JOIN messages m ON m.wamid = f.wamid
+  WHERE f.capped_at IS NOT NULL AND f.noted_at IS NULL GROUP BY m.wa_id`);
+const cappedTodayQ  = db.prepare('SELECT count(*) AS n FROM forwards WHERE sent_at >= ? AND capped_at IS NOT NULL');
+// Taken only when the sender's last note is an hour old (or there is none), so one sender gets one note an hour.
+const claimCapNote  = db.prepare(`INSERT INTO forward_cap_notes (wa_id, noted_at) VALUES (?, ?)
+  ON CONFLICT(wa_id) DO UPDATE SET noted_at = excluded.noted_at WHERE forward_cap_notes.noted_at <= ?`);
+const capNoteQ      = db.prepare('SELECT noted_at FROM forward_cap_notes WHERE wa_id = ?');
+const restoreCapNote = db.prepare('UPDATE forward_cap_notes SET noted_at = ? WHERE wa_id = ?');
+const dropCapNote   = db.prepare('DELETE FROM forward_cap_notes WHERE wa_id = ?');
+const markNoted     = db.prepare(`UPDATE forwards SET noted_at = ?
+  WHERE capped_at IS NOT NULL AND noted_at IS NULL AND capped_at <= ?
+    AND wamid IN (SELECT wamid FROM messages WHERE wa_id = ? AND dir = 'in')`);
 
 // Whole minutes 0–720. Same rule as parseRetryCount: a JS integer or a string
 // of digits, never a coercion — '' and 1.5 are refusals, not 0 and 1.
@@ -287,9 +309,30 @@ const FILE_GONE = /malware|no longer has this file|over this server|carried no m
 // the 90-day retention — then uploaded to this number's /media and sent.
 async function forwardMedia(m, msg, head, lastTry) {
   const r = await forwardMediaNow(m, msg, head, lastTry);
-  // A stop or a charged failure will be retried and can reuse the bytes.
-  if (r.ok) releaseBytes(m[msg.type]?.id);
+  // A stop or a charged failure will be retried and can reuse the bytes; a link's bytes stay until the link expires.
+  if (r.ok && !r.linked) releaseBytes(m[msg.type]?.id);
   return r;
+}
+
+const UPLOADABLE = new Set(Object.values(MEDIA_KINDS).flatMap(k => k.types));
+const refusesFile = up => Number(up.code) === 131053 || (up.code !== -1 && /\b(type|mime|format|unsupported)\b/i.test(up.error || ''));
+
+const sizeText = n => (n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
+
+// One text carrying a private 24-hour link (services/links.js). The transcript copy masks the token: it is a credential.
+async function linkInstead({ desc, msg, row, file, head, caption, label, note, why }) {
+  if (!CFG.publicUrl) return note(`${why}; set PUBLIC_URL in .env to enable download links`);
+  const filename = desc.filename || row.filename || 'document';
+  const size = fs.statSync(file).size;
+  const l = createLink({ mediaId: desc.id, wamid: msg.wamid, filename, size, ownBytes: fetchedHere.has(desc.id) });
+  const line = `${head}\n\n[${label}: ${filename}, ${sizeText(size)}]\nDownload (expires ${istDateTime(l.expiresAt)}): `;
+  const tail = caption ? `\n\n${caption}` : '';
+  const r = await sendText(`${line}${l.url}${tail}`, `${line}${CFG.publicUrl}/f/…${tail}`);
+  if (!r.ok) { dropLink(l.hash); return r; }
+  // The link now owns the bytes; the hourly sweep removes them with it (sweepLinks).
+  fetchedHere.delete(desc.id);
+  log('info', `Forwarding: message ${msg.wamid} went as a download link, expiring ${istDateTime(l.expiresAt)} — ${why}`);
+  return { ...r, linked: true };
 }
 
 async function forwardMediaNow(m, msg, head, lastTry) {
@@ -321,11 +364,20 @@ async function forwardMediaNow(m, msg, head, lastTry) {
   if (!insideDir(MEDIA_DIR, file) || !fs.existsSync(file)) return note('the downloaded file is missing on the server');
 
   const mime = bareMime(row.mime_type || desc.mime_type) || 'application/octet-stream';
-  const up = await uploadMedia(fs.readFileSync(file), mime, desc.filename || `whatsapp-${type}`);
+  // Meta's /media takes only its listed types — never an archive — so a document of any other type goes as a private link.
+  if (type === 'document' && !UPLOADABLE.has(mime)) {
+    return linkInstead({ desc, msg, row, file, head, caption, label, note, why: `WhatsApp cannot send this type of file (${mime})` });
+  }
+  // A file-backed Blob streams from disk: a 100 MB document is never held in memory whole.
+  const up = await uploadMedia(await fs.openAsBlob(file, { type: mime }), mime, desc.filename || `whatsapp-${type}`);
   if (!up.ok) {
     // -1 is uploadMedia's catch-all, which a local fault reaches too, so it is
     // backed off rather than allowed to stop the whole queue.
     if (up.code !== -1 && isStop(up.code)) return { ok: false, stop: true, code: up.code, error: up.error };
+    // A refusal of the file itself (131053, a type Meta will not take) never improves on a retry; a link does.
+    if (type === 'document' && refusesFile(up)) {
+      return linkInstead({ desc, msg, row, file, head, caption, label, note, why: `WhatsApp would not take the file (${up.error})` });
+    }
     return lastTry ? note(`WhatsApp would not take the file back (${up.error})`)
                    : { ok: false, code: up.code, error: `Could not re-upload the ${label.toLowerCase()} — ${up.error}` };
   }
@@ -379,9 +431,7 @@ async function forwardOne(row) {
 }
 
 // ── The reminder ───────────────────────────────────────────────────────────────
-// Sent INSIDE the window, so it is free. Once per window: the claim row is
-// taken before the send and released if the send fails, so a restart, a
-// second tick or a kick racing the timer cannot remind twice.
+// A service message inside the window like any forward; claimed before the send and released on failure, so once per window.
 async function maybeRemind(now = Date.now()) {
   const mins = S.config.forwardRemindMins;
   if (!mins) return;
@@ -404,6 +454,41 @@ async function maybeRemind(now = Date.now()) {
     if (reminderError !== r.error) log('warn', `Forwarding: reminder to +${S.config.forwardTo} failed — ${r.error}`);
     reminderError = r.error;
   }
+}
+
+// ── The flood cap (C12) ────────────────────────────────────────────────────────
+// A file from a sender already at the hourly cap settles every pending file of theirs without a fetch; texts are never capped.
+function capIfFlooding(row, now = Date.now()) {
+  const msg = getMessage.get(row.wamid);
+  if (!msg || !MEDIA_TYPES.includes(msg.type)) return false;
+  if (filesSentQ.get(now - HOUR_MS, msg.wa_id).n < MEDIA_CAP.perHour) return false;
+  const n = capPendingQ.run(now, now, msg.wa_id).changes;
+  log('warn', `Forwarding: ${senderOf(msg.wa_id)} sent more than ${MEDIA_CAP.perHour} files in an hour — ${n} not forwarded; the mirror gets one note`);
+  return true;
+}
+
+// One note per sender per hour for what the cap held back. false = a stop code, so the drain must end.
+async function announceCapped(now = Date.now()) {
+  for (const { waId, n } of unnotedQ.all()) {
+    const prev = capNoteQ.get(waId)?.noted_at ?? null;
+    if (!claimCapNote.run(waId, now, now - HOUR_MS).changes) continue;
+    const r = await sendText(`📎 ${senderOf(waId)} sent ${n} more file${n === 1 ? '' : 's'} — see the inbox.\n`
+      + `Forwarding passes on at most ${MEDIA_CAP.perHour} files an hour from one sender.`);
+    if (r.ok) {
+      markNoted.run(Date.now(), now, waId);
+      if (r.failure) onDeliveryFailure(r.failure);
+      continue;
+    }
+    // A fault about the mirror hands the claim back; any other keeps it, so a note Meta refuses is retried hourly, not per tick.
+    if (r.stop) {
+      if (prev == null) dropCapNote.run(waId); else restoreCapNote.run(prev, waId);
+      if (stopped?.error !== r.error) log('warn', `Forwarding paused — ${r.error}. Trying again every minute.`);
+      stopped = { error: r.error, at: Date.now() };
+      return false;
+    }
+    log('warn', `Forwarding: the note about files held back from ${senderOf(waId)} failed — ${r.error}. Trying again in an hour.`);
+  }
+  return true;
 }
 
 // ── The worker ─────────────────────────────────────────────────────────────────
@@ -453,12 +538,17 @@ async function work() {
   if (pausedUntil && Date.now() < pausedUntil) return;
   pausedUntil = 0;
   await maybeRemind();
+  if (live() && windowState().open && !(await announceCapped())) return;
   for (;;) {
     // Re-read every row: an operator can switch it off mid-drain. A late
     // refusal may have paused the queue while this pass was sending.
     if (!live() || !windowState().open || pausedUntil) return;
     const row = nextForwardQ.get(Date.now());
     if (!row) return;
+    if (capIfFlooding(row)) {
+      if (!(await announceCapped())) return;
+      continue;
+    }
 
     // Out of tries. One plain-text notice still goes, so the mirror learns a
     // dealer wrote even when the message itself would not go: a give-up the
@@ -593,6 +683,11 @@ function status(now = Date.now()) {
     headError: headErrorQ.get()?.error ?? null,
     lastSentAt: lastSentQ.get()?.at ?? null,
     gaveUp,
+    // Files the flood cap held back in the last day, and the cap itself, for the card.
+    capped: cappedTodayQ.get(now - 24 * HOUR_MS).n,
+    capPerHour: MEDIA_CAP.perHour,
+    // Service messages delivered per IST month, newest first — the Settings card's twelve-month record.
+    service: serviceHistory(now),
     configured: !!(CFG.accessToken && CFG.phoneNumberId),
   };
 }
@@ -608,5 +703,5 @@ function startForwarding() {
 
 module.exports = {
   enqueue, kick, windowState, status, onDeliveryFailure, settingsChanged, startForwarding, parseRemindMins,
-  PACE, MAX_ATTEMPTS, NOTICE_TRIES, BACKOFF_MS, REMIND_MAX_MINS, SKIP_TYPES,
+  PACE, MAX_ATTEMPTS, NOTICE_TRIES, BACKOFF_MS, REMIND_MAX_MINS, SKIP_TYPES, MEDIA_CAP,
 };

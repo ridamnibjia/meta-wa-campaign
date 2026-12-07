@@ -6,6 +6,7 @@ const { personKey, isBsuid } = require('../lib/phone');
 const { graphSend } = require('./graph');
 const { explainError } = require('../lib/errors');
 const { INBOUND_TTL_MS, getAsset, ensureMediaId, holdAsset } = require('./media');
+const { recordOutbound } = require('./messages');
 const { effectiveRisk } = require('../lib/filerisk');
 
 // An inbound message opens a 24-hour "customer service window" during which the
@@ -59,15 +60,6 @@ const insertMedia = db.prepare(`
 const seenWamid = db.prepare('SELECT 1 AS ok FROM messages WHERE wamid = ?');
 const zeroUnread = db.prepare('UPDATE threads SET unread = 0 WHERE wa_id = ?');
 const threadExists = db.prepare('SELECT wa_id FROM threads WHERE wa_id = ?');
-
-// run_id is left to its NULL default: an inbox reply is not part of any
-// campaign, and the campaign counters must not count it.
-const insertOutbound = db.prepare(`
-  INSERT OR IGNORE INTO messages (wamid, wa_id, dir, type, body, at, status, asset_id)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-`);
-
-const touchThread = db.prepare('UPDATE threads SET last_at = max(last_at, ?) WHERE wa_id = ?');
 
 // Meta redelivers webhooks it did not get a 200 for, so the same wamid can
 // arrive more than once. The dedupe is now the messages primary key, checked
@@ -146,6 +138,17 @@ function markUnread(waId) {
   return { ok: true, waId };
 }
 
+// recordOutbound (run_id NULL), like campaign sends and forwards, so a refusal that beat this bookkeeping is claimed (B11).
+function recordSent(entry, waId, t, assetId) {
+  const failure = recordOutbound({ wamid: entry.id, waId, name: t?.name, type: entry.type, body: entry.text,
+                                   at: entry.at, assetId, status: 'sent' });
+  emit('inbox', summary());
+  if (!failure) return null;
+  require('./delivery').deliveryFailed(failure);   // lazily: delivery → campaign/forward → inbox would be a cycle at load
+  const hint = explainError(failure.code);
+  return { ok: false, error: `WhatsApp accepted this, then refused to deliver it [${failure.code}]${failure.title ? ` ${failure.title}` : ''}. The customer did not receive it.`, hint };
+}
+
 // Free-form text, only inside the window. The check lives here rather than in
 // the route so it cannot be skipped by a caller — and it is re-checked against
 // the clock at send time, not against whatever the browser last rendered.
@@ -177,13 +180,8 @@ async function sendReply(waId, text) {
       return { ok: false, error: data.error?.message || 'Send failed', hint };
     }
     const entry = { id: data.messages[0].id, dir: 'out', type: 'text', text: body, at: Date.now(), status: 'sent' };
-    db.exec('BEGIN');
-    try {
-      insertOutbound.run(entry.id, waId, 'out', 'text', body, entry.at, 'sent', null);
-      touchThread.run(entry.at, waId);
-      db.exec('COMMIT');
-    } catch (e) { db.exec('ROLLBACK'); throw e; }
-    emit('inbox', summary());
+    const refused = recordSent(entry, waId, t, null);
+    if (refused) return refused;
     log('success', `replied to ${t.name || waId} (+${waId})`);
     return { ok: true, message: entry };
   } catch (e) {
@@ -286,13 +284,8 @@ async function sendMediaNow(waId, assetId, caption = '') {
     const body  = text || `[${asset.kind}] ${asset.filename}`;
     const entry = { id: data.messages[0].id, dir: 'out', type: asset.kind, text: body,
                     at: Date.now(), status: 'sent' };
-    db.exec('BEGIN');
-    try {
-      insertOutbound.run(entry.id, waId, 'out', asset.kind, body, entry.at, 'sent', asset.id);
-      touchThread.run(entry.at, waId);
-      db.exec('COMMIT');
-    } catch (e) { db.exec('ROLLBACK'); throw e; }
-    emit('inbox', summary());
+    const refused = recordSent(entry, waId, t, asset.id);
+    if (refused) return refused;
     log('success', `sent ${asset.filename} to ${t.name || waId} (+${waId})`);
     return { ok: true, message: entry };
   } catch (e) {

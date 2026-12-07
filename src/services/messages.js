@@ -4,6 +4,7 @@ const { S, flags, retryCounts, campaignActive, log } = require('../state');
 const { explainError, skipDisposition, SENDER_LEVEL, disableReasonFor,
         retryPosition, retryReason, retryExplanation, lastTryIfRefused } = require('../lib/errors');
 const { deferIfQuiet } = require('../lib/schedule');
+const { noteServiceThresholds } = require('./servicecount');
 
 // An unknown ID is usually a message this server never sent — traffic from
 // another tool on the same number, or a status from before the SQL store. But
@@ -65,7 +66,8 @@ const STATUS_RANK = { accepted: 0, sent: 1, delivered: 2, read: 3 };
 // an earlier event, never a real recovery.
 const advance = db.prepare(`
   UPDATE messages
-     SET status = ?, status_at = ?
+     SET status = ?, status_at = ?,
+         delivered_at = CASE WHEN ? >= 2 THEN COALESCE(delivered_at, ?) ELSE delivered_at END
    WHERE wamid = ?
      AND (status IS NULL OR ? > CASE status
             WHEN 'accepted' THEN 0 WHEN 'sent' THEN 1
@@ -99,7 +101,17 @@ const restampThread = db.prepare(`
 // run_id travels back with the row because a delivery failure has to be handed
 // to the queue it belongs to, and the wamid is the only thing the webhook
 // carries — see the `failed` branch below.
-const exists = db.prepare('SELECT wa_id, run_id, status FROM messages WHERE wamid = ?');
+const exists = db.prepare('SELECT wa_id, run_id, status, dir, type FROM messages WHERE wamid = ?');
+
+// Write-once, so a redelivery, a replay or a later status never reprices history.
+const setPricing = db.prepare(`UPDATE messages SET pricing_type = ?, pricing_category = ?, billable = ?
+  WHERE wamid = ? AND pricing_type IS NULL AND pricing_category IS NULL AND billable IS NULL`);
+const str = v => (typeof v === 'string' && v ? v.slice(0, 64) : null);
+function recordPricing(id, p) {
+  if (!p || typeof p !== 'object') return;
+  const billable = typeof p.billable === 'boolean' ? Number(p.billable) : null;
+  if (str(p.type) || str(p.category) || billable !== null) setPricing.run(str(p.type), str(p.category), billable, id);
+}
 
 // Returns a descriptor on the transition INTO 'failed', so the caller can put
 // the contact back on the retry ladder; undefined for every other status and
@@ -119,6 +131,7 @@ function applyStatus(status) {
   // time, in the run report and the CSV that shows them. The rank guards make
   // an out-of-order timestamp harmless either way.
   const now = Number(status.timestamp) ? Number(status.timestamp) * 1000 : Date.now();
+  recordPricing(id, status.pricing);
 
   if (st === 'failed') {
     // A device that has acknowledged delivery cannot un-receive the message.
@@ -168,7 +181,11 @@ function applyStatus(status) {
 
   const rank = STATUS_RANK[st];
   if (rank === undefined) return;          // a status value this app does not model
-  advance.run(st, now, id, rank);
+  const moved = advance.run(st, now, rank, now, id, rank).changes;
+  // A service message's first delivery may be the one that crosses 800 or 1,000 this month.
+  if (moved && rank >= 2 && !(STATUS_RANK[row.status] >= 2) && row.dir === 'out' && row.type !== 'template') {
+    noteServiceThresholds(now);
+  }
 }
 
 // Counters are derived, not incremented. This removes the drift class of bug
@@ -428,7 +445,7 @@ function runTemplate(runId) {
 // INTENDED — and the one thing the old History could not say was what went out.
 const insertOut = db.prepare(`
   INSERT OR IGNORE INTO messages (wamid, wa_id, dir, type, body, at, status, run_id, asset_id)
-  VALUES (?, ?, 'out', ?, ?, ?, 'accepted', ?, ?)
+  VALUES (?, ?, 'out', ?, ?, ?, ?, ?, ?)
 `);
 
 // last_inbound_at is untouched: an outbound message does not open the customer
@@ -448,10 +465,10 @@ const upsertOutThread = db.prepare(`
 // campaign decision, and this module does not import the loop. Claimed after
 // the COMMIT, so the row the held status is about already exists.
 function recordOutbound({ wamid, waId, name, type = 'template', body = null, at = Date.now(), runId = null,
-                          assetId = null }) {
+                          assetId = null, status = 'accepted' }) {
   db.exec('BEGIN');
   try {
-    insertOut.run(wamid, waId, type, body, at, runId, assetId ?? null);
+    insertOut.run(wamid, waId, type, body, at, status, runId, assetId ?? null);
     upsertOutThread.run(waId, name || waId, at);
     db.exec('COMMIT');
   } catch (e) {

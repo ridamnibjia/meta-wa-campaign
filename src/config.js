@@ -53,10 +53,7 @@ const CFG = {
 // byte transfers (a 100 MB header upload, an inbound download) get 5 minutes.
 const TIMEOUTS = { graphMs: 30_000, transferMs: 300_000 };
 
-// `Number(x) || fallback` cannot express zero, and zero is a legitimate setting
-// twice over: PRICE_UTILITY=0 (utility inside the service window is genuinely
-// free in some markets) and WA_MEDIA_MIN_FREE_BYTES=0 (a dedicated media disk
-// may want no floor). An unset or unparseable variable still falls back.
+// `Number(x) || fallback` cannot express zero (WA_MEDIA_MIN_FREE_BYTES=0 is a real setting); an unparseable value falls back.
 // Declared above PRICES because PRICES is its first consumer.
 const num = (raw, fallback) => {
   if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
@@ -75,7 +72,19 @@ const PRICES = {
   MARKETING:      num(process.env.PRICE_MARKETING, 0.78),
   UTILITY:        num(process.env.PRICE_UTILITY,   0.115),
   AUTHENTICATION: num(process.env.PRICE_AUTH,      0.125),
+  // Free-form replies, forwards and reminders past the first 1,000 delivered a month per number.
+  SERVICE:        num(process.env.PRICE_SERVICE,   0.115),
 };
+
+// The server's public https address, for links sent to a phone; anything that is not a bare https URL is '' (links off).
+function parsePublicUrl(raw) {
+  try {
+    const u = new URL(String(raw ?? '').trim());
+    if (u.protocol !== 'https:' || u.username || u.password || u.search || u.hash) return '';
+    return `${u.origin}${u.pathname.replace(/\/+$/, '')}`;
+  } catch { return ''; }
+}
+CFG.publicUrl = parsePublicUrl(process.env.PUBLIC_URL);
 
 // ── Official Meta character limits ─────────────────────────────────────────────
 const LIMITS = {
@@ -152,5 +161,5 @@ const MEDIA_LIMITS = {
 // WA_DATA_DIR is, and moves this along with everything else the app writes.
 const UPLOAD_DIR = process.env.WA_UPLOAD_DIR || path.join(DATA_DIR, 'uploads');
 
-module.exports = { CFG, PRICES, LIMITS, OPT_OUT_LABEL, QUIET_HOURS, QUIET, FILES, PUBLIC_DIR, MEDIA_DIR, UPLOAD_DIR, ROOT,
+module.exports = { CFG, PRICES, LIMITS, parsePublicUrl, OPT_OUT_LABEL, QUIET_HOURS, QUIET, FILES, PUBLIC_DIR, MEDIA_DIR, UPLOAD_DIR, ROOT,
                    DATA_DIR, TIMEOUTS, CLAMAV, MEDIA_LIMITS };

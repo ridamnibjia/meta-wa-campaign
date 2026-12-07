@@ -242,18 +242,15 @@ function SettingsView() {
         </CardContent>
       </Card>
 
-      {/* Forwarding. Free only, by owner decision: every forward is a
-          free-form message inside the forwarding number's own 24-hour window,
-          which only that person can open, by messaging this number. Nothing
-          here ever sends a paid template. */}
+      {/* Forwarding: never a template (owner decision) — service messages inside the forwarding number's own 24-hour window. */}
       <Card>
         <CardHeader row>
           <div className="space-y-1">
             <CardTitle>Forward messages to a phone</CardTitle>
             <CardDescription>
               Every message a dealer sends this number — text, photo, PDF, voice note, location —
-              is copied to one person's own WhatsApp, with who sent it and when. Free: nothing here
-              is ever sent as a paid template.
+              is copied to one person's own WhatsApp, with who sent it and when. Never sent as a
+              template: forwards are service messages, like your inbox replies.
             </CardDescription>
           </div>
           <Switch checked={!!ss.config?.forwardEnabled}
@@ -272,18 +269,29 @@ function SettingsView() {
             </Field>
           </div>
           <ForwardingStatus st={fwdStatus} />
+          <ServiceHistory months={fwdStatus?.service} />
           <p className="text-xs text-muted-foreground">
-            <strong>Why it pauses:</strong> WhatsApp only lets this number send that person free
-            messages for 24 hours after <em>they</em> last messaged this number. When the 24 hours run
-            out, new messages wait here — nothing is lost — and all go out, oldest first, the moment
-            they send anything ("ok" is enough). The reminder goes out while forwarding still works,
-            so it is free too; replying to it keeps forwarding on for another 24 hours.
+            <strong>Why it pauses:</strong> WhatsApp only lets this number send that person
+            non-template messages for 24 hours after <em>they</em> last messaged this number. When the
+            24 hours run out, new messages wait here — nothing is lost — and all go out, oldest first,
+            the moment they send anything ("ok" is enough). The reminder goes out while forwarding
+            still works; replying to it keeps forwarding on for another 24 hours.
+          </p>
+          <p className="text-xs text-muted-foreground">
+            <strong>What it costs:</strong> forwards, the reminder and your inbox replies are service
+            messages. Meta gives this number the first 1,000 delivered each month (India time) free,
+            then charges about ₹0.115 each — and if the WhatsApp account has no payment method, Meta
+            stops delivering them after the 1,000th. This app counts them and warns at 800 and 1,000;
+            it never holds one back.
           </p>
           <p className="text-xs text-muted-foreground">
             Not forwarded: "Unsupported message" (view-once photos, polls, live location — WhatsApp
             does not pass these on) and that person's own messages. Files go through the same safety
-            check as the inbox; a file that fails it arrives as a note instead. Forwards go out about
-            one every 6 seconds, the most WhatsApp allows to one person.
+            check as the inbox; a file that fails it arrives as a note instead. A file WhatsApp will
+            not carry (a zip, for one) arrives as a private download link that works for 24 hours —
+            set <span className="font-mono">PUBLIC_URL</span> in .env to turn links on. At most 10 files
+            an hour are forwarded from one sender; the rest are summed up in one note. Forwards go out
+            about one every 6 seconds, the most WhatsApp allows to one person.
           </p>
           <Button size="sm" onClick={() => saveForwarding()}>Save forwarding</Button>
         </CardContent>
@@ -404,6 +412,43 @@ function SettingsView() {
   );
 }
 
+// Service messages per IST month, newest first: counted and estimated, never held back (owner decision).
+function ServiceHistory({ months }) {
+  if (!months?.length) return null;
+  const m = months[0];
+  const cur = m.currency || '₹';
+  const warn = m.delivered >= m.warnAt;
+  return (
+    <div className={cn('rounded-md border px-3 py-2 text-xs space-y-1',
+      warn ? 'border-warning/50 bg-warning/10' : 'border-border')}>
+      <p className="font-medium">
+        Service messages in {m.label}: {num(m.delivered)} delivered of {num(m.freeTier)} free
+        {m.freeLeft > 0 ? ` · ${num(m.freeLeft)} left` : ` · free tier used up — about ${money(m.estimate, cur)} so far`}
+      </p>
+      <p className="text-muted-foreground">
+        Replies, inbox files, forwards and reminders, counted when delivered. Past the free 1,000,
+        about {cur}{m.rate} each. "Paid" is what Meta itself marked as charged.
+      </p>
+      <table className="w-full tabular-nums">
+        <thead className="text-muted-foreground">
+          <tr><th className="text-left font-normal">Month</th><th className="text-right font-normal">Delivered</th>
+              <th className="text-right font-normal">Free</th><th className="text-right font-normal">Paid</th>
+              <th className="text-right font-normal">Estimate</th></tr>
+        </thead>
+        <tbody>
+          {months.map(r => (
+            <tr key={r.key} className={r.delivered ? '' : 'text-muted-foreground'}>
+              <td>{r.label}</td><td className="text-right">{num(r.delivered)}</td>
+              <td className="text-right">{num(r.free)}</td><td className="text-right">{num(r.paid)}</td>
+              <td className="text-right">{money(r.estimate, r.currency || cur)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 // The one live line under Settings › Forwarding. Every time is rendered against
 // the reader's clock (whenIST), so "today"/"tomorrow" are always right. The
 // headline is never green while nothing is actually going out: an open window
@@ -446,6 +491,7 @@ function ForwardingStatus({ st }) {
   if (st.pending) lines.push(`${num(st.pending)} message${st.pending === 1 ? '' : 's'} waiting to be forwarded.`);
   if (st.pending && st.headError && st.headError !== st.blocked) lines.push(`Last problem: ${st.headError}`);
   if (st.lastSentAt) lines.push(`Last forwarded ${whenIST(st.lastSentAt, now)}.`);
+  if (st.capped) lines.push(`${num(st.capped)} file${st.capped === 1 ? '' : 's'} not forwarded in the last day — over ${num(st.capPerHour)} an hour from one sender. They are in the inbox.`);
   const gaveUp = st.gaveUp || [];
   return (
     <div className={cn('rounded-md border px-3 py-2 text-xs space-y-0.5',

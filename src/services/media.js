@@ -521,8 +521,8 @@ async function uploadMedia(buf, mime, filename) {
     form.append('messaging_product', 'whatsapp');
     form.append('type', mime);
     // No Content-Type header below on purpose: fetch sets it, with the
-    // multipart boundary, only when we leave it alone.
-    form.append('file', new Blob([buf], { type: mime }), filename);
+    // multipart boundary, only when we leave it alone. A Blob (fs.openAsBlob) streams from disk instead of being copied.
+    form.append('file', buf instanceof Blob ? buf : new Blob([buf], { type: mime }), filename);
 
     const res = await fetch(
       `https://graph.facebook.com/${CFG.apiVersion}/${CFG.phoneNumberId}/media`,
@@ -571,12 +571,13 @@ const inboundRow = db.prepare(`
     FROM media md JOIN messages m ON m.wamid = md.wamid
    WHERE md.media_id = ?
 `);
+// Only onto a row with no bytes yet: a fetch that lost a race must never overwrite, or demote, the file that won it.
 const setInboundFile = db.prepare(`
   UPDATE media SET path = ?, downloaded_at = ?,
                    risk = ?, risk_reason = ?, sniffed_mime = ?,
                    scan_status = ?, scan_signature = ?, scan_at = ?,
                    provisional = ?
-   WHERE media_id = ?`);
+   WHERE media_id = ? AND path IS NULL`);
 const setInboundVerdict = db.prepare(
   'UPDATE media SET scan_status = ?, scan_signature = ?, scan_at = ? WHERE media_id = ?');
 // provisional goes back to 0 alongside the path: a row with no bytes is not
@@ -727,7 +728,18 @@ function freeBytes(dir) {
 // checksum, the virus scan, the classification — happens either way, because a
 // file an operator is only LOOKING at is still a file that arrived on this
 // machine from a stranger. The flag is about storage policy, never about trust.
-async function saveInbound(mediaId, { provisional = false } = {}) {
+// One fetch per media id at a time (B4): a Save landing mid-download waits, then promotes the row instead of racing it.
+const fetching = new Map();
+async function saveInbound(mediaId, opts = {}) {
+  const key = String(mediaId);
+  while (fetching.has(key)) await fetching.get(key);
+  const p = saveInboundNow(key, opts).catch(e => ({ ok: false, error: `Could not save the file: ${e.message}` }))
+    .finally(() => fetching.delete(key));
+  fetching.set(key, p);
+  return p;
+}
+
+async function saveInboundNow(mediaId, { provisional = false } = {}) {
   const row = getInbound(mediaId);
   if (!row) return { ok: false, error: `No inbound media found for ${mediaId}` };
   // Already here. A Preview on a kept file must not demote it back to
@@ -845,8 +857,10 @@ async function saveInbound(mediaId, { provisional = false } = {}) {
     // 0600, because customer media on a shared host has no business being
     // readable by every other account on it.
     fs.writeFileSync(path.join(MEDIA_DIR, name), buf, { mode: 0o600 });
-    setInboundFile.run(name, Date.now(), verdict.tier, verdict.reason, verdict.sniffed,
-      scan.status, scan.signature, Date.now(), provisional ? 1 : 0, row.media_id);
+    const wrote = setInboundFile.run(name, Date.now(), verdict.tier, verdict.reason, verdict.sniffed,
+      scan.status, scan.signature, Date.now(), provisional ? 1 : 0, row.media_id).changes;
+    // Same bytes, same sha-named file: another writer got there first, and its row (kept or not) stands.
+    if (!wrote) return { ok: true, media: getInbound(mediaId), already: true };
 
     log('info', `${provisional ? 'Fetched' : 'Saved'} inbound ${row.mime_type || 'file'} from message ${row.wamid}`
               + ` — risk ${verdict.tier}, scan ${scan.status}${provisional ? ', not kept' : ''}`);

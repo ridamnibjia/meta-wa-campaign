@@ -2624,16 +2624,18 @@ test('nodeVersionOk — 22.5 and above accepted, anything below rejected', () =>
 test('the schema creates every table', () => {
   const d = openDb(':memory:');
   const names = d.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map(r => r.name);
-  assert.deepEqual(names, ['audit_log', 'campaign_runs', 'contacts', 'csv_uploads', 'forward_reminders', 'forwards', 'media', 'media_assets',
-                           'messages', 'run_recipients', 'suppressed', 'templates', 'threads',
-                           'webhook_events']);
+  assert.deepEqual(names, ['audit_log', 'campaign_runs', 'contacts', 'csv_uploads', 'forward_cap_notes', 'forward_links',
+                           'forward_reminders', 'forwards', 'media', 'media_assets', 'messages', 'run_recipients',
+                           'service_notices', 'suppressed', 'templates', 'threads', 'webhook_events']);
 });
 test('the schema creates the thread and run indexes', () => {
   const d = openDb(':memory:');
   const names = d.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'idx_%' ORDER BY name").all().map(r => r.name);
-  assert.deepEqual(names, ['idx_audit_at', 'idx_contacts_enabled', 'idx_forwards_pending', 'idx_forwards_sent', 'idx_media_path', 'idx_media_wamid', 'idx_messages_asset', 'idx_messages_cap',
-                           'idx_messages_run', 'idx_messages_thread',
-                           'idx_run_recipients_pending', 'idx_run_recipients_retry',
+  assert.deepEqual(names, ['idx_audit_at', 'idx_contacts_enabled', 'idx_forward_links_expiry', 'idx_forward_links_media',
+                           'idx_forwards_pending', 'idx_forwards_sent', 'idx_forwards_sent_at', 'idx_forwards_unnoted',
+                           'idx_media_path', 'idx_media_wamid',
+                           'idx_messages_asset', 'idx_messages_cap', 'idx_messages_run', 'idx_messages_service',
+                           'idx_messages_thread', 'idx_run_recipients_pending', 'idx_run_recipients_retry',
                            'idx_run_recipients_seq', 'idx_webhook_unprocessed']);
 });
 // The two indexes the loop's per-message queries actually need, asserted on the
@@ -9178,6 +9180,484 @@ console.log('\nfile risk classification');
     for (const bad of [undefined, null, {}, { mime: 123 }, { filename: {} }, { bytes: 'not a buffer' }]) {
       assert.ok(TIERSET.has(classify(bad).tier));
     }
+  });
+}
+
+console.log('\nforwarding hardening — download links, the service-message count, races, the flood cap');
+{
+  const FW = require('./src/services/forward');
+  const LK = require('./src/services/links');
+  const SC = require('./src/services/servicecount');
+  const DL = require('./src/routes/download');
+  const { processEnvelope } = require('./src/services/ingest');
+  const { parsePublicUrl, MEDIA_LIMITS: ML } = require('./src/config');
+  const { sweepOnce } = require('./src/services/retention');
+  const { istDateTime } = require('./src/lib/schedule');
+  const fsh = require('fs');
+  const MIRROR = '919000000097', DEALER = '919000000021', DEALER2 = '919000000022';
+  let hseq = 0;
+  const uid = p => `wamid.hard.${p}.${Date.now()}.${++hseq}`;
+  const tsOf = at => String(Math.floor(at / 1000));
+  const sha64 = b => crypto.createHash('sha256').update(b).digest('base64');
+  const shaHex = b => crypto.createHash('sha256').update(b).digest('hex');
+  const envOf = (messages, name = 'Rahul') => ({ object: 'whatsapp_business_account', entry: [{ changes: [{
+    field: 'messages', value: { messages, contacts: messages.map(m => ({ wa_id: m.from, profile: { name } })) } }] }] });
+  const txt = (from, body, at = Date.now()) => ({ id: uid('in'), from, timestamp: tsOf(at), type: 'text', text: { body } });
+  const doc = (from, mid, bytes, mime, filename, caption) => ({ id: uid('in'), from, timestamp: tsOf(Date.now()), type: 'document',
+    document: { id: mid, mime_type: mime, filename, sha256: sha64(bytes), ...(caption ? { caption } : {}) } });
+  const img = (from, mid, bytes) => ({ id: uid('in'), from, timestamp: tsOf(Date.now()), type: 'image',
+    image: { id: mid, mime_type: 'image/jpeg', sha256: sha64(bytes) } });
+  const jpegOf = tag => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10]), Buffer.from(`JFIF-${tag}-${Date.now()}-${++hseq}`)]);
+  const zipOf = tag => Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from(`ZIP-${tag}-${Date.now()}-${++hseq}`)]);
+  const rowOf = wamid => db.prepare('SELECT * FROM forwards WHERE wamid = ?').get(wamid);
+  const linksFor = mid => db.prepare('SELECT * FROM forward_links WHERE media_id = ?').all(mid);
+  const fresh = (cfg = {}) => {
+    db.exec('DELETE FROM forwards; DELETE FROM forward_reminders; DELETE FROM forward_links; DELETE FROM forward_cap_notes;');
+    db.prepare('DELETE FROM threads WHERE wa_id = ?').run(MIRROR);
+    Object.assign(S.config, { forwardEnabled: true, forwardTo: MIRROR, forwardRemindMins: 0, forwardEnabledAt: 0 }, cfg);
+    FW.settingsChanged();
+    FW.PACE.gapMs = 0;
+  };
+  const off = () => Object.assign(S.config, { forwardEnabled: false, forwardTo: '', forwardRemindMins: 120 });
+  const openWindow = (agoMs = 60 * 1000) => {
+    const at = Date.now() - agoMs;
+    db.prepare(`INSERT INTO threads (wa_id, name, unread, last_inbound_at, last_at) VALUES (?, 'Sarah', 0, ?, ?)
+      ON CONFLICT(wa_id) DO UPDATE SET last_inbound_at = excluded.last_inbound_at`).run(MIRROR, at, at);
+  };
+  const bodyText = s => s.text?.body || s.image?.caption || s.document?.caption || '';
+
+  // A fake Graph that serves each media id its own bytes, and can hold the first CDN download open.
+  const graph = (opts = {}) => {
+    const sent = [], uploads = [], downloads = [];
+    const files = new Map();
+    const real = global.fetch;
+    global.fetch = async (url, o) => {
+      url = String(url);
+      if (url.startsWith('http://127.0.0.1')) return real(url, o);
+      if (url.endsWith('/messages')) {
+        const body = JSON.parse(o.body);
+        sent.push(body);
+        const r = opts.onSend?.(body, sent.length);
+        if (r) return { ok: false, status: r.status ?? 400, json: async () => r.json };
+        const id = uid('out');
+        await opts.afterAccept?.(id, body);
+        return { ok: true, status: 200, json: async () => ({ messages: [{ id }] }) };
+      }
+      if (url.endsWith('/media')) {
+        uploads.push({ type: o.body.get('type') });
+        const r = opts.onUpload?.(o.body.get('type'));
+        if (r) return { ok: true, status: 200, json: async () => r };
+        return { ok: true, status: 200, json: async () => ({ id: `up-${++hseq}` }) };
+      }
+      if (url.includes('lookaside')) {
+        const mid = decodeURIComponent(url.split('/').pop());
+        downloads.push(mid);
+        if (downloads.length === 1 && opts.holdFirst) await opts.holdFirst;
+        const f = files.get(mid) || opts;
+        return { ok: true, status: 200, arrayBuffer: async () => f.bytes, headers: new Headers() };
+      }
+      const mid = decodeURIComponent(url.split('/').pop());
+      const f = files.get(mid) || opts;
+      return { ok: true, status: 200, headers: new Headers(), json: async () => ({
+        url: `https://lookaside.fbsbx.com/whatsapp/${encodeURIComponent(mid)}`, mime_type: f.mime, file_size: f.bytes.length }) };
+    };
+    return { sent, uploads, downloads, files, restore: () => { global.fetch = real; } };
+  };
+  const withPublicUrl = async (url, fn) => {
+    const saved = CFG.publicUrl; CFG.publicUrl = url;
+    try { return await fn(); } finally { CFG.publicUrl = saved; }
+  };
+  const linkRe = /Download \(expires ([^)]+)\): https:\/\/wa\.example\.test\/f\/([A-Za-z0-9_-]{43})(?:\n|$)/;
+
+  test('PUBLIC_URL must be an https:// address with no credentials, query or fragment — anything else leaves links off', () => {
+    assert.equal(parsePublicUrl('https://wa.example.test/'), 'https://wa.example.test');
+    assert.equal(parsePublicUrl(' https://wa.example.test/app/ '), 'https://wa.example.test/app');
+    for (const bad of ['', undefined, 'http://wa.example.test', 'wa.example.test', 'ftp://wa.example.test',
+      'https://user:pw@wa.example.test', 'https://wa.example.test/?a=1', 'https://wa.example.test/#x', 'javascript:alert(1)']) {
+      assert.equal(parsePublicUrl(bad), '', `a link sent to a phone must be https and nothing else: ${bad}`);
+    }
+  });
+
+  testAsync('a zip is forwarded as a private download link — no upload, only the token\'s hash kept, the bytes kept for the link', async () => {
+    fresh(); openWindow();
+    const zip = zipOf('parts');
+    const g = graph({ bytes: zip, mime: 'application/zip' });
+    try {
+      await withPublicUrl('https://wa.example.test', async () => {
+        const mid = uid('media');
+        const m = doc(DEALER, mid, zip, 'application/zip', 'parts list.zip', 'all the parts we need');
+        processEnvelope(envOf([m]));
+        await FW.kick();
+        assert.equal(g.uploads.length, 0, 'Meta /media does not take archives — uploading one only fails, which is why every zip used to arrive as "skipped"');
+        assert.equal(g.sent.length, 1);
+        assert.equal(g.sent[0].type, 'text');
+        const body = g.sent[0].text.body;
+        assert.match(body, /^From Rahul \(\+919000000021\) · /, 'the usual header: who wrote and when');
+        assert.match(body, /\[Document: parts list\.zip, \d+(\.\d)? (B|KB|MB)\]/, 'name and size, so the mirror knows what the link is');
+        assert.match(body, /all the parts we need/, 'the dealer\'s caption still arrives');
+        const lm = linkRe.exec(body);
+        assert.ok(lm, `the link must be in the message: ${body}`);
+        const token = lm[2];
+        const rows = linksFor(mid);
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].token_hash, shaHex(Buffer.from(token)), 'the row holds the token\'s SHA-256');
+        assert.ok(!JSON.stringify(rows[0]).includes(token), 'and never the token itself — a copied database must not be a set of working links');
+        assert.ok(Math.abs(rows[0].expires_at - (Date.now() + 24 * 3600 * 1000)) < 60 * 1000, 'expires 24 hours from now');
+        assert.equal(lm[1], istDateTime(rows[0].expires_at), 'the expiry is named in IST, with its date');
+        assert.equal(rows[0].filename, 'parts list.zip');
+        assert.equal(rows[0].size, zip.length);
+        const outBodies = db.prepare("SELECT body FROM messages WHERE wa_id = ? AND dir = 'out'").all(MIRROR).map(r => r.body);
+        assert.ok(outBodies.length && outBodies.every(b => !b.includes(token)), 'the transcript copy of the forward must not carry the working token either');
+        assert.ok(getInbound(mid).path, 'the bytes outlive the forward — they must be there when the link is opened');
+        assert.ok(rowOf(m.id).sent_at, 'the forward is settled');
+      });
+    } finally { g.restore(); off(); }
+  });
+
+  testAsync('without PUBLIC_URL a zip arrives as a note naming the fix; a blocked file never gets a link', async () => {
+    fresh(); openWindow();
+    const zip = zipOf('nourl');
+    const g = graph({ bytes: zip, mime: 'application/zip' });
+    try {
+      await withPublicUrl('', async () => {
+        const mid = uid('media');
+        processEnvelope(envOf([doc(DEALER, mid, zip, 'application/zip', 'catalogue.zip')]));
+        await FW.kick();
+        assert.equal(g.uploads.length, 0);
+        assert.match(g.sent.at(-1).text.body, /catalogue\.zip.*not forwarded.*set PUBLIC_URL in \.env to enable download links/s,
+          'the note names the one setting that turns links on');
+        assert.equal(linksFor(mid).length, 0);
+        assert.equal(getInbound(mid).path, null, 'with no link to serve, the bytes go as soon as the note does');
+      });
+      await withPublicUrl('https://wa.example.test', async () => {
+        const exe = Buffer.concat([Buffer.from('MZ'), Buffer.alloc(64, 2)]);
+        const mid = uid('media');
+        g.files.set(mid, { bytes: exe, mime: 'application/x-msdownload' });
+        processEnvelope(envOf([doc(DEALER, mid, exe, 'application/x-msdownload', 'invoice.exe')]));
+        await FW.kick();
+        assert.equal(linksFor(mid).length, 0, 'a file this app blocks must never become a link on someone\'s phone');
+        assert.match(g.sent.at(-1).text.body, /invoice\.exe\] not forwarded — /);
+      });
+    } finally { g.restore(); off(); }
+  });
+
+  testAsync('a supported document Meta refuses to take back (131053) goes as a link instead of a note', async () => {
+    fresh(); openWindow();
+    const docx = zipOf('docx');
+    const g = graph({ bytes: docx, mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      onUpload: () => ({ error: { code: 131053, message: 'Media upload error' } }) });
+    try {
+      await withPublicUrl('https://wa.example.test', async () => {
+        const mid = uid('media');
+        processEnvelope(envOf([doc(DEALER, mid, docx, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'quote.docx')]));
+        await FW.kick();
+        assert.equal(g.uploads.length, 1, 'a supported type is still tried as a file first');
+        assert.ok(linkRe.test(g.sent.at(-1).text.body), 'an upload Meta refuses for the file itself is not worth retrying — the link is');
+        assert.equal(linksFor(mid).length, 1);
+      });
+    } finally { g.restore(); off(); }
+  });
+
+  // Puts real bytes on disk for a media row and mints a link for it, the way a forward does.
+  const seedLinked = async ({ filename = 'parts.zip', ownBytes = true, keep = false } = {}) => {
+    const zip = zipOf('route');
+    const mid = uid('media');
+    const g = graph({ bytes: zip, mime: 'application/zip' });
+    try {
+      recordInbound(doc(DEALER, mid, zip, 'application/zip', filename), 'Rahul');
+      const got = await saveInbound(mid, { provisional: !keep });
+      assert.equal(got.ok, true, got.error);
+    } finally { g.restore(); }
+    const l = LK.createLink({ mediaId: mid, wamid: getInbound(mid).wamid, filename, size: zip.length, ownBytes });
+    return { zip, mid, ...l };
+  };
+  const serve = async fn => {
+    const savedPw = CFG.appPassword; CFG.appPassword = 'locked-for-the-test';
+    const s = http.createServer(app);
+    await new Promise(r => s.listen(0, r));
+    DL._resetLimit();
+    try { return await fn(`http://127.0.0.1:${s.address().port}`); }
+    finally { s.close(); CFG.appPassword = savedPw; DL._resetLimit(); }
+  };
+
+  testAsync('GET /f/:token serves the file as a download-only attachment, outside the password, and counts it', async () => {
+    const { zip, token, hash } = await seedLinked({ filename: 'parts "list"\r\n.zip' });
+    await serve(async base => {
+      const res = await fetch(`${base}/f/${token}`);
+      assert.equal(res.status, 200, 'the link works without a session — the mirror\'s phone has none');
+      assert.equal(res.headers.get('content-type'), 'application/octet-stream', 'never a type a browser would render');
+      assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(res.headers.get('content-security-policy'), "sandbox; default-src 'none'");
+      assert.equal(res.headers.get('cache-control'), 'no-store', 'a capability link must not sit in a shared cache');
+      assert.equal(res.headers.get('referrer-policy'), 'no-referrer', 'the token must not leak to the next site as a Referer');
+      const cd = res.headers.get('content-disposition');
+      assert.match(cd, /^attachment; filename="[^"\r\n]*"; filename\*=UTF-8''/, `a customer's filename cannot break the header: ${cd}`);
+      assert.ok(Buffer.from(await res.arrayBuffer()).equals(zip), 'the exact bytes the dealer sent');
+      assert.equal(db.prepare('SELECT downloads FROM forward_links WHERE token_hash = ?').get(hash).downloads, 1);
+      assert.equal((await fetch(`${base}/api/state`)).status, 401, 'and the rest of the app is still behind the password');
+    });
+  });
+
+  testAsync('an unknown, a malformed and an expired token all get the same 404; a stored path outside MEDIA_DIR is refused', async () => {
+    const { token, hash, mid } = await seedLinked();
+    await serve(async base => {
+      const answers = [];
+      for (const t of ['A'.repeat(43), 'short', `${token.slice(0, -1)}${token.endsWith('A') ? 'B' : 'A'}`]) {
+        const r = await fetch(`${base}/f/${encodeURIComponent(t)}`);
+        answers.push([r.status, await r.text(), r.headers.get('cache-control')]);
+      }
+      db.prepare('UPDATE forward_links SET expires_at = ? WHERE token_hash = ?').run(Date.now() - 1, hash);
+      const exp = await fetch(`${base}/f/${token}`);
+      answers.push([exp.status, await exp.text(), exp.headers.get('cache-control')]);
+      for (const a of answers) {
+        assert.deepEqual(a, answers[0], 'expired and unknown must be indistinguishable, or the 404 confirms a token once existed');
+      }
+      assert.equal(answers[0][0], 404);
+
+      db.prepare('UPDATE forward_links SET expires_at = ? WHERE token_hash = ?').run(Date.now() + 3600 * 1000, hash);
+      const savedPath = getInbound(mid).path;
+      db.prepare('UPDATE media SET path = ? WHERE media_id = ?').run('../../escape.zip', mid);
+      const esc = await fetch(`${base}/f/${token}`);
+      assert.equal(esc.status, 404, 'a path column that escapes MEDIA_DIR must never be streamed');
+      db.prepare('UPDATE media SET path = ? WHERE media_id = ?').run(savedPath, mid);
+    });
+  });
+
+  testAsync('the link route is rate-limited per caller, before any lookup', async () => {
+    const { token } = await seedLinked();
+    const saved = DL.LINK_RATE.max;
+    DL.LINK_RATE.max = 3;
+    try {
+      await serve(async base => {
+        const codes = [];
+        for (let i = 0; i < 5; i++) codes.push((await fetch(`${base}/f/${i < 2 ? token : 'B'.repeat(43)}`)).status);
+        assert.deepEqual(codes, [200, 200, 404, 429, 429], 'a caller guessing tokens is cut off after a handful of tries');
+      });
+    } finally { DL.LINK_RATE.max = saved; }
+  });
+
+  testAsync('the hourly sweep keeps a linked file past the preview window, then removes link and bytes together — never a kept file', async () => {
+    const own = await seedLinked();
+    const kept = await seedLinked({ keep: true });
+    const age = mid => db.prepare('UPDATE media SET downloaded_at = ? WHERE media_id = ?')
+      .run(Date.now() - (ML.previewHours + 2) * 3600 * 1000, mid);
+    age(own.mid);
+    sweepOnce();
+    assert.ok(getInbound(own.mid).path, 'a live link outranks the preview clock: the bytes must outlive the link');
+    db.prepare('UPDATE forward_links SET expires_at = ? WHERE media_id IN (?, ?)').run(Date.now() - 1, own.mid, kept.mid);
+    sweepOnce();
+    assert.equal(linksFor(own.mid).length, 0, 'an expired link row is removed');
+    assert.equal(getInbound(own.mid).path, null, 'and the bytes the forward fetched for it go with it');
+    assert.equal(linksFor(kept.mid).length, 0);
+    assert.ok(getInbound(kept.mid).path, 'a file an operator kept is never deleted by a forward\'s link expiring');
+    assert.ok(fsh.existsSync(inboundPath(getInbound(kept.mid))));
+  });
+
+  // ── The monthly service-message count ──────────────────────────────────────
+  const IST = 5.5 * 3600 * 1000;
+  const istAt = (y, mo, d, h = 12) => Date.UTC(y, mo - 1, d, h) - IST;
+  const seedDelivered = (start, n, { type = 'text', pricing = i => ['free_customer_service', 'service'], dir = 'out', status = 'delivered' } = {}) => {
+    const ins = db.prepare(`INSERT INTO messages (wamid, wa_id, dir, type, body, at, status, status_at, delivered_at, pricing_type, pricing_category)
+      VALUES (?, ?, ?, ?, 'x', ?, ?, ?, ?, ?, ?)`);
+    db.exec('BEGIN');
+    try {
+      for (let i = 0; i < n; i++) {
+        const at = start + i * 1000;
+        const [pt, pc] = pricing(i) || [null, null];
+        ins.run(uid('svc'), DEALER, dir, type, at, status, at, status === 'delivered' || status === 'read' ? at : null, pt, pc);
+      }
+      db.exec('COMMIT');
+    } catch (e) { db.exec('ROLLBACK'); throw e; }
+  };
+
+  test('a status\'s pricing is written to its message the first time it appears, and a redelivery or a later status never rewrites it', () => {
+    const id = uid('price');
+    recordOutbound({ wamid: id, waId: DEALER, name: 'Rahul', type: 'text', body: 'thanks' });
+    const t0 = Date.now();
+    applyStatus({ id, status: 'sent', timestamp: tsOf(t0),
+      pricing: { billable: false, pricing_model: 'PMP', type: 'free_customer_service', category: 'service', subtype: 'free_tier' } });
+    applyStatus({ id, status: 'delivered', timestamp: tsOf(t0 + 2000),
+      pricing: { billable: true, pricing_model: 'PMP', type: 'regular', category: 'service' } });
+    applyStatus({ id, status: 'read', timestamp: tsOf(t0 + 9000) });
+    applyStatus({ id, status: 'delivered', timestamp: tsOf(t0 + 20000) });   // a replay
+    const r = db.prepare('SELECT pricing_type, pricing_category, billable, delivered_at, status FROM messages WHERE wamid = ?').get(id);
+    assert.equal(r.pricing_type, 'free_customer_service', 'first written wins — a replay must not reprice history');
+    assert.equal(r.pricing_category, 'service');
+    assert.equal(r.billable, 0);
+    assert.equal(r.status, 'read');
+    assert.equal(r.delivered_at, Math.floor((t0 + 2000) / 1000) * 1000,
+      'delivered_at is when it was DELIVERED — a later read must not move it into another month');
+  });
+
+  test('the month\'s service count is derived from delivered non-template rows only, with Meta\'s own paid/free split and the crossing times', () => {
+    const start = istAt(2025, 3, 1, 0) + 60 * 1000;
+    seedDelivered(start, 1010, { pricing: i => (i < 1000 ? ['free_customer_service', 'service'] : ['regular', 'service']) });
+    seedDelivered(start, 3, { type: 'template', pricing: () => ['regular', 'marketing'] });
+    seedDelivered(start, 2, { dir: 'in', pricing: () => null });
+    seedDelivered(start, 2, { status: 'sent', pricing: () => null });
+    seedDelivered(istAt(2025, 4, 1, 0) + 1000, 4);   // next month
+    seedDelivered(istAt(2025, 3, 1, 0) - 1000, 1);   // the last second of February, IST
+    const m = SC.serviceMonth(istAt(2025, 3, 20));
+    assert.equal(m.key, '2025-03');
+    assert.equal(m.delivered, 1010, 'templates, inbound rows, undelivered rows and other months are not service messages delivered this month');
+    assert.equal(m.free, 1000);
+    assert.equal(m.paid, 10, 'Meta\'s own word on what it charged — type regular, category service');
+    assert.equal(m.unpriced, 0);
+    assert.equal(m.freeLeft, 0);
+    assert.equal(m.estimate, 1.15, '10 past the free 1,000 at ₹0.115');
+    assert.equal(m.crossed.warnAt, start + 799 * 1000, 'the 800th delivery is when the warning became true');
+    assert.equal(m.crossed.freeUsedAt, start + 999 * 1000, 'the 1,000th delivery is when the free tier ran out');
+    const h = SC.serviceHistory(istAt(2025, 4, 10), 12);
+    assert.equal(h.length, 12, 'a record for every month, empty ones included');
+    assert.equal(h[0].key, '2025-04');
+    assert.equal(h[0].delivered, 4);
+    assert.equal(h[1].key, '2025-03');
+    assert.equal(h[1].delivered, 1010);
+    assert.equal(h[2].key, '2025-02');
+    assert.equal(h[2].delivered, 1, 'IST month boundaries, not the server\'s zone');
+    db.exec("DELETE FROM messages WHERE wamid LIKE 'wamid.hard.svc.%'");
+  });
+
+  test('the month\'s count is a range seek on idx_messages_service, not a scan of all history', () => {
+    const plan = db.prepare(`EXPLAIN QUERY PLAN ${SC.SERVICE_MONTH_SQL}`).all(0, 1).map(r => r.detail).join(' | ');
+    assert.match(plan, /SEARCH messages USING COVERING INDEX idx_messages_service/,
+      `buildState asks this on every broadcast, so it must be a covering range seek — plan: ${plan}`);
+  });
+
+  test('each threshold is noted once per month — a second check, or a reboot, says nothing new', () => {
+    const before = S.logs.length;
+    seedDelivered(istAt(2025, 5, 2), 799);
+    const id = uid('cross');
+    recordOutbound({ wamid: id, waId: DEALER, name: 'Rahul', type: 'text', body: 'ok', at: istAt(2025, 5, 3) });
+    applyStatus({ id, status: 'delivered', timestamp: tsOf(istAt(2025, 5, 3, 13)) });
+    const said = S.logs.slice(before).filter(l => /Service messages/.test(l.msg));
+    assert.equal(said.length, 1, 'the delivery that makes it 800 says so, in the log the operator reads');
+    assert.equal(said[0].level, 'warn');
+    assert.match(said[0].msg, /800 of the 1,000 free .*May 2025/);
+    assert.match(said[0].msg, /Nothing is held back/i, 'count and warn only — owner decision');
+    assert.deepEqual(SC.noteServiceThresholds(istAt(2025, 5, 3, 14)), [], 'claimed already: a reboot must not repeat it');
+    seedDelivered(istAt(2025, 5, 10), 200, { pricing: () => ['regular', 'service'] });
+    assert.deepEqual(SC.noteServiceThresholds(istAt(2025, 5, 10, 14)), [1000]);
+    assert.match(S.logs.at(-1).msg, /1,000 free .*May 2025.* used up/);
+    assert.deepEqual(SC.noteServiceThresholds(istAt(2025, 5, 11)), []);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM service_notices WHERE month = '2025-05'").get().n, 2,
+      'one claim row per threshold per month — the record of when each was noted');
+    db.exec("DELETE FROM messages WHERE wamid LIKE 'wamid.hard.svc.%'");
+  });
+
+  test('buildState publishes this month\'s service count for the dashboard tile', () => {
+    const s = buildState();
+    assert.ok(s.service, 'the dashboard tile reads it from the state snapshot');
+    for (const k of ['key', 'label', 'delivered', 'paid', 'free', 'freeTier', 'freeLeft', 'estimate', 'rate', 'currency']) {
+      assert.ok(k in s.service, `service.${k}`);
+    }
+    assert.equal(s.service.freeTier, 1000);
+    assert.equal(s.service.rate, PRICES.SERVICE);
+    assert.equal(PRICES.SERVICE, 0.115, 'India\'s service rate in INR');
+  });
+
+  // ── B4: a Save landing while a forward is still fetching the same file ──────
+  testAsync('a Save landing while a forward is still fetching keeps the file — one download, never demoted, never deleted', async () => {
+    fresh(); openWindow();
+    let release;
+    const hold = new Promise(r => { release = r; });
+    const jpeg = jpegOf('race');
+    const g = graph({ bytes: jpeg, mime: 'image/jpeg', holdFirst: hold });
+    try {
+      const mid = uid('media');
+      processEnvelope(envOf([img(DEALER, mid, jpeg)]));
+      const fwd = FW.kick();
+      for (let i = 0; i < 50 && g.downloads.length === 0; i++) await new Promise(r => setImmediate(r));
+      assert.equal(g.downloads.length, 1, 'the forward is mid-download');
+      const save = saveInbound(mid);              // the operator presses Save now
+      await new Promise(r => setImmediate(r));
+      release();
+      const saved = await save;
+      await fwd;
+      assert.equal(saved.ok, true, saved.error);
+      assert.equal(g.downloads.length, 1, 'one fetch per media id at a time — the Save waits for the forward\'s download');
+      const row = getInbound(mid);
+      assert.ok(row.path, 'a file an operator kept must never be deleted by a forward');
+      assert.equal(row.provisional, 0, 'and never demoted back to a 24-hour preview');
+      assert.ok(fsh.existsSync(inboundPath(row)));
+      assert.equal(g.sent.at(-1).type, 'image', 'the forward still went');
+    } finally { g.restore(); off(); }
+  });
+
+  // ── B11: an inbox send refused before its own bookkeeping ran ───────────────
+  testAsync('an inbox reply Meta refuses before it is recorded is stored as refused and reported — not "sent" forever', async () => {
+    const MARCO = '919000000023';
+    const now = Date.now();
+    db.prepare('INSERT OR REPLACE INTO threads (wa_id, name, unread, last_inbound_at, last_at) VALUES (?, ?, 0, ?, ?)').run(MARCO, 'Marco', now, now);
+    let wamid;
+    const g = graph({ afterAccept: id => {
+      wamid = id;
+      applyStatus({ id, status: 'failed', timestamp: tsOf(Date.now()), recipient_id: MARCO,
+        errors: [{ code: 131000, title: 'Something went wrong' }] });
+    } });
+    try {
+      const r = await sendReply(MARCO, 'it is in stock');
+      const row = db.prepare('SELECT status, error_code FROM messages WHERE wamid = ?').get(wamid);
+      assert.equal(row.status, 'failed', 'the held refusal is claimed by the reply\'s own bookkeeping');
+      assert.equal(row.error_code, 131000);
+      assert.equal(r.ok, false, 'the operator must learn the reply never arrived, and keep the text they typed');
+      assert.match(r.error, /refused/i);
+      assert.ok(!inboxThread(MARCO).messages.some(m => m.id === wamid), 'and the transcript does not show words the customer never got');
+    } finally { g.restore(); }
+  });
+
+  // ── C12: one sender cannot flood the mirror with files ─────────────────────
+  testAsync('a sender\'s files are capped per hour — the rest become one note; texts and other senders are never held', async () => {
+    fresh(); openWindow();
+    const saved = FW.MEDIA_CAP.perHour;
+    FW.MEDIA_CAP.perHour = 3;
+    const g = graph();
+    try {
+      const msgs = [];
+      for (let i = 0; i < 5; i++) {
+        const mid = uid('flood'), bytes = jpegOf(`flood${i}`);
+        g.files.set(mid, { bytes, mime: 'image/jpeg' });
+        msgs.push(img(DEALER, mid, bytes));
+        if (i === 1) msgs.push(txt(DEALER, 'did you get them?'));
+      }
+      const other = uid('other'), ob = jpegOf('other');
+      g.files.set(other, { bytes: ob, mime: 'image/jpeg' });
+      for (const m of msgs) processEnvelope(envOf([m]));
+      processEnvelope(envOf([img(DEALER2, other, ob)], 'Asha'));
+      await FW.kick();
+      const images = g.sent.filter(s => s.type === 'image');
+      assert.equal(images.length, 4, '3 from the flooding sender (the cap) and 1 from someone else');
+      assert.equal(g.downloads.length, 4, 'files over the cap are never downloaded — that is the memory the cap protects');
+      const texts = g.sent.filter(s => s.type === 'text').map(s => s.text.body);
+      assert.ok(texts.some(t => /did you get them\?/.test(t)), 'text is never capped');
+      const notes = texts.filter(t => /more file/.test(t));
+      assert.equal(notes.length, 1, 'one note for the overflow, not one per file');
+      assert.match(notes[0], /\(\+919000000021\) sent 2 more files — see the inbox/, 'the note names who and how many');
+      assert.equal(FW.status().pending, 0, 'nothing left queued');
+
+      const late = uid('late'), lb = jpegOf('late');
+      g.files.set(late, { bytes: lb, mime: 'image/jpeg' });
+      processEnvelope(envOf([img(DEALER, late, lb)]));
+      await FW.kick();
+      assert.equal(g.sent.filter(s => /more file/.test(bodyText(s))).length, 1, 'at most one note per sender per hour');
+
+      db.exec(`UPDATE forward_cap_notes SET noted_at = noted_at - ${3600 * 1000 + 1}`);
+      db.exec(`UPDATE forwards SET sent_at = sent_at - ${3600 * 1000 + 1} WHERE capped_at IS NULL`);
+      await FW.kick();
+      const after = g.sent.filter(s => /more file/.test(bodyText(s)));
+      assert.equal(after.length, 2, 'the hour over, what was held back since is announced too — nothing is lost in silence');
+      assert.match(bodyText(after[1]), /sent 1 more file — see the inbox/);
+    } finally { FW.MEDIA_CAP.perHour = saved; g.restore(); off(); }
+  });
+
+  test('nothing still tells the operator that replies and forwards are free', () => {
+    for (const f of ['public/views/settings.jsx', 'src/services/forward.js', 'README.md']) {
+      const src = fsh.readFileSync(require('path').join(__dirname, f), 'utf8');
+      assert.doesNotMatch(src, /Free: nothing here|free by design|so it is free|FREE ONLY|nothing here ever costs money/i,
+        `${f}: service messages past 1,000 a month are charged — saying "free" is how an owner gets an invoice they did not expect`);
+    }
+    const readme = fsh.readFileSync(require('path').join(__dirname, 'README.md'), 'utf8');
+    assert.doesNotMatch(readme, /charges per conversation/i, 'pricing has been per message since 1 July 2025');
   });
 }
 

@@ -100,5 +100,18 @@ function istDateTime(ms) {
   return `${IST_DAYS[ist.getUTCDay()]} ${ist.getUTCDate()} ${IST_MONTHS[ist.getUTCMonth()]}, ${istClock(ist)}`;
 }
 
+// The IST calendar month holding `at`, moved by `shift` months: Meta resets the free service count at IST midnight on the 1st.
+function istMonth(at = Date.now(), shift = 0) {
+  const ist = new Date(Number(at) + IST_OFFSET_MS);
+  const y = ist.getUTCFullYear(), m = ist.getUTCMonth() + shift;
+  const first = new Date(Date.UTC(y, m, 1));
+  return {
+    start: first.getTime() - IST_OFFSET_MS,
+    end:   Date.UTC(y, m + 1, 1) - IST_OFFSET_MS,
+    key:   `${first.getUTCFullYear()}-${String(first.getUTCMonth() + 1).padStart(2, '0')}`,
+    label: `${IST_MONTHS[first.getUTCMonth()]} ${first.getUTCFullYear()}`,
+  };
+}
+
 module.exports = { deferPastQuietHours, deferIfQuiet, QUIET_WINDOW, IST_OFFSET_MS, startOfIstDay, nextIstMidnight,
-                   istDateTime };
+                   istDateTime, istMonth };

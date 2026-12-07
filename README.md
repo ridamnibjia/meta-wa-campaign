@@ -13,7 +13,7 @@ Send approved WhatsApp marketing templates to bulk contacts using Meta's officia
 - **Warm-up ladder.** A brand-new number climbs `20 → 50 → 100 → 250 → 500 → 1000` per sending day, holds its rung if quality drops to YELLOW or RED, and graduates off the ladder entirely once it has walked the whole thing at good quality.
 - **One-tap opt-out.** A "Stop promotions" button on every template; taps arrive by webhook and disable that contact for campaigns — while leaving them replyable in the inbox.
 - **Two-way inbox with attachments.** Inbound replies are threaded, and you can reply free-form — text or a file — inside Meta's 24-hour customer-service window. Files come from a reusable library, so one price list is uploaded once and sent to any number of contacts.
-- **Forward every enquiry to a phone.** Settings › Forwarding copies each inbound message — text, photo, PDF, voice note, location — to one person's own WhatsApp, free, inside their 24-hour window, with a reminder before it pauses. Nothing waiting is lost when it does.
+- **Forward every enquiry to a phone.** Settings › Forwarding copies each inbound message — text, photo, PDF, voice note, location — to one person's own WhatsApp, inside their 24-hour window, with a reminder before it pauses. Nothing waiting is lost when it does. Forwards are service messages, never templates: 1,000 delivered a month are free, then they are charged per message.
 - **Campaign history, with a downloadable report.** Every past campaign with its start and end, the message body *as it was sent*, and who was reached, delivered to, read by, or missed and why — plus a one-click spreadsheet of the whole thing: totals per outcome, then every contact with Meta's code, how many times they were tried, and what it means.
 - **A retry ladder that respects the night — and Meta's clock.** A failure about the moment rather than about the number goes back on the queue, entered both from the send response *and* from the late `failed` webhook Meta actually uses. Transient faults retry three hours apart; the per-user marketing cap (`131049`) retries once a day, because Meta asks for 24 hours between attempts and blocks harder when you retry sooner. How many times each retries is yours to set in Settings › Retries (5 and 3 out of the box). Campaigns send only between 05:00 and 23:00 IST, checked against the clock at send time and not only when the deadline is written.
 - **Storage management.** One page showing what the disk holds, what it is filled with, and what can safely be removed — with a hard line between files you uploaded and customer files under a retention promise.
@@ -56,7 +56,7 @@ The mobile/desktop app for small businesses. One phone number, manual replies, n
 
 ### WhatsApp Cloud API — what this app uses
 
-Meta's hosted API. You send HTTP POST requests; Meta delivers the messages. No infrastructure to manage. Free to use the API — Meta charges per conversation, not per message (first 1,000 service conversations/month free; marketing conversations ~$0.006–$0.014 depending on country).
+Meta's hosted API. You send HTTP POST requests; Meta delivers the messages. No infrastructure to manage. Free to use the API — since 1 July 2025 Meta charges per delivered message, by category and country. Templates (marketing, utility, authentication) are charged from the first message. Service messages — free-form replies inside the 24-hour window, and this app's forwards — are free for the first 1,000 delivered per number per month (IST), then charged per message (about ₹0.115 in India); without a payment method on the account, Meta stops delivering them after the 1,000th.
 
 **This is the right choice if you want to send notifications, alerts, or promotions programmatically.**
 
@@ -193,18 +193,19 @@ Meta monitors how recipients interact with your messages. High block or report r
 
 ## 5. Rate Limits, Tiers and the Warm-up Ladder
 
-| Tier | Marketing messages per 24h rolling window |
+| Messaging limit | Template messages per 24h rolling window |
 |---|---|
-| Tier 1 (new accounts) | 1,000 unique recipients |
-| Tier 2 | 10,000 unique recipients |
-| Tier 3 | 100,000 unique recipients |
+| Starting limit | 250 unique recipients |
+| Next | 2,000 unique recipients |
+| Next | 10,000 unique recipients |
+| Next | 100,000 unique recipients |
 | Unlimited | No limit |
 
-Meta upgrades your tier automatically when you have sent at least the current tier limit within 7 days and your quality rating is not LOW.
+The limit belongs to the **business portfolio**, not to one phone number: every number in the portfolio shares it. Meta raises it automatically as the portfolio uses it with a good quality rating — see Meta's messaging-limits page for the current rule. Replies inside the 24-hour window do not count against it.
 
 The app counts how many people it has messaged today and pauses until midnight IST when the cap is reached, resuming on its own the next day.
 
-At 2s per message, 2,238 contacts takes ~75 minutes. If you are on Tier 1 (1,000/day), the first 1,000 go out in ~33 minutes; the rest resume the following day.
+At 2s per message, 2,238 contacts takes ~75 minutes. If your limit is 2,000 a day, the first 2,000 go out in ~67 minutes; the rest resume the following day.
 
 ### What counts against the daily cap
 
@@ -519,13 +520,21 @@ Settings › **Forward messages to a phone** copies every inbound message to one
 WhatsApp number, prefixed with who sent it and when — for a business where
 dealers write in and nobody watches the dashboard.
 
-It is **free by design**: forwards are ordinary messages, which WhatsApp only
+It never sends a template. Forwards are service messages, which WhatsApp only
 allows for 24 hours after that person last messaged the business number. When
 the 24 hours run out, forwards wait (in the database, so a restart loses
 nothing) and all go out, oldest first, as soon as they send anything. A
 reminder goes out a configurable number of minutes before the window closes
-(120 by default, 0 for none) — while forwarding still works, so it is free
-too; replying to it keeps forwarding on for another day.
+(120 by default, 0 for none) — while forwarding still works; replying to it
+keeps forwarding on for another day.
+
+**What it costs.** Forwards, the reminder and your inbox replies and files are
+all service messages: Meta gives each number the first 1,000 delivered per month
+(IST) free, then charges about ₹0.115 each — and if the WhatsApp account has no
+payment method, Meta stops delivering them after the 1,000th. The app records
+Meta's own pricing from every status webhook, counts delivered service messages
+per month (Dashboard › Cost, and Settings › Forwarding with the last twelve
+months), and logs a warning at 800 and at 1,000. It never holds a message back.
 
 Skipped: "Unsupported message" (view-once, polls, live location — the Cloud
 API cannot relay them) and the forwarding number's own messages. Files are
@@ -533,6 +542,20 @@ downloaded through the same size, checksum, virus and type checks as the inbox,
 uploaded again, and sent with the sender in the caption; a file that fails the
 checks arrives as a note instead. Forwards are paced about one every six
 seconds, Meta's limit for messages to one person.
+
+A file Meta will not take back (a zip or any other archive, or a document Meta
+refuses with `131053`) arrives as one text instead: the sender, the file's name
+and size, and a private download link — `PUBLIC_URL/f/<token>` — that works for
+24 hours. The token is 32 random bytes; only its SHA-256 is stored. The link
+needs no password, answers every unknown or expired token with the same 404, is
+rate-limited per address, and always downloads (never renders). The bytes stay
+until the link expires, then the hourly retention sweep removes both. A file
+this app blocks as unsafe never gets a link. Without `PUBLIC_URL` the mirror
+gets a note naming the setting instead.
+
+One sender can have at most 10 files an hour forwarded; files past that are not
+downloaded, and the mirror gets one note an hour per sender — "sent N more files
+— see the inbox". Text is never capped.
 
 ### Campaign history
 
@@ -1038,6 +1061,7 @@ a new router added below the gate is protected by default.
 GET  /health                    health check (Docker, keep-alive, uptime pings)
 GET  /webhook                   Meta's verification challenge
 POST /webhook                   signed: statuses, inbound messages, template updates
+GET  /f/:token                  a forwarded file's 24-hour download link (the token is the credential; rate limited)
 POST /api/login                 password → session cookie (rate limited)
 POST /api/logout
 GET  /api/session               is a password configured? am I signed in?
@@ -1247,6 +1271,7 @@ a working default.
 | `BIND_HOST` | `127.0.0.1` | Interface the server listens on. Auto-detected as `0.0.0.0` on Render (`process.env.RENDER` is set for you there); the Docker image sets it explicitly, since loopback inside a container is unreachable through a published port. Change it only if you know your host needs it — the default is the safe one. |
 | `WA_DATA_DIR` | the app directory | Where `wa.db`, `warmup.json`, `campaign.json` and the other state files live. The Docker image sets this to `/data`, the mounted volume; outside Docker, leave it unset unless you specifically want state kept somewhere other than the checkout. |
 | `WA_QUIET_HOURS` | on | Set to `0` to let campaigns send between 23:00 and 05:00 IST. Deliberately env-only — there is no UI switch, because night notifications are what get a number blocked and reported. |
+| `PUBLIC_URL` | unset | The public `https://` address this app is reached at (e.g. `https://wa.example.com`). Used only to build download links for forwarded files WhatsApp will not carry. Must be `https://` with no credentials, query or fragment; anything else leaves links off and the boot log says so. |
 
 ### Backup (`scripts/backup.sh` only — the app never reads these)
 
@@ -1277,6 +1302,7 @@ See [Inbound customer media](#inbound-customer-media) for what these actually do
 | `PRICE_MARKETING` | `0.78` | Per delivered marketing message. |
 | `PRICE_UTILITY` | `0.115` | Per delivered utility message. |
 | `PRICE_AUTH` | `0.125` | Per delivered authentication message. |
+| `PRICE_SERVICE` | `0.115` | Per delivered service message (replies, inbox files, forwards) past the first 1,000 a month. |
 
 The defaults are India rates as of mid-2025. Meta revises its rate card without
 notice and this app does not fetch it, so **every figure the UI shows is an
