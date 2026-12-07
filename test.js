@@ -11301,6 +11301,115 @@ console.log('\nsend pipeline — params, ambiguous sends, account faults, test s
     assert.equal(M.recipientFor(run, '919000044801').wamid, 'wamid.tx.2', 'and it nests inside a caller\'s transaction');
     assert.ok(M.db.prepare('SELECT 1 FROM messages WHERE wamid = ?').get('wamid.tx.2'));
   });
+
+  // ── A5: a header file that cannot be attached halts the campaign, once ────────
+  const headerDoc = name => M.saveUpload({ buffer: Buffer.from(`a5-${name}-${Math.random()}`),
+                                           originalname: name, mimetype: 'application/pdf' }).asset.id;
+  const docTemplate = name => ({ ok: true, headers: new Map(), json: async () => ({ data: [{ name, status: 'APPROVED',
+    category: 'MARKETING', language: 'en', components: [{ type: 'HEADER', format: 'DOCUMENT' }, { type: 'BODY', text: 'Hello from us' }] }] }) });
+
+  testAsync('a header file missing on disk halts the campaign before anyone is sent to, and names the file', async () => {
+    const id = headerDoc('price-list.pdf');
+    fss.rmSync(M.assetPath(M.getAsset(id)));
+    const calls = [];
+    await withLoop(async u => { calls.push(String(u)); return graphOk(`wamid.a5.miss.${calls.length}`); }, async h => {
+      const { S, flags } = h.M;
+      Object.assign(S.config, { headerAssetId: id, headerFormat: 'DOCUMENT', paramCount: 0, paramValues: [] });
+      const p = ['919000045101', '919000045102', '919000045103'];
+      const run = h.stage(p.map(dialStr => ({ dialStr, name: 'Asha' })), 'a5-missing');
+      S.currentRunId = run;
+      h.start();
+      assert.ok(await h.until(() => S.phase === 'paused' && flags.pauseFlag), 'the campaign parks itself, and Resume is allowed');
+      assert.match(S.pauseReason, /price-list\.pdf/, 'the sentence names the file');
+      assert.equal(calls.length, 0, 'nothing was sent or uploaded: it used to retry every contact as a network blip');
+      for (const ph of p) {
+        const r = h.row(run, ph);
+        assert.equal(r.wamid, null);
+        assert.equal(r.skipped_reason, null, 'every contact is left pending for Resume');
+        assert.equal(r.attempts, 0, 'and nobody is charged a try for a file that was never attached');
+      }
+    });
+  });
+
+  testAsync('a header upload Meta refuses halts the campaign after one upload, not one per contact', async () => {
+    const id = headerDoc('menu.pdf');
+    let uploads = 0, sends = 0;
+    await withLoop(async u => {
+      if (String(u).endsWith('/media')) { uploads++; return graphErr({ code: 131053, message: 'Media upload error: unsupported file' }); }
+      sends++; return graphOk(`wamid.a5.ref.${sends}`);
+    }, async h => {
+      const { S, flags } = h.M;
+      Object.assign(S.config, { headerAssetId: id, headerFormat: 'DOCUMENT', paramCount: 0, paramValues: [] });
+      const run = h.stage(['919000045111', '919000045112'].map(dialStr => ({ dialStr, name: 'Rahul' })), 'a5-refused');
+      S.currentRunId = run;
+      h.start();
+      assert.ok(await h.until(() => S.phase === 'paused' && flags.pauseFlag));
+      assert.match(S.pauseReason, /unsupported file/, 'Meta\'s own words reach the operator');
+      assert.equal(uploads, 1);
+      assert.equal(sends, 0);
+    });
+  });
+
+  testAsync('a send refused over its header media re-uploads once per run, not once per contact', async () => {
+    const id = headerDoc('offer.pdf');
+    let uploads = 0, sends = 0;
+    await withLoop(async u => {
+      if (String(u).endsWith('/media')) { uploads++; return { ok: true, headers: new Map(), json: async () => ({ id: `m${uploads}` }) }; }
+      sends++; return graphErr({ code: 100, message: '(#100) Invalid parameter: header media id is not valid' });
+    }, async h => {
+      const { S } = h.M;
+      Object.assign(S.config, { headerAssetId: id, headerFormat: 'DOCUMENT', paramCount: 0, paramValues: [] });
+      const p = ['919000045121', '919000045122', '919000045123'];
+      const run = h.stage(p.map(dialStr => ({ dialStr, name: 'Marco' })), 'a5-memo');
+      S.currentRunId = run;
+      h.start();
+      assert.ok(await h.until(() => p.every(ph => h.row(run, ph).skipped_reason)), 'each contact got its answer');
+      assert.equal(uploads, 2, 'the first upload and ONE forced re-upload: a refresh that did not help is not repeated per contact');
+      assert.equal(sends, 4, 'the first contact\'s send and its one retry, then one send each');
+    });
+  });
+
+  testAsync('Start refuses a header file that is missing on disk, naming it, before anything is sent', async () => {
+    const id = headerDoc('catalogue.pdf');
+    fss.rmSync(M.assetPath(M.getAsset(id)));
+    let sends = 0;
+    await withLoop(async u => {
+      if (String(u).includes('/message_templates')) return docTemplate('a5_start');
+      if (String(u).endsWith('/messages')) sends++;
+      return { ok: true, headers: new Map(), json: async () => ({}) };
+    }, async h => {
+      const { S, flags } = h.M;
+      cfgS.wabaId = 'test-waba';
+      Object.assign(S.config, { templateName: 'a5_start', templateLanguage: 'en', headerAssetId: id, paramCount: 0, paramValues: [] });
+      S.currentRunId = h.stage([{ dialStr: '919000045131', name: 'Sarah' }], 'a5-start');
+      S.phase = 'idle';
+      const r = await callRoute('post', '/start');
+      assert.equal(r.ok, false, 'the bytes are gone: every contact would fail the same way');
+      assert.match(r.error, /catalogue\.pdf/);
+      assert.equal(flags.running, false, 'no loop was started');
+      assert.equal(sends, 0);
+    });
+  });
+
+  testAsync('boot-resume checks the header file first: a missing one parks the campaign with a sentence, not a loop', async () => {
+    const id = headerDoc('brochure.pdf');
+    fss.rmSync(M.assetPath(M.getAsset(id)));
+    let sends = 0;
+    await withLoop(async u => { if (String(u).endsWith('/messages')) sends++; return { ok: true, headers: new Map(), json: async () => ({}) }; }, async h => {
+      const { S, flags } = h.M;
+      Object.assign(S.config, { headerAssetId: id, headerFormat: 'DOCUMENT', paramCount: 0, paramValues: [] });
+      const run = h.stage([{ dialStr: '919000045141', name: 'Asha' }], 'a5-boot');
+      Object.assign(S, { currentRunId: run, phase: 'running', pauseReason: null });
+      h.M.saveCampaignNow();
+      Object.assign(S, { currentRunId: null, phase: 'idle', pauseReason: null });
+      h.M.resumeIfInterrupted({ graceMs: 20 });
+      assert.ok(await h.until(() => /brochure\.pdf/.test(S.pauseReason || '')), 'the reason names the file');
+      assert.equal(S.phase, 'paused');
+      assert.equal(flags.pauseFlag, true, 'Resume is how the operator says it is fixed');
+      assert.equal(flags.running, false, 'no loop was started into a fault every contact would hit');
+      assert.equal(sends, 0);
+    });
+  });
 }
 
 // ── Campaign retries: honest status, real dates, final Stop ────────────────────

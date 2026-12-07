@@ -14,6 +14,8 @@ const META_ERRORS = {
   '-1':   ['Could not reach Meta from this server',   'A network problem on the machine running this server — DNS, TLS, no outbound access, or credentials that are not set. Nothing is wrong with the contact, and a running campaign retries the send on its own.'],
   // Ours too: the request may have reached Meta, so it is never blindly re-sent.
   '-2':   ['No answer from Meta — it may have sent this one', 'The request timed out or the connection dropped after it went out, so Meta may already have delivered it. The campaign waits 30 minutes for Meta\'s delivery report and tries again only if none arrives. If this keeps happening, check this server\'s connection to graph.facebook.com.'],
+  // Ours: the header file is missing, deleted or refused at upload, so no send could carry it.
+  '-3':   ['The header file could not be attached', 'Every send in this campaign carries the same file, so the campaign pauses rather than fail the whole list. Restore or re-upload the file named in the message, then press Resume.'],
   0:      ['Meta could not authenticate this app',     'The access token is invalid or was revoked. Generate a fresh System User token and update ACCESS_TOKEN, then press Resume.'],
   1:      ['Meta reported an unknown API error',       'Usually temporary on Meta\'s side, and the campaign retries on its own. If every send fails, check metastatus.com.'],
   2:      ['Meta\'s API is temporarily unavailable',   'Temporary on Meta\'s side, and the campaign retries on its own. If it lasts, check metastatus.com.'],
@@ -213,7 +215,7 @@ const HALT = new Set([
   0, 10, 33, 190, 200, 131005,         // token / permissions / wrong id
   368, 131031, 131037, 131042, 131045, 133010, // account: policy, display name, billing, registration
   131008, 131051, 132000, 132001, 132007, 132015, 132016, 2388023, // template-level
-  131052, 131053,                      // the header file every send carries is broken
+  131052, 131053, -3,                  // the header file every send carries is broken
   131063,                              // marketing disabled on Cloud API
 ]);
 

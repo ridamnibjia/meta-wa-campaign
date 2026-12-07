@@ -17,7 +17,7 @@ const { istDateTime } = require('../lib/schedule');
 const {
   sendTemplate, missingParams, missingExtras, startLoop, saveCampaignNow, clearCampaignFile,
   campaignBlocker, campaignActive, suppressIfPermanent, USER_PAUSE,
-  handleDeliveryFailure, snapshotRunParams, testSendBlocker,
+  handleDeliveryFailure, snapshotRunParams, testSendBlocker, headerPreflight, forgetHeaderFaults,
 } = require('../services/campaign');
 
 const router = express.Router();
@@ -175,6 +175,9 @@ router.post('/start', async (req, res) => {
   // is a real rating: 'UNKNOWN' would lift a held rung (warmup.js:adoptQuality).
   const info = await fetchAccountInfo().catch(() => ({}));
   adoptQuality(info.qualityRating);
+  // The file is uploaded (or its media id confirmed) now, so a missing or refused one is a sentence here, not a halt later.
+  const headerFault = await headerPreflight();
+  if (headerFault) return res.json({ ok: false, error: `${headerFault} Then press Start again.` });
 
   // Two awaits above, and no loop is running during them, so a CSV upload in
   // another tab passes its own campaignBlocker() here and stages a new run.
@@ -209,6 +212,7 @@ router.post('/start', async (req, res) => {
   // No failure counter to clear — the queue rows are the count now, and a Start
   // must not appear to erase failures that really happened.
   S.failLog = []; S.logs = [];
+  forgetHeaderFaults();
   // The first Start is when the campaign's identity is decided, not the upload:
   // History names what was sent (messages.js:restampRun). A no-op once walked.
   restampRun(runId);
@@ -268,6 +272,7 @@ router.post('/resume', (req, res) => {
   if (stopped) {
     return res.json({ ok: false, error: `This campaign was stopped on ${istDateTime(stopped.at)} — a stopped campaign does not continue. Upload a list to start a new one.` });
   }
+  forgetHeaderFaults();   // Resume is the operator saying the file is fixed: one more re-upload is theirs to ask for
   flags.pauseFlag = false; S.phase = 'running'; S.pauseReason = null; saveCampaignNow(); broadcast(); log('info', 'Resumed'); if (!flags.running) startLoop(); res.json({ ok: true });
 });
 // stopFlag is a request, not a fact: the loop reads it within a second and then

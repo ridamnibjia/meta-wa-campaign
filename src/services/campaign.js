@@ -172,7 +172,7 @@ function testSendBlocker(now = Date.now()) {
 // ── Meta Cloud API — send one template message ─────────────────────────────────
 // `set` is the run's snapshot for a campaign send; a test send fills from what is on screen now.
 // `tag` (callbackTag) names the queue row, so a status for a send that never answered can find it.
-async function sendTemplate(contact, { set = paramSet(), tag = null } = {}) {
+async function sendTemplate(contact, { set = paramSet(), tag = null, runId = null } = {}) {
   if (!CFG.accessToken || !CFG.phoneNumberId) {
     return { ok: false, error: 'Missing credentials', errorCode: -1 };
   }
@@ -185,11 +185,11 @@ async function sendTemplate(contact, { set = paramSet(), tag = null } = {}) {
   // document — not for a particular document. Resolving the asset here rather
   // than at approval is what lets next month's price list reuse this month's
   // approved template.
-  // beforeSend: a header that could not be attached means the template request itself never went out.
+  // A header that could not be attached means the request never went out: the network's fault is the moment's, any other the file's.
   const attach = async ({ force = false } = {}) => {
     if (!assetId) return null;
     const h = await headerComponent(assetId, { force }).catch(e => ({ ok: false, error: e.message }));
-    if (!h.ok) throw Object.assign(new Error(h.error), { beforeSend: true });
+    if (!h.ok) throw Object.assign(new Error(h.error), h.code === -1 ? { beforeSend: true } : { headerFault: true });
     return h.component;
   };
 
@@ -245,10 +245,13 @@ async function sendTemplate(contact, { set = paramSet(), tag = null } = {}) {
     //
     // Keyed on data.error, not res.ok: Graph returns HTTP 200 carrying an
     // error object for this class of failure.
-    if (header && /media/i.test(data.error?.message || '')) {
+    // Once per run: a refresh that did not help is remembered, so the next contact does not upload the file again.
+    const memo = runId != null ? `${runId}:${assetId}` : null;
+    if (header && /media/i.test(data.error?.message || '') && !reuploadDidNotHelp.has(memo)) {
       log('warn', 'Send rejected over the header media — re-uploading it and retrying once');
       header = await attach({ force: true });
       ({ res, data } = await post(header));
+      if (memo && /media/i.test(data.error?.message || '')) reuploadDidNotHelp.add(memo);
     }
 
     // params travels back with the result so the caller renders the stored body
@@ -290,6 +293,7 @@ async function sendTemplate(contact, { set = paramSet(), tag = null } = {}) {
     // is_transient is Meta saying "try again": it earns a ladder rung even for a code nobody has classified.
     return { ok: false, error: msg, errorCode: eff, subcode, hint, isTransient: err.is_transient === true };
   } catch (e) {
+    if (e.headerFault) return headerFaultResult(e.message);
     // Only proof the request never left (DNS, refused, TLS, the header upload) earns an inline re-send in seconds.
     if (requestNeverSent(e)) {
       return { ok: false, error: `Could not send: ${e.message}`, errorCode: -1,
@@ -302,6 +306,21 @@ async function sendTemplate(contact, { set = paramSet(), tag = null } = {}) {
 }
 
 const unknownOutcome = error => ({ ok: false, unknown: true, errorCode: -2, error, hint: explainError(-2) });
+
+// ── The header file ────────────────────────────────────────────────────────────
+// -3 is in HALT: a file every send carries is one fault for the whole run, and the hint names the file.
+const headerFaultResult = error => ({ ok: false, headerFault: true, errorCode: -3, error,
+                                      hint: `the header file could not be attached: ${error}` });
+// Runs whose forced re-upload did not cure a media refusal; Start and Resume forget them.
+const reuploadDidNotHelp = new Set();
+const forgetHeaderFaults = () => reuploadDidNotHelp.clear();
+
+// null, or the sentence for a header file that cannot be attached. A network failure is not a verdict about the file.
+async function headerPreflight(assetId = S.config.headerAssetId) {
+  if (assetId == null) return null;
+  const h = await headerComponent(assetId).catch(e => ({ ok: false, error: e.message }));
+  return h.ok || h.code === -1 ? null : `The header file could not be attached: ${h.error}`;
+}
 
 // The in-loop backoff after a request that provably never left; an object so test.js can shorten it.
 const BACKOFF = { transientMs: 30000, rateFloorMs: 1000, rateBaseMs: 60000, rateCapMs: 15 * 60000 };
@@ -937,7 +956,7 @@ async function campaignLoop() {
     log('info', `${n} ${contact.name ? `${contact.name} ` : ''}+${contact.dialStr}${attempt > 1 ? ` — attempt ${attempt}` : ''}`);
     // The run's own values, read with the run id: S.config can be resized by a re-adopt or written by a page load.
     const set = runParams(runId) ?? paramSet();
-    const result = await sendTemplate(contact, { set, tag: callbackTag(runId, c.seq, attempt) });
+    const result = await sendTemplate(contact, { set, tag: callbackTag(runId, c.seq, attempt), runId });
     rateParks = result.rateLimit ? rateParks + 1 : 0;
     // ── A Stop that landed while this send was on the wire ────────────────────
     // /stop and /reset close the queue out synchronously and do not wait for
@@ -1164,7 +1183,7 @@ function resumeIfInterrupted({ graceMs = RESUME_GRACE_MS } = {}) {
   // contact out of `sent`, so that sum read "5/9" on a run where all nine had
   // been tried — the loop seeming to start over.
   log('warn', `Campaign was interrupted at ${p.attempted}/${p.total} tried — auto-resuming in ${graceMs / 1000}s`);
-  setTimeout(() => {
+  setTimeout(async () => {
     // Stop, Pause and Reset each change the phase or the reason, and an operator
     // who answers the "resuming in 10s" banner with one of them meant it.
     // Resuming anyway erased the command — startLoop() clears both flags — and
@@ -1173,7 +1192,18 @@ function resumeIfInterrupted({ graceMs = RESUME_GRACE_MS } = {}) {
     // binds the webhook ladder. `flags.running` covers anything that already
     // started a loop in the window, so this can never put a second one on the
     // queue.
-    if (S.phase !== 'paused' || S.pauseReason !== graceReason || flags.running) return;
+    const untouched = () => S.phase === 'paused' && S.pauseReason === graceReason && !flags.running;
+    if (!untouched()) return;
+    // A header file lost while the server was down parks the run here, with Resume, instead of in the first contact's send.
+    const fault = await headerPreflight();
+    if (!untouched()) return;
+    if (fault) {
+      flags.pauseFlag = true;
+      S.pauseReason = `Campaign paused — ${fault} Then press Resume.`;
+      log('error', S.pauseReason);
+      saveCampaignNow(); broadcast();
+      return;
+    }
     S.phase = 'running'; S.pauseReason = null;
     log('info', `Auto-resumed — ${progressForRun(S.currentRunId).pending} contacts left`);
     broadcast();
@@ -1201,5 +1231,5 @@ module.exports = {
   startLoop, saveCampaign, saveCampaignNow, clearCampaignFile, loadCampaign, resumeIfInterrupted,
   campaignActive, campaignBlocker, scheduleRetry, handleDeliveryFailure, RETRY_BACKOFF_MS,
   RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition,
-  USER_PAUSE, RATE_LIMIT_RETRIES, BACKOFF, rateWait, refreshQuality,
+  USER_PAUSE, RATE_LIMIT_RETRIES, BACKOFF, rateWait, refreshQuality, headerPreflight, forgetHeaderFaults,
 };
