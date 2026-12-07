@@ -250,6 +250,14 @@ CREATE TABLE IF NOT EXISTS forward_reminders (
   window_start INTEGER PRIMARY KEY,
   sent_at      INTEGER NOT NULL
 );
+
+-- One claim row per IST month per threshold (800, 1000): the warning is logged once, and a reboot does not repeat it.
+CREATE TABLE IF NOT EXISTS service_notices (
+  month     TEXT    NOT NULL,
+  threshold INTEGER NOT NULL,
+  noted_at  INTEGER NOT NULL,
+  PRIMARY KEY (month, threshold)
+);
 `;
 
 // SQLite has no ALTER TABLE … ADD COLUMN IF NOT EXISTS, and openDb runs on
@@ -259,6 +267,7 @@ CREATE TABLE IF NOT EXISTS forward_reminders (
 function addColumn(d, table, column, decl) {
   const present = d.prepare(`PRAGMA table_info(${table})`).all().some(c => c.name === column);
   if (!present) d.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`);
+  return !present;   // true only on the boot that added it, so a backfill can run exactly once
 }
 
 function openDb(file) {
@@ -384,6 +393,18 @@ function openDb(file) {
   // short-lived; without their age a month-old one was reused for every new
   // template and failed at submit with an error that blamed the template.
   addColumn(d, 'media_assets', 'meta_handle_at', 'INTEGER');
+  // Meta's own pricing for each message, written the first time a status carries it.
+  addColumn(d, 'messages', 'pricing_type',     'TEXT');
+  addColumn(d, 'messages', 'pricing_category', 'TEXT');
+  addColumn(d, 'messages', 'billable',         'INTEGER');
+  // When it was first delivered (or read): the month Meta counts it in, which a later read must not move.
+  if (addColumn(d, 'messages', 'delivered_at', 'INTEGER')) {
+    d.exec(`UPDATE messages SET delivered_at = status_at
+            WHERE dir = 'out' AND status IN ('delivered', 'read') AND status_at IS NOT NULL`);
+  }
+  // Covering (dir and type too: SQLite does not count a partial index's WHERE as covered) for buildState's monthly count.
+  d.exec(`CREATE INDEX IF NOT EXISTS idx_messages_service ON messages(delivered_at, pricing_type, pricing_category, dir, type)
+            WHERE dir = 'out' AND type <> 'template' AND delivered_at IS NOT NULL`);
   // Backfill: every contact disabled before the suppressed table existed. An
   // INSERT OR IGNORE over a table that is usually empty, so it is idempotent and
   // free on every later boot. Without it, the first CSV re-upload after this

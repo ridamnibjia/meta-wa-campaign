@@ -2612,16 +2612,16 @@ test('the schema creates every table', () => {
   const d = openDb(':memory:');
   const names = d.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map(r => r.name);
   assert.deepEqual(names, ['campaign_runs', 'contacts', 'csv_uploads', 'forward_reminders', 'forwards', 'media', 'media_assets',
-                           'messages', 'run_recipients', 'suppressed', 'templates', 'threads',
+                           'messages', 'run_recipients', 'service_notices', 'suppressed', 'templates', 'threads',
                            'webhook_events']);
 });
 test('the schema creates the thread and run indexes', () => {
   const d = openDb(':memory:');
   const names = d.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'idx_%' ORDER BY name").all().map(r => r.name);
-  assert.deepEqual(names, ['idx_contacts_enabled', 'idx_forwards_pending', 'idx_forwards_sent', 'idx_messages_asset', 'idx_messages_cap',
-                           'idx_messages_run', 'idx_messages_thread',
-                           'idx_run_recipients_pending', 'idx_run_recipients_retry',
-                           'idx_run_recipients_seq', 'idx_webhook_unprocessed']);
+  assert.deepEqual(names, ['idx_contacts_enabled', 'idx_forwards_pending', 'idx_forwards_sent', 'idx_messages_asset',
+                           'idx_messages_cap', 'idx_messages_run', 'idx_messages_service', 'idx_messages_thread',
+                           'idx_run_recipients_pending', 'idx_run_recipients_retry', 'idx_run_recipients_seq',
+                           'idx_webhook_unprocessed']);
 });
 // The two indexes the loop's per-message queries actually need, asserted on the
 // PLAN rather than on the schema — an index that exists but is not chosen is
@@ -8832,6 +8832,189 @@ console.log('\nfile risk classification');
       assert.ok(TIERSET.has(classify(bad).tier));
     }
   });
+}
+
+console.log('\nforwarding hardening — download links, the service-message count, races, the flood cap');
+{
+  const SC = require('./src/services/servicecount');
+  const MIRROR = '919000000097', DEALER = '919000000021', DEALER2 = '919000000022';
+  let hseq = 0;
+  const uid = p => `wamid.hard.${p}.${Date.now()}.${++hseq}`;
+  const tsOf = at => String(Math.floor(at / 1000));
+  const sha64 = b => crypto.createHash('sha256').update(b).digest('base64');
+  const shaHex = b => crypto.createHash('sha256').update(b).digest('hex');
+  const envOf = (messages, name = 'Rahul') => ({ object: 'whatsapp_business_account', entry: [{ changes: [{
+    field: 'messages', value: { messages, contacts: messages.map(m => ({ wa_id: m.from, profile: { name } })) } }] }] });
+  const txt = (from, body, at = Date.now()) => ({ id: uid('in'), from, timestamp: tsOf(at), type: 'text', text: { body } });
+  const doc = (from, mid, bytes, mime, filename, caption) => ({ id: uid('in'), from, timestamp: tsOf(Date.now()), type: 'document',
+    document: { id: mid, mime_type: mime, filename, sha256: sha64(bytes), ...(caption ? { caption } : {}) } });
+  const img = (from, mid, bytes) => ({ id: uid('in'), from, timestamp: tsOf(Date.now()), type: 'image',
+    image: { id: mid, mime_type: 'image/jpeg', sha256: sha64(bytes) } });
+  const jpegOf = tag => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10]), Buffer.from(`JFIF-${tag}-${Date.now()}-${++hseq}`)]);
+  const zipOf = tag => Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from(`ZIP-${tag}-${Date.now()}-${++hseq}`)]);
+  const rowOf = wamid => db.prepare('SELECT * FROM forwards WHERE wamid = ?').get(wamid);
+  const linksFor = mid => db.prepare('SELECT * FROM forward_links WHERE media_id = ?').all(mid);
+  const fresh = (cfg = {}) => {
+    db.exec('DELETE FROM forwards; DELETE FROM forward_reminders;');
+    db.prepare('DELETE FROM threads WHERE wa_id = ?').run(MIRROR);
+    Object.assign(S.config, { forwardEnabled: true, forwardTo: MIRROR, forwardRemindMins: 0, forwardEnabledAt: 0 }, cfg);
+    FW.settingsChanged();
+    FW.PACE.gapMs = 0;
+  };
+  const off = () => Object.assign(S.config, { forwardEnabled: false, forwardTo: '', forwardRemindMins: 120 });
+  const openWindow = (agoMs = 60 * 1000) => {
+    const at = Date.now() - agoMs;
+    db.prepare(`INSERT INTO threads (wa_id, name, unread, last_inbound_at, last_at) VALUES (?, 'Sarah', 0, ?, ?)
+      ON CONFLICT(wa_id) DO UPDATE SET last_inbound_at = excluded.last_inbound_at`).run(MIRROR, at, at);
+  };
+  const bodyText = s => s.text?.body || s.image?.caption || s.document?.caption || '';
+
+  // A fake Graph that serves each media id its own bytes, and can hold the first CDN download open.
+  const graph = (opts = {}) => {
+    const sent = [], uploads = [], downloads = [];
+    const files = new Map();
+    const real = global.fetch;
+    global.fetch = async (url, o) => {
+      url = String(url);
+      if (url.startsWith('http://127.0.0.1')) return real(url, o);
+      if (url.endsWith('/messages')) {
+        const body = JSON.parse(o.body);
+        sent.push(body);
+        const r = opts.onSend?.(body, sent.length);
+        if (r) return { ok: false, status: r.status ?? 400, json: async () => r.json };
+        const id = uid('out');
+        await opts.afterAccept?.(id, body);
+        return { ok: true, status: 200, json: async () => ({ messages: [{ id }] }) };
+      }
+      if (url.endsWith('/media')) {
+        uploads.push({ type: o.body.get('type') });
+        const r = opts.onUpload?.(o.body.get('type'));
+        if (r) return { ok: true, status: 200, json: async () => r };
+        return { ok: true, status: 200, json: async () => ({ id: `up-${++hseq}` }) };
+      }
+      if (url.includes('lookaside')) {
+        const mid = decodeURIComponent(url.split('/').pop());
+        downloads.push(mid);
+        if (downloads.length === 1 && opts.holdFirst) await opts.holdFirst;
+        const f = files.get(mid) || opts;
+        return { ok: true, status: 200, arrayBuffer: async () => f.bytes, headers: new Headers() };
+      }
+      const mid = decodeURIComponent(url.split('/').pop());
+      const f = files.get(mid) || opts;
+      return { ok: true, status: 200, headers: new Headers(), json: async () => ({
+        url: `https://lookaside.fbsbx.com/whatsapp/${encodeURIComponent(mid)}`, mime_type: f.mime, file_size: f.bytes.length }) };
+    };
+    return { sent, uploads, downloads, files, restore: () => { global.fetch = real; } };
+  };
+  const withPublicUrl = async (url, fn) => {
+    const saved = CFG.publicUrl; CFG.publicUrl = url;
+    try { return await fn(); } finally { CFG.publicUrl = saved; }
+  };
+  const linkRe = /Download \(expires ([^)]+)\): https:\/\/wa\.example\.test\/f\/([A-Za-z0-9_-]{43})(?:\n|$)/;
+
+  // ── The monthly service-message count ──────────────────────────────────────
+  const IST = 5.5 * 3600 * 1000;
+  const istAt = (y, mo, d, h = 12) => Date.UTC(y, mo - 1, d, h) - IST;
+  const seedDelivered = (start, n, { type = 'text', pricing = i => ['free_customer_service', 'service'], dir = 'out', status = 'delivered' } = {}) => {
+    const ins = db.prepare(`INSERT INTO messages (wamid, wa_id, dir, type, body, at, status, status_at, delivered_at, pricing_type, pricing_category)
+      VALUES (?, ?, ?, ?, 'x', ?, ?, ?, ?, ?, ?)`);
+    db.exec('BEGIN');
+    try {
+      for (let i = 0; i < n; i++) {
+        const at = start + i * 1000;
+        const [pt, pc] = pricing(i) || [null, null];
+        ins.run(uid('svc'), DEALER, dir, type, at, status, at, status === 'delivered' || status === 'read' ? at : null, pt, pc);
+      }
+      db.exec('COMMIT');
+    } catch (e) { db.exec('ROLLBACK'); throw e; }
+  };
+
+  test('a status\'s pricing is written to its message the first time it appears, and a redelivery or a later status never rewrites it', () => {
+    const id = uid('price');
+    recordOutbound({ wamid: id, waId: DEALER, name: 'Rahul', type: 'text', body: 'thanks' });
+    const t0 = Date.now();
+    applyStatus({ id, status: 'sent', timestamp: tsOf(t0),
+      pricing: { billable: false, pricing_model: 'PMP', type: 'free_customer_service', category: 'service', subtype: 'free_tier' } });
+    applyStatus({ id, status: 'delivered', timestamp: tsOf(t0 + 2000),
+      pricing: { billable: true, pricing_model: 'PMP', type: 'regular', category: 'service' } });
+    applyStatus({ id, status: 'read', timestamp: tsOf(t0 + 9000) });
+    applyStatus({ id, status: 'delivered', timestamp: tsOf(t0 + 20000) });   // a replay
+    const r = db.prepare('SELECT pricing_type, pricing_category, billable, delivered_at, status FROM messages WHERE wamid = ?').get(id);
+    assert.equal(r.pricing_type, 'free_customer_service', 'first written wins — a replay must not reprice history');
+    assert.equal(r.pricing_category, 'service');
+    assert.equal(r.billable, 0);
+    assert.equal(r.status, 'read');
+    assert.equal(r.delivered_at, Math.floor((t0 + 2000) / 1000) * 1000,
+      'delivered_at is when it was DELIVERED — a later read must not move it into another month');
+  });
+
+  test('the month\'s service count is derived from delivered non-template rows only, with Meta\'s own paid/free split and the crossing times', () => {
+    const start = istAt(2025, 3, 1, 0) + 60 * 1000;
+    seedDelivered(start, 1010, { pricing: i => (i < 1000 ? ['free_customer_service', 'service'] : ['regular', 'service']) });
+    seedDelivered(start, 3, { type: 'template', pricing: () => ['regular', 'marketing'] });
+    seedDelivered(start, 2, { dir: 'in', pricing: () => null });
+    seedDelivered(start, 2, { status: 'sent', pricing: () => null });
+    seedDelivered(istAt(2025, 4, 1, 0) + 1000, 4);   // next month
+    seedDelivered(istAt(2025, 3, 1, 0) - 1000, 1);   // the last second of February, IST
+    const m = SC.serviceMonth(istAt(2025, 3, 20));
+    assert.equal(m.key, '2025-03');
+    assert.equal(m.delivered, 1010, 'templates, inbound rows, undelivered rows and other months are not service messages delivered this month');
+    assert.equal(m.free, 1000);
+    assert.equal(m.paid, 10, 'Meta\'s own word on what it charged — type regular, category service');
+    assert.equal(m.unpriced, 0);
+    assert.equal(m.freeLeft, 0);
+    assert.equal(m.estimate, 1.15, '10 past the free 1,000 at ₹0.115');
+    assert.equal(m.crossed.warnAt, start + 799 * 1000, 'the 800th delivery is when the warning became true');
+    assert.equal(m.crossed.freeUsedAt, start + 999 * 1000, 'the 1,000th delivery is when the free tier ran out');
+    const h = SC.serviceHistory(istAt(2025, 4, 10), 12);
+    assert.equal(h.length, 12, 'a record for every month, empty ones included');
+    assert.equal(h[0].key, '2025-04');
+    assert.equal(h[0].delivered, 4);
+    assert.equal(h[1].key, '2025-03');
+    assert.equal(h[1].delivered, 1010);
+    assert.equal(h[2].key, '2025-02');
+    assert.equal(h[2].delivered, 1, 'IST month boundaries, not the server\'s zone');
+    db.exec("DELETE FROM messages WHERE wamid LIKE 'wamid.hard.svc.%'");
+  });
+
+  test('the month\'s count is a range seek on idx_messages_service, not a scan of all history', () => {
+    const plan = db.prepare(`EXPLAIN QUERY PLAN ${SC.SERVICE_MONTH_SQL}`).all(0, 1).map(r => r.detail).join(' | ');
+    assert.match(plan, /SEARCH messages USING COVERING INDEX idx_messages_service/,
+      `buildState asks this on every broadcast, so it must be a covering range seek — plan: ${plan}`);
+  });
+
+  test('each threshold is noted once per month — a second check, or a reboot, says nothing new', () => {
+    const before = S.logs.length;
+    seedDelivered(istAt(2025, 5, 2), 799);
+    const id = uid('cross');
+    recordOutbound({ wamid: id, waId: DEALER, name: 'Rahul', type: 'text', body: 'ok', at: istAt(2025, 5, 3) });
+    applyStatus({ id, status: 'delivered', timestamp: tsOf(istAt(2025, 5, 3, 13)) });
+    const said = S.logs.slice(before).filter(l => /Service messages/.test(l.msg));
+    assert.equal(said.length, 1, 'the delivery that makes it 800 says so, in the log the operator reads');
+    assert.equal(said[0].level, 'warn');
+    assert.match(said[0].msg, /800 of the 1,000 free .*May 2025/);
+    assert.match(said[0].msg, /Nothing is held back/i, 'count and warn only — owner decision');
+    assert.deepEqual(SC.noteServiceThresholds(istAt(2025, 5, 3, 14)), [], 'claimed already: a reboot must not repeat it');
+    seedDelivered(istAt(2025, 5, 10), 200, { pricing: () => ['regular', 'service'] });
+    assert.deepEqual(SC.noteServiceThresholds(istAt(2025, 5, 10, 14)), [1000]);
+    assert.match(S.logs.at(-1).msg, /1,000 free .*May 2025.* used up/);
+    assert.deepEqual(SC.noteServiceThresholds(istAt(2025, 5, 11)), []);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM service_notices WHERE month = '2025-05'").get().n, 2,
+      'one claim row per threshold per month — the record of when each was noted');
+    db.exec("DELETE FROM messages WHERE wamid LIKE 'wamid.hard.svc.%'");
+  });
+
+  test('buildState publishes this month\'s service count for the dashboard tile', () => {
+    const s = buildState();
+    assert.ok(s.service, 'the dashboard tile reads it from the state snapshot');
+    for (const k of ['key', 'label', 'delivered', 'paid', 'free', 'freeTier', 'freeLeft', 'estimate', 'rate', 'currency']) {
+      assert.ok(k in s.service, `service.${k}`);
+    }
+    assert.equal(s.service.freeTier, 1000);
+    assert.equal(s.service.rate, PRICES.SERVICE);
+    assert.equal(PRICES.SERVICE, 0.115, 'India\'s service rate in INR');
+  });
+
 }
 
 console.log('\nclamav scanning');

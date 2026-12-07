@@ -53,10 +53,7 @@ const CFG = {
 // byte transfers (a 100 MB header upload, an inbound download) get 5 minutes.
 const TIMEOUTS = { graphMs: 30_000, transferMs: 300_000 };
 
-// `Number(x) || fallback` cannot express zero, and zero is a legitimate setting
-// twice over: PRICE_UTILITY=0 (utility inside the service window is genuinely
-// free in some markets) and WA_MEDIA_MIN_FREE_BYTES=0 (a dedicated media disk
-// may want no floor). An unset or unparseable variable still falls back.
+// `Number(x) || fallback` cannot express zero (WA_MEDIA_MIN_FREE_BYTES=0 is a real setting); an unparseable value falls back.
 // Declared above PRICES because PRICES is its first consumer.
 const num = (raw, fallback) => {
   if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
@@ -75,6 +72,8 @@ const PRICES = {
   MARKETING:      num(process.env.PRICE_MARKETING, 0.78),
   UTILITY:        num(process.env.PRICE_UTILITY,   0.115),
   AUTHENTICATION: num(process.env.PRICE_AUTH,      0.125),
+  // Free-form replies, forwards and reminders past the first 1,000 delivered a month per number.
+  SERVICE:        num(process.env.PRICE_SERVICE,   0.115),
 };
 
 // ── Official Meta character limits ─────────────────────────────────────────────

@@ -8,6 +8,7 @@ const { countsForRun, progressForRun, funnelForRun, nextPending, billableForRun,
         nextRetryForRun, finishEstimate, lastRunSummary, strandedWork } = require('./messages');
 const { rateFor, estimateCost, spentCost } = require('../lib/pricing');
 const inbox = require('./inbox');
+const { serviceMonth } = require('./servicecount');
 
 // The single snapshot every client renders from. The counters are a GROUP BY
 // over the current run rather than four integers kept in step by hand — which
@@ -137,6 +138,8 @@ function buildState() {
       spent:     spentCost(f.delivered, rate),
       remaining: estimateCost(Math.max(0, billable - f.delivered), rate),
     },
+    // This IST month's service messages (replies, inbox files, forwards): one covering range seek, asserted on the plan.
+    service:        serviceMonth(),
     // unreadCount, never summary(): buildState runs once per message sent, and
     // summary() builds the whole thread list to answer one integer.
     inboxUnread:    inbox.unreadCount(),
