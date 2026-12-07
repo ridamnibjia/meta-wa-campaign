@@ -5,7 +5,7 @@ const { S, log, emit, campaignActive } = require('../state');
 const { graphHeaders, graphUrl, graphSend, resolveWabaId } = require('./graph');
 const { explainError } = require('../lib/errors');
 const { broadcast } = require('./status');
-const { observeTemplates } = require('./templateEvents');
+const { observeTemplates, langOf } = require('./templateEvents');
 
 // ── Template composition ───────────────────────────────────────────────────────
 // Meta template names: lowercase, [a-z0-9_] only. Anything else is rejected.
@@ -318,6 +318,14 @@ async function fetchTemplates(name) {
   const templates = all.map(shapeTemplate);
   // Graph is our own account's truth, so every fetch is also a check for what Meta changed since the last one.
   if (observeTemplates(templates)) emit('template-events');
+  // The template campaigns send follows Graph's category as it follows the webhook's: it sets the cost estimate and the routing.
+  const sent = templates.find(t => t.name === S.config.templateName && langOf(t.language) === langOf(S.config.templateLanguage));
+  if (sent?.category && S.config.templateCategory && sent.category !== S.config.templateCategory) {
+    log('warn', `template "${sent.name}" is now ${sent.category} at Meta (was ${S.config.templateCategory} here) — the cost estimate now uses the ${sent.category} rate`);
+    S.config.templateCategory = sent.category;
+    require('./campaign').saveCampaign();   // lazily: campaign.js requires this module
+    broadcast();
+  }
   return { found: !!all.length, templates };
 }
 

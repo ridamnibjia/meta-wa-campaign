@@ -68,7 +68,7 @@ const callbackTag = (runId, seq, attempt) => `run:${runId}:${seq}:${attempt}`;
 const parseTag = t => { const m = /^run:(\d+):(\d+):(\d+)$/.exec(String(t ?? '')); return m ? { runId: +m[1], seq: +m[2], attempt: +m[3] } : null; };
 
 const unknownRowQ = db.prepare(`
-  SELECT r.phone, r.name, r.attempted_at, c.template_body, c.param_values, c.header_asset
+  SELECT r.phone, r.name, r.attempted_at, r.attempts, r.skipped_reason, c.template_body, c.param_values, c.header_asset
     FROM run_recipients r JOIN campaign_runs c ON c.id = r.run_id
    WHERE r.run_id = ? AND r.seq = ? AND r.wamid IS NULL AND r.error_code IS -2`);
 // The retry markRetry/markStoppedTry counted for this attempt never happened, so it is handed back.
@@ -84,6 +84,9 @@ function settleUnknownSend(status) {
   if (!tag) return false;
   const r = unknownRowQ.get(tag.runId, tag.seq);
   if (!r) return false;
+  // Only the try that went unanswered: a parked row counted it in attempts, an exhausted one did not; a later try is still in flight.
+  const parked = ['retry', 'stopped'].includes(r.skipped_reason) ? r.attempts : r.attempts + 1;
+  if (tag.attempt !== parked) return false;
   const { paramsFor, renderBody } = require('./templates');   // lazily: templates → status → messages
   let set = null;
   try { set = JSON.parse(r.param_values || 'null'); } catch { /* rendered without values below */ }
@@ -96,6 +99,12 @@ function settleUnknownSend(status) {
   });
   log('info', `${displayId(r.phone)} — Meta's delivery report shows the unanswered send went out (try ${tag.attempt}); not sending again.`);
   return true;
+}
+
+// The wamid of a held status carrying this callback tag: a forward whose send got no answer, which Meta's report says arrived.
+function heldTagged(tag) {
+  for (const [wamid, list] of held) if (list.some(s => s.biz_opaque_callback_data === tag)) return wamid;
+  return null;
 }
 
 // Called right after the loop parks a row as -2: a status that beat the timeout is waiting in `held`.
@@ -649,10 +658,11 @@ const markSent = db.prepare(`
 `);
 // retry_after is cleared here too — a permanently skipped row must never look
 // pending again, whatever it was waiting for before.
+// `wamid IS NULL`: a row Meta's report already settled as sent (an earlier unanswered try) is not unsent by a later failure.
 const markSkipped = db.prepare(`
   UPDATE run_recipients
      SET skipped_reason = ?, error_code = ?, attempted_at = ?, retry_after = NULL
-   WHERE run_id = ? AND phone = ?
+   WHERE run_id = ? AND phone = ? AND wamid IS NULL
 `);
 // attempts is incremented in SQL rather than read-modify-written in JS: the row
 // is the only place the count lives, and a crash between the read and the write
@@ -682,7 +692,7 @@ const markRetry = db.prepare(`
      SET skipped_reason = 'retry', error_code = ?, attempted_at = ?,
          retry_after = ?, attempts = attempts + 1,
          ${LADDER_SET}
-   WHERE run_id = ? AND phone = ? AND skipped_reason IS NOT 'stopped'
+   WHERE run_id = ? AND phone = ? AND skipped_reason IS NOT 'stopped' AND wamid IS NULL
 `);
 
 // ── Stop is final ──────────────────────────────────────────────────────────────
@@ -1064,7 +1074,7 @@ function skipDisabledPending(runId, isDisabled) {
 
 // Puts a contact back in the queue at a stated time instead of dropping them.
 // errorCode three times: error_code, then the two LADDER_SET terms.
-// True when the row was parked; false when a Stop had already closed it.
+// True when the row was parked; false when a Stop had closed it or an earlier try was confirmed sent.
 const recordRecipientRetry = (runId, phone, errorCode, retryAfter) =>
   markRetry.run(errorCode, Date.now(), retryAfter, errorCode, errorCode, runId, phone).changes > 0;
 
@@ -1439,7 +1449,7 @@ function runDetail(runId) {
 module.exports = {
   applyStatus, STATUS_RANK, countsForRun, listRuns, runDetail,
   recordEnvelope, markEnvelopeProcessed, unprocessedWebhookCount,
-  startRun, restampRun, runTemplate, runParams, setRunParams, filesForRun, recordOutbound,
+  startRun, restampRun, runTemplate, runParams, setRunParams, filesForRun, recordOutbound, heldTagged,
   callbackTag, claimHeldFor, tx, recordCampaignSend,
   buildRun, nextPending, recordRecipientSent, recordRecipientSkipped, skipDisabledPending,
   recordRecipientRetry, recordRecipientStopped, requeueFailedRecipient, recipientFor, runExists,

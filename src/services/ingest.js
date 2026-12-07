@@ -59,6 +59,10 @@ const langKey = l => String(l || '').replace(/-/g, '_').toLowerCase();
 const CATEGORIES = ['MARKETING', 'UTILITY', 'AUTHENTICATION'];
 const setCategory = db.prepare("UPDATE templates SET category = ? WHERE name = ? AND (? = '' OR replace(lower(language), '-', '_') = ?)");
 
+// The webhook's event names that Graph's template list also uses as a status; REINSTATED reads there as APPROVED.
+const GRAPH_STATUSES = ['APPROVED', 'IN_APPEAL', 'PENDING', 'REJECTED', 'PENDING_DELETION', 'DELETED', 'DISABLED', 'PAUSED', 'LIMIT_EXCEEDED', 'ARCHIVED'];
+const graphStatusOf = ev => (ev === 'REINSTATED' ? 'APPROVED' : GRAPH_STATUSES.includes(ev) ? ev : null);
+
 // An announced change is only said; a finished one moves the stored row and, for the template being sent, the cost and routing.
 function onCategory(v, apply) {
   const name = v.message_template_name, lang = langKey(v.message_template_language);
@@ -148,7 +152,8 @@ function processEnvelope(body) {
         if (provenOurs(entry) && v.message_template_name && v.event) {
           attempt('template status', () => {
             const was = lastSeen(v.message_template_name, v.message_template_language)?.status || null;
-            noteSeen('status', v.message_template_name, v.message_template_language, v.event);
+            // Kept as Graph will report it, or the next poll reads REINSTATED → APPROVED as news; events Graph has no status for are not kept.
+            noteSeen('status', v.message_template_name, v.message_template_language, graphStatusOf(v.event));
             if (recordTemplateEvent({ name: v.message_template_name, language: v.message_template_language, kind: 'status',
               from: was, to: v.event, reason: why, templateId: v.message_template_id, source: 'webhook' })) emit('template-events');
           });

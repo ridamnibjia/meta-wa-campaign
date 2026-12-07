@@ -9,6 +9,8 @@ const { getInbound, inboundPath, insideDir, discardInbound } = require('./media'
 const { effectiveRisk, downloadName } = require('../lib/filerisk');
 
 const LINK_TTL_MS = 24 * 60 * 60 * 1000;
+// Bytes held on disk only for live links; past it a file goes as a note, so one sender's archives cannot fill the disk for a day. Mutable for a test.
+const LINK_BUDGET = { bytes: 1024 * 1024 * 1024 };
 const TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;   // 32 random bytes, base64url, unpadded
 
 const hashToken = token => crypto.createHash('sha256').update(String(token)).digest('hex');
@@ -22,6 +24,8 @@ const dropQ    = db.prepare('DELETE FROM forward_links WHERE token_hash = ?');
 const countQ   = db.prepare('UPDATE forward_links SET downloads = downloads + 1 WHERE token_hash = ?');
 const expiredQ = db.prepare('SELECT token_hash, media_id, own_bytes FROM forward_links WHERE expires_at <= ?');
 const liveForQ = db.prepare('SELECT 1 AS ok FROM forward_links WHERE media_id = ? AND expires_at > ? LIMIT 1');
+const heldBytesQ = db.prepare('SELECT coalesce(sum(size), 0) AS n FROM forward_links WHERE own_bytes = 1 AND expires_at > ?');
+const linkBytesHeld = (now = Date.now()) => heldBytesQ.get(now).n;
 
 // The token leaves this function once, in the returned url; only its SHA-256 is written.
 function createLink({ mediaId, wamid, filename, size, ownBytes = false }, now = Date.now()) {
@@ -66,4 +70,4 @@ function sweepLinks({ now = Date.now() } = {}) {
   return { removed, freed };
 }
 
-module.exports = { createLink, dropLink, openLink, sweepLinks, hashToken, LINK_TTL_MS };
+module.exports = { createLink, dropLink, openLink, sweepLinks, hashToken, linkBytesHeld, LINK_TTL_MS, LINK_BUDGET };

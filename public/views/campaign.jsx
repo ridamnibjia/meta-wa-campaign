@@ -417,9 +417,10 @@ function CampaignBar({ ss, phase, onPause, onResume, onStop }) {
           {/* A night pause ends by itself at 05:00 and the server refuses Resume
               on it; Pause is what the operator can still do — it holds the run
               past 05:00 until they resume it. */}
-          {paused && !night
-            ? <Button size="sm" onClick={onResume}>Resume</Button>
-            : <Button size="sm" variant="outline" onClick={onPause}>Pause</Button>}
+          {paused && !night && <Button size="sm" onClick={onResume}>Resume</Button>}
+          {/* Any pause that is not the operator's own (a halt, the breaker, a cap) also offers Pause: it is the one way to unlock the variables. */}
+          {(!paused || night || ss.pauseReason !== OPERATOR_PAUSE)
+            && <Button size="sm" variant="outline" onClick={onPause}>Pause</Button>}
           <Button size="sm" variant="destructive" onClick={onStop}>Stop</Button>
         </div>
         <div className="w-full"><Progress value={pct} /></div>
@@ -657,7 +658,9 @@ function Campaign() {
       // and the server has to be told which one this session picked.
       const cfgR = await api.post('/api/config', { templateName: picked, templateLanguage: pickedLang });
       if (!cfgR.ok) return alert(cfgR.error);
-      await flushParams();
+      // An unsaved edit must not be tested with the old values.
+      const saved = await flushParams();
+      if (!saved.ok) return alert(saved.error);
       const r = await api.post('/api/test-send', { numbers })
         .catch(() => ({ ok: false, results: [{ input: numbers[0], ok: false, error: 'Network error' }] }));
       setTest(t => ({ ...t, results: r.results || [{ ok: false, error: r.error }] }));
@@ -677,7 +680,9 @@ function Campaign() {
       // sending a different template — and must stop the start outright
       // rather than press on to /api/start with the wrong template adopted.
       if (!cfgR.ok) return alert(cfgR.error);
-      await flushParams();
+      // An edit that did not save must not start a campaign with the old values.
+      const saved = await flushParams();
+      if (!saved.ok) return alert(saved.error);
       const r = await api.post('/api/start');
       if (!r.ok) alert('Could not start: ' + r.error);
     } catch (e) {
@@ -808,9 +813,12 @@ function Campaign() {
                 Write every number with its country code — <code className="font-mono">{PHONE_HINT}</code>, <code className="font-mono">+1…</code>, <code className="font-mono">+44…</code>
               </p>
               <p className="mt-0.5">
-                Spaces, dashes and brackets are fine. {LOCALE.countryCode
-                  ? `A number with no country code is assumed to be +${LOCALE.countryCode}, which is wrong for everyone else.`
-                  : 'A number with no country code is refused — this server guesses no country.'}
+                Spaces, dashes and brackets are fine. {/* What lib/phone.js does: India guesses a bare 10-digit number, elsewhere only a leading 0 is replaced. */}
+                {!LOCALE.countryCode
+                  ? 'A number with no country code is refused — this server guesses no country.'
+                  : LOCALE.countryCode === '91'
+                    ? 'A number with no country code is assumed to be +91, which is wrong for everyone else.'
+                    : `A number starting with 0 is assumed to be +${LOCALE.countryCode} (the 0 is dropped); any other number without its country code is refused or dialled as written.`}
               </p>
               <a className="mt-2 inline-block font-medium text-primary underline underline-offset-2"
                  download="contacts-template.csv"

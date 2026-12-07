@@ -7,6 +7,8 @@ const { openLink } = require('../services/links');
 const { contentDisposition } = require('../lib/filerisk');
 const { log } = require('../state');
 
+const { callerKey: keyOf } = require('../lib/net');
+
 const router = express.Router();
 
 // Mutable so a test can lower it; 20 opens per 10 minutes is generous for one person and tiny for a guesser.
@@ -14,12 +16,8 @@ const LINK_RATE = { max: 20, windowMs: 10 * 60 * 1000 };
 const hits = new Map();
 let lastSweep = 0;
 
-// IPv6 callers rotate inside their /64, so the /64 is the caller (same rule as the webhook limiter).
-function callerKey(req) {
-  const ip = String(req.ip || req.socket?.remoteAddress || 'unknown');
-  if (!ip.includes(':') || ip.startsWith('::ffff:')) return ip;
-  return ip.split(':').slice(0, 4).join(':') + '::/64';
-}
+// One IPv4 address or one IPv6 /64 is one caller (lib/net.js).
+const callerKey = req => keyOf(req.ip || req.socket?.remoteAddress);
 
 // Every request counts, hit or miss, and the map is swept at most once a window so a scan cannot make it O(n²).
 function limited(req, now = Date.now()) {

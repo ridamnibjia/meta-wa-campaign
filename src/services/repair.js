@@ -3,7 +3,10 @@
 const { OPT_OUT_LABEL } = require('../config');
 const { db } = require('../lib/db');
 const { log } = require('../state');
-const { normalizePhone, canonicalPhone, isBsuid, displayId } = require('../lib/phone');
+const { normalize, canonicalPhone, isBsuid, displayId } = require('../lib/phone');
+
+// The old code's guess, whatever DEFAULT_COUNTRY_CODE says today: it always assumed India.
+const oldGuess = x => normalize(x, '91')?.d ?? null;
 const { REAPPLY_SUPPRESSION_SQL } = require('./contacts');
 
 const REPAIR_NAME = 'b1-identity-rekey';
@@ -29,7 +32,7 @@ function repairMiskeyedIdentities({ handle = db, forwardTo = '', now = Date.now(
   const pairs = new Map();
   for (const c of candidates) {
     const right = canonicalPhone(c.f);
-    if (!right || right === c.wa_id || normalizePhone(c.f) !== c.wa_id) continue;
+    if (!right || right === c.wa_id || oldGuess(c.f) !== c.wa_id) continue;
     const key = `${c.wa_id}>${right}`;
     if (!pairs.has(key)) pairs.set(key, { wrong: c.wa_id, right, rows: [] });
     pairs.get(key).rows.push({ wamid: c.wamid, at: c.at,
@@ -47,7 +50,8 @@ function repairMiskeyedIdentities({ handle = db, forwardTo = '', now = Date.now(
       last_inbound_at = excluded.last_inbound_at, last_at = excluded.last_at`);
   const dropThread  = q('DELETE FROM threads WHERE wa_id = ?');
   const dropEcho    = q('DELETE FROM forwards WHERE wamid = ? AND sent_at IS NULL AND gave_up_at IS NULL');
-  const misdirected = q("SELECT count(*) AS n FROM messages WHERE wa_id = ? AND dir = 'out' AND run_id IS NULL AND type <> 'template'");
+  // Replies Meta refused reached nobody, so only the delivered-or-pending ones went to the stranger.
+  const misdirected = q("SELECT count(*) AS n FROM messages WHERE wa_id = ? AND dir = 'out' AND run_id IS NULL AND type <> 'template' AND status IS NOT 'failed'");
   const supQ        = q('SELECT reason, at FROM suppressed WHERE phone = ?');
   const supOptOut   = q(`INSERT INTO suppressed (phone, reason, at) VALUES (?, 'opt_out', ?)
     ON CONFLICT(phone) DO UPDATE SET reason = 'opt_out',
@@ -87,7 +91,8 @@ function repairMiskeyedIdentities({ handle = db, forwardTo = '', now = Date.now(
       if (right === forwardTo) {
         for (const r of rows) out.echoes += dropEcho.run(r.wamid).changes;
       }
-      const sentAway = misdirected.get(wrong).n;
+      // The owner's own forwarding number is not a stranger: what went there went to them.
+      const sentAway = wrong === forwardTo ? 0 : misdirected.get(wrong).n;
       if (sentAway) {
         out.misdirected += sentAway;
         lines.push(['warn', `Identity repair — ${replies(sentAway)} meant for ${displayId(right)} ${sentAway === 1 ? 'was' : 'were'} sent to ${displayId(wrong)}, a different number. Re-send from ${displayId(right)}'s conversation if they still matter.`]);
@@ -108,7 +113,7 @@ function repairMiskeyedIdentities({ handle = db, forwardTo = '', now = Date.now(
                     UNION SELECT wa_id FROM threads UNION SELECT wa_id FROM messages WHERE dir = 'out'`).all().map(r => r.k);
     for (const k of keys) {
       if (isBsuid(k) || supQ.get(k)) continue;
-      const alias = normalizePhone(k);
+      const alias = oldGuess(k);
       const s = alias && alias !== k ? supQ.get(alias) : null;
       if (!s || !['opt_out', 'manual'].includes(s.reason)) continue;
       carry.run(k, s.reason, s.at);

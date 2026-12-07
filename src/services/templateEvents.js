@@ -10,7 +10,8 @@ const langOf = l => String(l || '').replace(/-/g, '_');
 const KINDS = ['category', 'category_soon', 'status', 'quality'];
 
 const latestQ = db.prepare(
-  'SELECT to_value, effective_at FROM template_events WHERE name = ? AND language = ? AND kind = ? ORDER BY id DESC LIMIT 1');
+  'SELECT id, to_value, effective_at FROM template_events WHERE name = ? AND language = ? AND kind = ? ORDER BY id DESC LIMIT 1');
+const setEffectiveQ = db.prepare('UPDATE template_events SET effective_at = ? WHERE id = ?');
 const insertQ = db.prepare(`INSERT INTO template_events
   (at, name, language, kind, from_value, to_value, effective_at, reason, template_id, source)
   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
@@ -20,7 +21,11 @@ function recordTemplateEvent({ name, language, kind, from = null, to = null, eff
   if (!name || !KINDS.includes(kind)) return null;
   const lang = langOf(language);
   const last = latestQ.get(name, lang, kind);
-  if (last && last.to_value === (to ?? null) && (last.effective_at ?? null) === (effectiveAt ?? null)) return null;
+  // The poll knows no date for an announced move, so an undated copy of the same move is the same news; a date fills the gap.
+  if (last && last.to_value === (to ?? null)) {
+    if ((last.effective_at ?? null) === (effectiveAt ?? null) || effectiveAt == null) return null;
+    if (last.effective_at == null) { setEffectiveQ.run(effectiveAt, last.id); return null; }
+  }
   const r = insertQ.run(Date.now(), name, lang, kind, from, to, effectiveAt, reason,
                         templateId == null ? null : String(templateId), source);
   return Number(r.lastInsertRowid);

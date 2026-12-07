@@ -513,6 +513,8 @@ function openDb(file) {
   // A media forward over the per-sender hourly cap is settled without a send (capped_at), then announced in a note (noted_at).
   addColumn(d, 'forwards', 'capped_at', 'INTEGER');
   addColumn(d, 'forwards', 'noted_at',  'INTEGER');
+  // The note's own wamid, so a note Meta accepts and later refuses hands its files back to "not yet announced".
+  addColumn(d, 'forward_cap_notes', 'note_wamid', 'TEXT');
   d.exec('CREATE INDEX IF NOT EXISTS idx_forwards_unnoted ON forwards(capped_at) WHERE capped_at IS NOT NULL AND noted_at IS NULL');
   // The @username Meta sends in contacts[].profile: the only handle a person with no visible number has.
   addColumn(d, 'threads', 'username', 'TEXT');

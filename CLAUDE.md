@@ -1413,6 +1413,92 @@ list, and when the example holds any value.
 **One-line comments (owner rule, 2026-12).** Every comment in new or changed
 code is one line. The long reasons live here.
 
+## Pre-merge review (2026-12) — rules the review added
+
+**An unanswered try is settled only by its OWN status.** `settleUnknownSend`
+compares the tag's attempt with the parked one (`attempts` for a `retry` or
+`stopped` row, `attempts + 1` for an exhausted `failed` one). The row keeps
+`wamid IS NULL AND error_code IS -2` while the NEXT try is on the wire, so a
+status for that next try used to settle the row mid-flight; then `markSent`
+overwrote the requeue and a 131049 contact was written off after one try. A
+later try's status is held and claimed by its own send. `markRetry` and
+`markSkipped` carry `AND wamid IS NULL`: a row Meta's report already settled as
+sent is not unsent by a later failure of the same contact. The Stop branch
+hands a claimed held failure to `handleDeliveryFailure`, or a 131050 opt-out
+arriving in that window was lost.
+
+**Resume asks what Start asks.** A value blanked during the operator's pause
+would go out as "there" to everyone left, so `/resume` refuses blanks with the
+same sentence.
+
+**The breaker's pause survives a restart.** `resumeIfInterrupted` recognises
+`BREAKER_REASON` and leaves it paused with `pauseFlag` set (so Resume works):
+resuming it by itself spent five more contacts on the same fault. Halts still
+auto-resume, because their probe costs one send.
+
+**Logins: one audit row per blocked caller, and one check at a time past the
+server-wide limit.** Each refused try used to be an audit row and an fsync that
+anyone could buy without signing in. Failures past `LOGIN_SLOW.after` in a window
+are not itemised (one summary row). Past it, passwords are checked one at a time
+through a queue, each after `delayMs` — a correct password waits too, or an early
+answer tells a guesser it was right — and a full queue (`maxQueue`) answers 429.
+The owner may be refused sign-in during an attack; existing sessions carry on.
+
+**An open socket is not use.** `sessionAlive` validates without touching
+`lastSeen`; the minute timer and the socket handshake use it. `getSession`
+refreshed every socket's session every minute, so a forgotten tab never reached
+the 12-hour idle limit.
+
+**One caller rule, `lib/net.js:callerKey`.** IPv6 is expanded (`::`, leading
+zeros, zone id) before taking the /64; split on `:` as written, one /64 read as
+thousands of callers and walked round all three limiters.
+
+**The webhook's refusals are throttled and struck.** No body at all is 400 and
+a strike (it was a 500 "misconfigured" at error level, reachable by anyone who
+can reach the port); an encoded body is a strike. Each reason logs once a minute.
+
+**A forward that got no answer is not sent again at once.** A throw that
+`requestNeverSent` cannot rule out is a charged, backed-off failure, not a stop
+retried within the minute. Every forward carries
+`biz_opaque_callback_data = fwd:<inbound wamid>` (a media header `…:head`), and
+before a second try `settleIfLanded` asks `heldTagged` whether Meta's status for
+the first one arrived — if so the row is settled as sent and nothing is re-sent.
+
+**A refused over-limit note hands its files back.** `forward_cap_notes.note_wamid`
+records the note; a late refusal clears the files' `noted_at` so the next note
+names them, and a stop code also releases the hour.
+
+**Files behind download links have a disk budget (`LINK_BUDGET`, 1 GB).** A link
+holds its bytes for 24 hours past every sweep, so one sender's archives could
+fill the disk; past the budget a file goes as a note. A link to a file no
+scanner read says "Not virus-scanned" in the message — refusing such links
+would end zip forwarding on every server without ClamAV.
+
+**The identity repair rebuilds the OLD guess.** `oldGuess = normalize(x, '91')`:
+the old code always assumed India, so the repair must look for 91+ whatever
+`DEFAULT_COUNTRY_CODE` says now, or a non-Indian business upgrading loses every
+opt-out it ever recorded. If the repair throws at boot, a campaign waiting to
+auto-resume is paused instead (opt-outs may not be honoured until it runs). The
+"replies sent to a stranger" count leaves out refused replies and the owner's
+own forwarding number.
+
+**Template events: an undated copy of a dated move is the same news.** The poll
+cannot see `category_update_timestamp`; its copy of an announced move is not a
+second event, and a webhook date arriving after the poll fills the undated row.
+`template_seen.status` is written as Graph spells it (`graphStatusOf`:
+REINSTATED → APPROVED; events Graph has no status for are not kept), or the next
+poll reports the webhook's own word as a change. A category the poll finds for
+the template campaigns send updates `S.config.templateCategory`, exactly as the
+webhook does.
+
+**Start and a test send stop when the values did not save.** `saveParams`
+reverts the screen only on a real refusal (`ok: false`); no answer or a 5xx keeps
+the edit unsaved and returns an error, and `doStart`/`sendTest` alert on it
+instead of sending the old values. Any pause that is not the operator's own (a
+halt, the breaker, a cap) shows Pause beside Resume, because Pause is the one way
+to unlock the values. Template-change lines from the poll say "noticed <date>":
+the poll knows when it looked, not when Meta acted.
+
 ## Gotchas
 
 - **`node:sqlite` binds anonymous `?` placeholders strictly by position.**

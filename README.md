@@ -593,8 +593,11 @@ and size, and a private download link — `PUBLIC_URL/f/<token>` — that works 
 needs no password, answers every unknown or expired token with the same 404, is
 rate-limited per address, and always downloads (never renders). The bytes stay
 until the link expires, then the hourly retention sweep removes both. A file
-this app blocks as unsafe never gets a link. Without `PUBLIC_URL` the mirror
-gets a note naming the setting instead.
+this app blocks as unsafe never gets a link, and a file no virus scanner read
+(no ClamAV, or too large for it) says "Not virus-scanned" in the message. Files
+waiting behind links may hold at most 1 GB of disk; past that the mirror gets a
+note instead. Without `PUBLIC_URL` the mirror gets a note naming the setting
+instead.
 
 One sender can have at most 10 files an hour forwarded; files past that are not
 downloaded, and the mirror gets one note an hour per sender — "sent N more files

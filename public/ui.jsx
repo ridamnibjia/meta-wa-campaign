@@ -253,20 +253,25 @@ const TEMPLATE_BAD = ['REJECTED', 'PAUSED', 'DISABLED', 'FLAGGED', 'PENDING_DELE
 function templateEventLine(e, rates = {}, currency = '₹') {
   const who = `“${e.name}” (${e.language || 'all languages'})`;
   const rate = c => (rates && Number(rates[c]) > 0 ? ` (${money(rates[c], currency)} each)` : '');
+  // A webhook arrives as Meta acts; the six-hourly poll only says when this server noticed.
+  const stamp = e.source === 'poll' ? `noticed ${stampIST(e.at)}` : stampIST(e.at);
+  if (e.kind === 'category_soon' && e.effectiveAt && e.effectiveAt <= Date.now()) {
+    return { tone: 'warning', text: `${who} was due to move from ${e.from || 'its category'} to ${e.to} on ${stampIST(e.effectiveAt)}. Each message now costs the ${e.to} rate${rate(e.to)}. You can ask Meta to review it.` };
+  }
   if (e.kind === 'category_soon') {
     const when = e.effectiveAt ? whenIST(e.effectiveAt) : 'soon';
     return { tone: 'warning', text: `${who} will be moved from ${e.from || 'its category'} to ${e.to} ${/^(today|tomorrow|soon)/.test(when) ? when : `on ${when}`}. From then each message costs the ${e.to} rate${rate(e.to)}. You can ask Meta to review it.` };
   }
   if (e.kind === 'category') {
-    return { tone: 'warning', text: `Meta moved ${who} from ${e.from || 'its old category'} to ${e.to} on ${stampIST(e.at)}. Each message now costs the ${e.to} rate${rate(e.to)}. If the message really is ${e.from || 'what you submitted'}, ask Meta to review it.` };
+    return { tone: 'warning', text: `Meta moved ${who} from ${e.from || 'its old category'} to ${e.to} (${stamp}). Each message now costs the ${e.to} rate${rate(e.to)}. If the message really is ${e.from || 'what you submitted'}, ask Meta to review it.` };
   }
   if (e.kind === 'quality') {
     const bad = TEMPLATE_BAD.includes(e.to);
-    return { tone: bad ? 'warning' : 'success', text: `${who} quality is now ${e.to}${e.from ? ` (was ${e.from})` : ''} — ${stampIST(e.at)}.${e.to === 'RED' ? ' People are blocking or reporting it; Meta pauses a template that stays low.' : ''}` };
+    return { tone: bad ? 'warning' : 'success', text: `${who} quality is now ${e.to}${e.from ? ` (was ${e.from})` : ''} — ${stamp}.${e.to === 'RED' ? ' People are blocking or reporting it; Meta pauses a template that stays low.' : ''}` };
   }
   const bad = TEMPLATE_BAD.includes(e.to);
   return { tone: bad ? 'destructive' : e.to === 'APPROVED' ? 'success' : 'default',
-           text: `${who} is now ${e.to}${e.from ? ` (was ${e.from})` : ''} — ${stampIST(e.at)}.${e.reason ? ` Meta says: ${e.reason}.` : ''}` };
+           text: `${who} is now ${e.to}${e.from ? ` (was ${e.from})` : ''} — ${stamp}.${e.reason ? ` Meta says: ${e.reason}.` : ''}` };
 }
 
 // A labelled number, used across the dashboard and campaign views.

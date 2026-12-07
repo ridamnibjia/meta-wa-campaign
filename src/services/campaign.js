@@ -379,10 +379,9 @@ function scheduleRetry(contact, row, result, n, runId = S.currentRunId) {
   // the operator, so nudging the deadline anywhere else would leave the queue
   // and the screen disagreeing about when this contact is due.
   const at = deferIfQuiet(Date.now() + ladder[made]);
-  // False only when a Stop closed this row while its send was in flight — the
-  // SQL guard's answer, which the log must not contradict with a retry time.
+  // False when a Stop closed this row while its send was in flight, or Meta's report showed an earlier try went out.
   if (!recordRecipientRetry(runId, contact.dialStr, result.errorCode, at)) {
-    log('warn', `${n} ${who(contact)} — [${result.errorCode}] not retried: the campaign was stopped.`);
+    log('warn', `${n} ${who(contact)} — [${result.errorCode}] not retried: the campaign was stopped, or an earlier try was confirmed sent.`);
     return true;
   }
   log('warn', `${n} ${who(contact)} — ${result.hint || result.error} [${result.errorCode}]. Retry ${made + 1} of ${ladder.length} at ${istDateTime(at)}`);
@@ -443,12 +442,14 @@ function suppressIfPermanent(dialStr, code, name = null, prefix = '') {
 // WhatsApp is 'permanent' and is switched off rather than retried, because no
 // number of attempts changes the answer and each one costs a send slot.
 // One pause for both entrances: the same code on BREAKER_RUN different contacts in a row is the account, not them.
+// The breaker's sentence starts with this, which is how a restart tells its pause from the loop's self-lifting ones.
+const BREAKER_REASON = `Campaign paused — ${BREAKER_RUN} contacts in a row failed the same way`;
 function breakerPause(code) {
   const title = META_ERRORS[code]?.[0];
   if (flags.pauseFlag) { log('warn', `${BREAKER_RUN} contacts in a row failed with [${code}]; the campaign is already paused, so nothing else changes.`); return; }
   flags.pauseFlag = true;
   S.phase = 'paused';
-  S.pauseReason = `Campaign paused — ${BREAKER_RUN} contacts in a row failed the same way [${code}]${title ? ` (${title})` : ''}. `
+  S.pauseReason = `${BREAKER_REASON} [${code}]${title ? ` (${title})` : ''}. `
     + 'That points at the account or this server, not at them: check it, then press Resume.';
   log('error', S.pauseReason);
   saveCampaignNow(); broadcast();
@@ -984,7 +985,8 @@ async function campaignLoop() {
     if (!result.ok && flags.stopFlag && wouldTryAgain(result, c)) {
       recordRecipientStopped(runId, contact.dialStr, result.errorCode);
       log('warn', `${n} ${who(contact)} — [${result.errorCode}] ${result.error}. Not retried: the campaign was stopped.`);
-      if (result.unknown) claimHeldFor(runId, c.seq);   // a held report still settles it as sent
+      // A held report still settles it as sent, and a held failure still applies an opt-out.
+      if (result.unknown) { const early = claimHeldFor(runId, c.seq); if (early) handleDeliveryFailure(early); }
       continue;
     }
     // A fault that fails EVERY send the same way — an expired token, a billing
@@ -1174,6 +1176,12 @@ function resumeIfInterrupted({ graceMs = RESUME_GRACE_MS } = {}) {
   // boot after upgrading must not restart a campaign the operator had paused on
   // purpose, just because the file cannot say who paused it. Every file written
   // from now on carries the field, so this only ever applies once.
+  // The breaker's pause waits for the operator across a restart: resuming it would spend five more contacts on the same fault.
+  if (saved.phase === 'paused' && String(saved.pauseReason || '').startsWith(BREAKER_REASON) && p.pending > 0) {
+    flags.pauseFlag = true;   // so Resume, which accepts a flag-held pause, still works after the restart
+    log('warn', `Campaign restored — still paused: ${saved.pauseReason}`);
+    return;
+  }
   const autoResumable = saved.phase === 'paused'
     && !!saved.pauseReason && saved.pauseReason !== USER_PAUSE;
   if (!(['running', 'waiting'].includes(saved.phase) || autoResumable) || p.pending <= 0) {

@@ -198,7 +198,15 @@ if (require.main === module) {
   resumeIfInterrupted();
   // After resumeIfInterrupted loads S.config (the mirror number) and before its grace timer lets a send through.
   try { require('./src/services/repair').repairMiskeyedIdentities({ forwardTo: S.config.forwardTo }); }
-  catch (e) { log('error', `Identity repair failed and changed nothing — it runs again at the next start: ${e.message}`); }
+  catch (e) {
+    log('error', `Identity repair failed and changed nothing — it runs again at the next start: ${e.message}`);
+    // Fail closed: an opt-out still filed under the old guessed number is not honoured yet, so nothing resumes by itself.
+    if (S.phase === 'paused' && /^Server restarted — resuming/.test(S.pauseReason || '')) {
+      require('./src/state').flags.pauseFlag = true;
+      S.pauseReason = 'Campaign paused — the one-time repair of mis-filed numbers failed at start, so some opt-outs may not be honoured yet. Restart the server; if the log shows it failing again, fix that before pressing Resume.';
+      log('error', S.pauseReason);
+    }
+  }
   try { require('./src/services/repair').redescribeInbound(); }
   catch (e) { log('error', `Rebuilding inbound message text failed and changed nothing — it runs again at the next start: ${e.message}`); }
   startRetention();

@@ -3667,6 +3667,40 @@ console.log('\nidentity — who a person is (B1, BSUIDs, B5, B10, B12, B13, B17)
     assert.equal(snap(), before, 'so a lost marker costs a scan, never a second edit');
   });
 
+  test('B1 repair: it rebuilds the OLD India guess, whatever DEFAULT_COUNTRY_CODE says now', () => {
+    const { LOCALE } = require('./src/config');
+    const saved = LOCALE.countryCode;
+    try {
+      for (const cc of [null, '65']) {
+        LOCALE.countryCode = cc;
+        const { d } = seedCorrupt();
+        const r = repairMiskeyedIdentities({ handle: d, forwardTo: '' });
+        assert.deepEqual(rowsOf(d, SG), ['w-sg-1', 'w-sg-2', 'w-sg-4'],
+          `country ${cc}: the old code filed under 91+ every time, so the repair must look for 91+ every time`);
+        assert.equal(d.prepare('SELECT reason FROM suppressed WHERE phone = ?').get(SG)?.reason, 'opt_out',
+          'or every opt-out a non-Indian business ever got stops being honoured');
+        assert.ok(r.carried >= 1);
+      }
+    } finally { LOCALE.countryCode = saved; }
+  });
+
+  test('B1 repair: only replies that reached someone are reported as sent to the stranger — never a refused one, never the owner\'s own phone', () => {
+    const { d } = seedCorrupt();
+    d.prepare("UPDATE messages SET status = 'failed' WHERE wamid = 'w-sg-3'").run();
+    assert.equal(repairMiskeyedIdentities({ handle: d, forwardTo: '' }).misdirected, 0, 'a refused reply reached nobody: no apology owed');
+    const { d: d2 } = seedCorrupt();
+    assert.equal(repairMiskeyedIdentities({ handle: d2, forwardTo: '916591234567' }).misdirected, 0,
+      'what went to the forwarding number went to the owner');
+    const { d: d3 } = seedCorrupt();
+    assert.equal(repairMiskeyedIdentities({ handle: d3, forwardTo: '' }).misdirected, 1, 'a delivered one is still reported');
+  });
+
+  test('B1 repair: if it fails at boot, a campaign waiting to resume stays paused (opt-outs may not be honoured yet)', () => {
+    const src = require('fs').readFileSync(require('path').join(__dirname, 'server.js'), 'utf8');
+    assert.match(src, /Identity repair failed[\s\S]{0,400}flags\.pauseFlag = true/,
+      'fail closed: the grace timer must not send while the repair that carries opt-outs has not run');
+  });
+
   test('B1 repair: server.js runs it at boot, after the config load and only when started directly', () => {
     const src = require('fs').readFileSync(require('path').join(__dirname, 'server.js'), 'utf8');
     const boot = src.slice(src.indexOf('if (require.main === module)'));
@@ -7483,6 +7517,34 @@ testAsync('repeated bad signatures from one caller are answered 429 without read
   } finally { wh._resetStrikes(); server.close(); CFG.appSecret = savedSecret; }
 });
 
+testAsync('a webhook POST with no body is the caller\'s fault (400, a strike), and an encoded body is a strike too — neither floods the log', async () => {
+  const savedSecret = CFG.appSecret;
+  CFG.appSecret = 'test-secret';
+  const wh = require('./src/routes/webhook');
+  wh._resetStrikes();
+  const server = await startWebhookServer();
+  const net = require('node:net');
+  try {
+    const port = server.address().port;
+    const raw = () => new Promise((resolve, reject) => {
+      const sock = net.connect(port, '127.0.0.1', () => sock.write(
+        `POST /webhook HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Hub-Signature-256: sha256=${'0'.repeat(64)}\r\nConnection: close\r\n\r\n`));
+      let out = ''; sock.on('data', d => { out += d; }); sock.on('end', () => resolve(out)); sock.on('error', reject);
+    });
+    const codes = [];
+    for (let i = 0; i < 3; i++) codes.push(Number(/^HTTP\/1\.1 (\d+)/.exec(await raw())?.[1]));
+    assert.deepEqual(codes, [400, 400, 400], 'no body is not "a parser ran first": that 500 was reachable by anyone who could reach the port');
+    const url = `http://127.0.0.1:${port}/webhook`;
+    for (let i = 0; i < 3; i++) {
+      await fetch(url, { method: 'POST', body: '{}', headers: { 'x-hub-signature-256': `sha256=${'1'.repeat(64)}`, 'content-encoding': 'x' } });
+    }
+    // Matched by text, not by index: the log keeps 500 lines, so an index taken when it is full points past the end.
+    const lines = S.logs.filter(l => /carried no body|x-encoded/.test(l.msg));
+    assert.equal(lines.length, 2, 'one line per reason per minute, not one per request');
+    assert.ok(lines.every(l => l.level !== 'error'), 'a stranger\'s malformed request is a warning, not the server\'s error');
+  } finally { wh._resetStrikes(); server.close(); CFG.appSecret = savedSecret; }
+});
+
 console.log('\nC4 + batch isolation + username users at the webhook');
 {
   const { processEnvelope } = require('./src/services/ingest');
@@ -7650,6 +7712,55 @@ test('sessions end after 12 idle hours as well as after 7 days, and a valid use 
     assert.equal(authm.validSession(tok2), false, 'constant use still ends at the absolute 7-day limit');
   } finally { Date.now = realNow; }
 });
+testAsync('a blocked caller costs one audit row, not one per try; past the server-wide limit passwords are checked one at a time', async () => {
+  const authm = require('./src/middleware/auth');
+  authm._reset();
+  const savedPw = CFG.appPassword, savedSlow = { ...authm.LOGIN_SLOW };
+  CFG.appPassword = 'correct horse battery';
+  const s = http.createServer(app);
+  await new Promise(r => s.listen(0, '127.0.0.1', r));
+  const count = like => testDb.prepare('SELECT count(*) AS n FROM audit_log WHERE action LIKE ?').get(like).n;
+  try {
+    const base = `http://127.0.0.1:${s.address().port}`;
+    const login = (pw, ip) => fetch(`${base}/api/login`, { method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-forwarded-for': ip }, body: JSON.stringify({ password: pw }) });
+    const before = count('Login blocked%');
+    const codes = [];
+    for (let i = 0; i < 15; i++) codes.push((await login('wrong', '198.51.100.7')).status);
+    assert.deepEqual(codes.slice(10), [429, 429, 429, 429, 429]);
+    assert.equal(count('Login blocked%') - before, 1, 'each refused try was a disk write anyone could buy without signing in');
+
+    authm._reset();
+    Object.assign(authm.LOGIN_SLOW, { after: 2, delayMs: 150, maxQueue: 2 });
+    await login('wrong', '198.51.100.21');
+    await login('wrong', '198.51.100.22');   // the server-wide limit is reached
+    const t0 = Date.now();
+    const res = await Promise.all([1, 2, 3, 4].map(i => login('correct horse battery', `198.51.100.3${i}`)
+      .then(r => ({ status: r.status, ms: Date.now() - t0 }))));
+    const ok = res.filter(r => r.status === 200), refused = res.filter(r => r.status === 429);
+    assert.equal(ok.length, 2, 'two wait their turn');
+    assert.equal(refused.length, 2, 'the rest are refused at once rather than queued without end');
+    assert.ok(Math.min(...ok.map(r => r.ms)) >= 140, 'even the right password waits: an early answer would tell a guesser it was right');
+    assert.ok(Math.max(...ok.map(r => r.ms)) >= 290, 'one at a time, so parallel requests cannot outrun the delay');
+  } finally { Object.assign(authm.LOGIN_SLOW, savedSlow); authm._reset(); CFG.appPassword = savedPw; s.close(); }
+});
+test('an open socket is not use: the minute timer and a reconnect leave the idle clock alone', () => {
+  const authm = require('./src/middleware/auth');
+  const realNow = Date.now;
+  const t0 = realNow();
+  try {
+    Date.now = () => t0;
+    const tok = authm.createSession();
+    Date.now = () => t0 + authm.SESSION_IDLE_MS - 1000;
+    assert.equal(authm.sessionAlive(tok), true);
+    assert.equal(authm._sessions.get(tok).lastSeen, t0, 'checking a socket\'s session must not count as someone at the keyboard');
+    Date.now = () => t0 + authm.SESSION_IDLE_MS + 1000;
+    assert.equal(authm.sessionAlive(tok), false, 'so a forgotten tab with its socket open still signs out after 12 hours');
+    authm.destroySession(tok);
+  } finally { Date.now = realNow; }
+  const src = require('node:fs').readFileSync(require('node:path').join(__dirname, 'src', 'middleware', 'auth.js'), 'utf8');
+  assert.match(src, /socketsBySession\.keys\(\)\]\) if \(!sessionAlive\(token\)\)/, 'the minute timer peeks rather than refreshing every live socket\'s session');
+});
 test('signing out closes that session\'s live sockets, and "sign out every other device" leaves only this one', () => {
   const authm = require('./src/middleware/auth');
   const savedPw = CFG.appPassword;
@@ -7673,6 +7784,14 @@ test('the login limiter keys IPv6 callers by /64, and APP_PASSWORD strength is c
     'rotating addresses inside one /64 is one caller');
   assert.notEqual(authm.callerKey('2001:db8:1:2::1'), authm.callerKey('2001:db8:1:3::1'));
   assert.equal(authm.callerKey('203.0.113.7'), '203.0.113.7');
+  assert.equal(authm.callerKey('2001:db8::1:2:3:4'), authm.callerKey('2001:db8::5:2:3:4'),
+    'a shortened address is expanded first: both are in 2001:db8:0:0::/64, not two different callers');
+  assert.equal(authm.callerKey('2001:0DB8:0001:0002:0:0:0:1'), authm.callerKey('2001:db8:1:2::9'), 'leading zeros and case do not split one /64');
+  assert.equal(authm.callerKey('fe80::1%eth0'), 'fe80:0:0:0::/64', 'a zone id is not part of the address');
+  for (const f of ['src/routes/webhook.js', 'src/routes/download.js', 'src/middleware/auth.js']) {
+    assert.match(require('node:fs').readFileSync(require('node:path').join(__dirname, f), 'utf8'), /require\('\.\.\/lib\/net'\)/,
+      `${f} uses the one caller-key rule, not a copy of it`);
+  }
   assert.match(authm.passwordWeakness('short'), /at least 12/);
   assert.match(authm.passwordWeakness('passwordpassword'), /commonly guessed/);
   assert.equal(authm.passwordWeakness('tidy-lantern-orbit-mango'), null);
@@ -10826,6 +10945,99 @@ console.log('\nforwarding hardening — download links, the service-message coun
     } finally { FW.MEDIA_CAP.perHour = saved; g.restore(); off(); }
   });
 
+  testAsync('a forward that got no answer is not sent again at once; Meta\'s report of it settles the row instead', async () => {
+    fresh(); openWindow();
+    const real = global.fetch;
+    const sent = [];
+    global.fetch = async (url, o) => {
+      url = String(url);
+      if (!url.endsWith('/messages')) return real(url, o);
+      sent.push(JSON.parse(o.body));
+      // A timeout after the request left: Meta may have the message.
+      if (sent.length === 1) throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+      return { ok: true, status: 200, json: async () => ({ messages: [{ id: uid('out') }] }) };
+    };
+    try {
+      const m = txt(DEALER, 'is the order ready?');
+      processEnvelope(envOf([m]));
+      await FW.kick();
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].biz_opaque_callback_data, `fwd:${m.id}`, 'tagged, so the try\'s own status can name it later');
+      const row = rowOf(m.id);
+      assert.equal(row.sent_at, null);
+      assert.equal(row.attempts, 1, 'charged and backed off, not a stop retried within the minute — which sent it twice');
+      assert.ok(row.next_try_at > Date.now());
+      processEnvelope({ object: 'whatsapp_business_account', entry: [{ changes: [{ field: 'messages', value: { statuses: [
+        { id: 'wamid.fwd.landed.1', status: 'delivered', recipient_id: MIRROR, timestamp: tsOf(Date.now()), biz_opaque_callback_data: `fwd:${m.id}` }] } }] }] });
+      db.prepare('UPDATE forwards SET next_try_at = ? WHERE wamid = ?').run(Date.now() - 1, m.id);
+      await FW.kick();
+      assert.equal(sent.length, 1, 'Meta\'s report says the first try arrived, so the owner does not get it twice');
+      const after = rowOf(m.id);
+      assert.equal(after.sent_wamid, 'wamid.fwd.landed.1');
+      assert.ok(after.sent_at, 'settled as sent');
+      assert.equal(db.prepare('SELECT status FROM messages WHERE wamid = ?').get('wamid.fwd.landed.1')?.status, 'delivered',
+        'its message row exists, so the service count and the transcript see it');
+    } finally { global.fetch = real; off(); }
+  });
+
+  testAsync('a note about held-back files that Meta refuses after accepting it hands those files back, so the mirror is still told', async () => {
+    fresh(); openWindow();
+    const saved = FW.MEDIA_CAP.perHour;
+    FW.MEDIA_CAP.perHour = 1;
+    const g = graph();
+    try {
+      for (let i = 0; i < 3; i++) {
+        const mid = uid('capn'), bytes = jpegOf(`capn${i}`);
+        g.files.set(mid, { bytes, mime: 'image/jpeg' });
+        processEnvelope(envOf([img(DEALER, mid, bytes)]));
+      }
+      await FW.kick();
+      const noteRow = db.prepare('SELECT * FROM forward_cap_notes WHERE wa_id = ?').get(DEALER);
+      assert.ok(noteRow?.note_wamid, 'the note\'s own wamid is kept, or a late refusal of it has nothing to match');
+      const announced = () => db.prepare('SELECT count(*) AS n FROM forwards WHERE capped_at IS NOT NULL AND noted_at IS NOT NULL').get().n;
+      assert.equal(announced(), 2);
+      FW.onDeliveryFailure({ wamid: noteRow.note_wamid, waId: MIRROR, code: 131000 });
+      assert.equal(announced(), 0, 'refused, so the two files are unannounced again');
+      db.exec(`UPDATE forward_cap_notes SET noted_at = noted_at - ${3600 * 1000 + 1}`);
+      await FW.kick();
+      const notes = g.sent.filter(s => /more file/.test(bodyText(s)));
+      assert.equal(notes.length, 2, 'the next hour\'s note says it again');
+      assert.match(bodyText(notes[1]), /sent 2 more files/);
+    } finally { FW.MEDIA_CAP.perHour = saved; g.restore(); off(); }
+  });
+
+  testAsync('files behind download links have a disk budget; past it a file goes as a note — and an unscanned link says so', async () => {
+    fresh(); openWindow();
+    const savedBudget = LK.LINK_BUDGET.bytes;
+    const g = graph();
+    try {
+      await withPublicUrl('https://wa.example.test', async () => {
+        const a = uid('budget'), za = zipOf('budget-a');
+        g.files.set(a, { bytes: za, mime: 'application/zip' });
+        processEnvelope(envOf([doc(DEALER, a, za, 'application/zip', 'a.zip')]));
+        await FW.kick();
+        const first = bodyText(g.sent.at(-1));
+        assert.ok(linkRe.test(first), 'under the budget: a link');
+        assert.match(first, /Not virus-scanned — open it only if you expected it/, 'no scanner read it, and the owner is told before opening it');
+        LK.LINK_BUDGET.bytes = LK.linkBytesHeld() + 1;
+        const b = uid('budget'), zb = zipOf('budget-b');
+        g.files.set(b, { bytes: zb, mime: 'application/zip' });
+        processEnvelope(envOf([doc(DEALER, b, zb, 'application/zip', 'b.zip')]));
+        await FW.kick();
+        const second = bodyText(g.sent.at(-1));
+        assert.ok(!linkRe.test(second), 'past the budget no link is made');
+        assert.match(second, /download links already hold/, 'the note says why');
+        assert.equal(linksFor(b).length, 0);
+      });
+    } finally { LK.LINK_BUDGET.bytes = savedBudget; g.restore(); off(); }
+  });
+
+  test('the forwarding reminder names the business\'s own clock, not India\'s', () => {
+    const src = fsh.readFileSync(require('node:path').join(__dirname, 'src', 'services', 'forward.js'), 'utf8');
+    assert.ok(!/India time/.test(src), 'TZ_OFFSET moved the clock; the sentence must move with it');
+    assert.match(src, /LOCALE\.tzLabel/);
+  });
+
   test('nothing still tells the operator that replies and forwards are free', () => {
     for (const f of ['public/views/settings.jsx', 'src/services/forward.js', 'README.md']) {
       const src = fsh.readFileSync(require('path').join(__dirname, f), 'utf8');
@@ -12453,6 +12665,16 @@ test('a restart resumes the loop\'s own pause and respects the operator\'s', () 
     assert.equal(S.pauseReason, USER_PAUSE,
       'but a campaign the operator paused stays paused — restarting it is not the server\'s call');
 
+    // The breaker's pause is about the account or this server: a restart resuming it spends five more contacts on the same fault.
+    const flagsB = require('./server').flags;
+    const breaker = 'Campaign paused — 5 contacts in a row failed the same way [131000] (Something went wrong). That points at the account or this server, not at them: check it, then press Resume.';
+    S.phase = 'paused'; S.pauseReason = breaker; saveCampaignNow();
+    S.phase = 'idle'; S.pauseReason = null; flagsB.pauseFlag = false;
+    resumeIfInterrupted();
+    assert.equal(S.pauseReason, breaker, 'the breaker\'s pause survives a restart untouched');
+    assert.equal(flagsB.pauseFlag, true, 'with the flag set, so Resume still lifts it');
+    flagsB.pauseFlag = false;
+
     // A campaign.json from before pauseReason was persisted cannot say who
     // paused it, and the first boot after an upgrade must not guess "the loop"
     // and restart a campaign someone stopped on purpose.
@@ -12787,6 +13009,23 @@ console.log('\nsend pipeline — params, ambiguous sends, account faults, test s
     } finally { M.S.currentRunId = savedRun; }
   });
 
+  testAsync('Resume refuses a value blanked during the pause, as Start does — it would go out as "there"', async () => {
+    const run = M.startRun('resume-blank');
+    const savedRun = M.S.currentRunId;
+    M.S.currentRunId = run;
+    try {
+      await withPhase('paused', M.USER_PAUSE, true, async () => {
+        M.S.config.paramCount = 1;
+        M.S.config.paramValues = [{ source: 'fixed', value: '' }];
+        const r = await callRoute('post', '/resume');
+        assert.equal(r.ok, false, 'a blank price must not reach everyone left on the list');
+        assert.match(r.error, /\{\{1\}\}.*before resuming/);
+        assert.equal(M.S.phase, 'paused', 'still paused: nothing was started');
+        assert.equal(M.flags.pauseFlag, true);
+      });
+    } finally { M.S.currentRunId = savedRun; }
+  });
+
   testAsync('the loop sends the run\'s snapshot, not whatever S.config says by then', async () => {
     const bodies = [];
     await withLoop(async (u, o) => { bodies.push(JSON.parse(o.body)); return graphOk(`wamid.snap.${bodies.length}`); }, async h => {
@@ -12963,6 +13202,45 @@ console.log('\nsend pipeline — params, ambiguous sends, account faults, test s
         assert.equal(sends, 1);
       });
     } finally { timeoutsS.sendMs = savedMs; }
+  });
+
+  testAsync('the second try\'s own report, arriving while it is still on the wire, waits for its send — the ladder is not lost', async () => {
+    const bodies = [];
+    const savedMs = timeoutsS.sendMs;
+    timeoutsS.sendMs = 30;
+    try {
+      await withLoop(async (u, o) => {
+        const b = JSON.parse(o.body);
+        bodies.push(b);
+        if (bodies.length === 1) return acceptedThenSilent(u, o);
+        // Meta refuses the second try over the webhook before its own HTTP answer lands.
+        ingestS.processEnvelope(statusEnvelope({ id: 'wamid.inflight.2', status: 'failed', biz_opaque_callback_data: b.biz_opaque_callback_data,
+          recipient_id: '919000044241', errors: [{ code: 131049, title: 'per-user marketing limit' }] }));
+        return graphOk('wamid.inflight.2');
+      }, async h => {
+        const run = h.stage([{ dialStr: '919000044241', name: 'Asha' }], 'unknown-inflight');
+        h.start();
+        assert.ok(await h.until(() => h.row(run, '919000044241').error_code === -2), 'the first try is parked as "no answer"');
+        h.M.db.prepare('UPDATE run_recipients SET retry_after = ? WHERE run_id = ?').run(Date.now() - 1, run);
+        assert.ok(await h.until(() => h.row(run, '919000044241').error_code === 131049, 4000),
+          'the refusal reaches the ladder once the send is recorded');
+        const row = h.row(run, '919000044241');
+        assert.equal(bodies[1].biz_opaque_callback_data, `run:${run}:0:2`);
+        assert.equal(row.skipped_reason, 'retry', 'still owed a message: settling it mid-flight let markSent overwrite the requeue and wrote them off');
+        assert.equal(row.wamid, null, 'un-stamped, so the ladder can reach them again');
+      });
+    } finally { timeoutsS.sendMs = savedMs; }
+  });
+
+  test('a row Meta\'s report already settled is not unsent by a later failure of the same contact', () => {
+    const run = M.startRun('settled-guard');
+    M.buildRun(run, [{ dialStr: '919000044251', name: 'Marco' }]);
+    M.db.prepare("UPDATE run_recipients SET wamid = 'wamid.settled.1' WHERE run_id = ?").run(run);
+    assert.equal(M.recordRecipientRetry(run, '919000044251', 131049, Date.now() + 1000), false, 'markRetry is guarded on wamid IS NULL');
+    M.recordRecipientSkipped(run, '919000044251', 'failed', 131026);
+    const row = M.db.prepare('SELECT * FROM run_recipients WHERE run_id = ?').get(run);
+    assert.equal(row.wamid, 'wamid.settled.1');
+    assert.equal(row.skipped_reason, null, 'an earlier try went out, which is the truth about this contact');
   });
 
   // A13: the wait after an account-level rate limit.
@@ -14505,8 +14783,10 @@ console.log('\nretry settings — review fixes');
 
   test('a night pause shows Pause, never a Resume the server would refuse', () => {
     const src = fsx.readFileSync(pathx.join(__dirname, 'public', 'views', 'campaign.jsx'), 'utf8');
-    assert.match(src, /paused && !night\s*\n?\s*\? <Button size="sm" onClick=\{onResume\}>Resume<\/Button>/,
-      'during a night pause the bar must offer Pause (which holds the run past 05:00) instead of Resume');
+    assert.match(src, /\{paused && !night && <Button size="sm" onClick=\{onResume\}>Resume<\/Button>\}/,
+      'during a night pause the bar must not offer a Resume the server would refuse');
+    assert.match(src, /\(!paused \|\| night \|\| ss\.pauseReason !== OPERATOR_PAUSE\)\s*&& <Button size="sm" variant="outline" onClick=\{onPause\}>Pause<\/Button>/,
+      'Pause is offered at night (it holds the run past 05:00) and during any pause that is not the operator\'s, the one way to unlock the values');
   });
 
   testAsync('the restart grace window during the night is shown as a night pause', async () => {
@@ -15137,6 +15417,61 @@ console.log('\ntemplate changes from Meta — recorded once, shown until dismiss
       assert.deepEqual([ev[0].kind, ev[0].from, ev[0].to, ev[0].source, ev[0].templateId], ['status', 'APPROVED', 'PAUSED', 'webhook', '77']);
       assert.match(ev[0].reason, /FIRST_PAUSE.*3 hours/, 'Meta\'s own words about the pause are kept');
     } finally { CFG.wabaId = saved; }
+  });
+
+  test('an announced move the webhook dated and the poll did not is one event, and keeps its date', () => {
+    const name = fresh('dated');
+    const saved = CFG.wabaId; CFG.wabaId = 'te-ours';
+    const when = Math.floor(Date.now() / 1000) + 3 * 86400;
+    try {
+      TE.observeTemplates([g(name)]);
+      processEnvelope({ object: 'whatsapp_business_account', entry: [{ id: 'te-ours', changes: [{ field: 'template_category_update',
+        value: { message_template_id: 78, message_template_name: name, message_template_language: 'en_US',
+                 new_category: 'UTILITY', correct_category: 'MARKETING', category_update_timestamp: when } }] }] });
+      TE.observeTemplates([g(name, { correctCategory: 'MARKETING' })]);
+      const ev = eventsFor(name);
+      assert.equal(ev.length, 1, 'the poll knows no date, so its copy is the same news, not a second banner');
+      assert.equal(ev[0].effectiveAt, when * 1000, 'and the newest row still names the date');
+      const late = fresh('dated2');
+      TE.observeTemplates([g(late)]);
+      TE.observeTemplates([g(late, { correctCategory: 'MARKETING' })]);
+      TE.recordTemplateEvent({ name: late, language: 'en_US', kind: 'category_soon', from: 'UTILITY', to: 'MARKETING', effectiveAt: when * 1000, source: 'webhook' });
+      const ev2 = eventsFor(late);
+      assert.equal(ev2.length, 1, 'the other order too');
+      assert.equal(ev2[0].effectiveAt, when * 1000, 'the webhook\'s date fills the undated row in');
+    } finally { CFG.wabaId = saved; }
+  });
+
+  test('a REINSTATED webhook is not reported again by the poll as REINSTATED → APPROVED', () => {
+    const name = fresh('reinst');
+    const saved = CFG.wabaId; CFG.wabaId = 'te-ours';
+    const env = ev => ({ object: 'whatsapp_business_account', entry: [{ id: 'te-ours', changes: [{ field: 'message_template_status_update',
+      value: { event: ev, message_template_id: 79, message_template_name: name, message_template_language: 'en_US', reason: 'NONE' } }] }] });
+    try {
+      TE.observeTemplates([g(name)]);
+      processEnvelope(env('PAUSED'));
+      processEnvelope(env('REINSTATED'));
+      TE.observeTemplates([g(name, { status: 'APPROVED' })]);
+      assert.deepEqual(eventsFor(name).map(e => e.to).reverse(), ['PAUSED', 'REINSTATED'], 'two changes, not three');
+    } finally { CFG.wabaId = saved; }
+  });
+
+  testAsync('a category change found by the poll moves the cost estimate for the template campaigns send, as the webhook does', async () => {
+    const name = fresh('sendcat');
+    const saved = { fetch: global.fetch, waba: CFG.wabaId, tok: CFG.accessToken, name: S.config.templateName,
+                    lang: S.config.templateLanguage, cat: S.config.templateCategory };
+    CFG.wabaId = 'te-ours'; CFG.accessToken = 'test-token';
+    Object.assign(S.config, { templateName: name, templateLanguage: 'en_US', templateCategory: 'UTILITY' });
+    global.fetch = async () => ({ ok: true, status: 200, json: async () => ({ data: [
+      { id: '80', name, language: 'en_US', status: 'APPROVED', category: 'MARKETING', components: [{ type: 'BODY', text: 'Hi {{1}}' }] }] }) });
+    try {
+      await require('./src/services/templates').fetchTemplates();
+      assert.equal(S.config.templateCategory, 'MARKETING',
+        'with no webhook subscribed a running campaign kept the old rate and the old routing until the next Start');
+    } finally {
+      global.fetch = saved.fetch; CFG.wabaId = saved.waba; CFG.accessToken = saved.tok;
+      Object.assign(S.config, { templateName: saved.name, templateLanguage: saved.lang, templateCategory: saved.cat });
+    }
   });
 
   test('a notice from an account this server cannot confirm is never stored as ours', () => {

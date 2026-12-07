@@ -11,14 +11,15 @@
 // still queued (and the Settings card says why), sent as a note naming what
 // could not go, or given up on with the sender named on the card.
 const fs = require('fs');
-const { CFG, LIMITS, MEDIA_DIR } = require('../config');
+const { CFG, LIMITS, MEDIA_DIR, LOCALE } = require('../config');
 const { db } = require('../lib/db');
 const { S, log, sleep } = require('../state');
 const { graphSend } = require('./graph');
-const { recordOutbound } = require('./messages');
+const { recordOutbound, heldTagged } = require('./messages');
+const { requestNeverSent } = require('../lib/errors');
 const { WINDOW_MS, CAPTION_LIMIT, describe } = require('./inbox');
 const { saveInbound, inboundPath, uploadMedia, insideDir, discardInbound, MEDIA_KINDS } = require('./media');
-const { createLink, dropLink } = require('./links');
+const { createLink, dropLink, linkBytesHeld, LINK_BUDGET } = require('./links');
 const { serviceHistory } = require('./servicecount');
 const { effectiveRisk, bareMime } = require('../lib/filerisk');
 const { istDateTime } = require('../lib/schedule');
@@ -151,6 +152,12 @@ const dropCapNote   = db.prepare('DELETE FROM forward_cap_notes WHERE wa_id = ?'
 const markNoted     = db.prepare(`UPDATE forwards SET noted_at = ?
   WHERE capped_at IS NOT NULL AND noted_at IS NULL AND capped_at <= ?
     AND wamid IN (SELECT wamid FROM messages WHERE wa_id = ? AND dir = 'in')`);
+const setNoteWamid  = db.prepare('UPDATE forward_cap_notes SET note_wamid = ? WHERE wa_id = ?');
+const noteByWamidQ  = db.prepare('SELECT wa_id, noted_at FROM forward_cap_notes WHERE note_wamid = ?');
+// A refused note: its files are unannounced again; a fault about the mirror also hands the hour back.
+const unnoteQ       = db.prepare(`UPDATE forwards SET noted_at = NULL
+  WHERE noted_at = ? AND capped_at IS NOT NULL AND wamid IN (SELECT wamid FROM messages WHERE wa_id = ? AND dir = 'in')`);
+const releaseNoteQ  = db.prepare('UPDATE forward_cap_notes SET note_wamid = NULL, noted_at = CASE WHEN ? THEN 0 ELSE noted_at END WHERE wa_id = ?');
 
 // Whole minutes 0–720. Same rule as parseRetryCount: a JS integer or a string
 // of digits, never a coercion — '' and 1.5 are refusals, not 0 and 1.
@@ -256,15 +263,24 @@ const clamp = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 // Never throws. `failure` is a status that beat this bookkeeping; the CALLER
 // hands it to onDeliveryFailure once the forward row carries this wamid —
 // before that, nothing could match it.
+// The forward being sent, echoed by Meta on its statuses, so a try that got no answer can be recognised before a second one.
+let sendTag = null;
+const fwdTag = rowWamid => `fwd:${rowWamid}`;
+
 async function sendToMirror(msg, { type, body }) {
   await pace();
   const to = S.config.forwardTo;
   let res, data;
   try {
     ({ res, data } = await graphSend('POST', `${CFG.phoneNumberId}/messages`,
-      { messaging_product: 'whatsapp', recipient_type: 'individual', to, ...msg }));
+      { messaging_product: 'whatsapp', recipient_type: 'individual', to, ...msg,
+        ...(sendTag ? { biz_opaque_callback_data: sendTag } : {}) }));
   } catch (e) {
     lastSendAt = Date.now();
+    // A request that may have reached Meta is not repeated at once: charged and backed off, and Meta's report is asked first.
+    if (!requestNeverSent(e)) {
+      return { ok: false, code: -2, stop: false, error: `No answer from Meta (${e.message}) — it may already have arrived, so it is checked before any second try` };
+    }
     return { ok: false, code: -1, stop: true, error: `Could not reach graph.facebook.com: ${e.message}` };
   }
   lastSendAt = Date.now();
@@ -325,8 +341,14 @@ async function linkInstead({ desc, msg, row, file, head, caption, label, note, w
   if (!CFG.publicUrl) return note(`${why}; set PUBLIC_URL in .env to enable download links`);
   const filename = desc.filename || row.filename || 'document';
   const size = fs.statSync(file).size;
-  const l = createLink({ mediaId: desc.id, wamid: msg.wamid, filename, size, ownBytes: fetchedHere.has(desc.id) });
-  const line = `${head}\n\n[${label}: ${filename}, ${sizeText(size)}]\nDownload (expires ${istDateTime(l.expiresAt)}): `;
+  const own = fetchedHere.has(desc.id);
+  if (own && linkBytesHeld() + size > LINK_BUDGET.bytes) {
+    return note(`${why}, and files waiting behind download links already hold ${sizeText(linkBytesHeld())} of this server's disk`);
+  }
+  const l = createLink({ mediaId: desc.id, wamid: msg.wamid, filename, size, ownBytes: own });
+  // The owner is told when the scanner did not read it: too large for clamd, or no scanner configured.
+  const scan = row.scan_status === 'clean' ? '' : `\n⚠ Not virus-scanned${row.scan_status === 'oversize' ? ' (too large for the scanner)' : ''} — open it only if you expected it.`;
+  const line = `${head}\n\n[${label}: ${filename}, ${sizeText(size)}]${scan}\nDownload (expires ${istDateTime(l.expiresAt)}): `;
   const tail = caption ? `\n\n${caption}` : '';
   const r = await sendText(`${line}${l.url}${tail}`, `${line}${CFG.publicUrl}/f/…${tail}`);
   if (!r.ok) { dropLink(l.hash); return r; }
@@ -394,7 +416,11 @@ async function forwardMediaNow(m, msg, head, lastTry) {
     // ponytail: a failure between the two sends repeats the header on the
     // retry. Worth a two-phase row only if it is ever seen.
     if (!headerSent.has(msg.wamid)) {
-      const h = await sendText(`${head}\n\n${label} ↓`);
+      // Tagged apart from the file, so a header that arrived never reads as the forward itself arriving.
+      const keep = sendTag;
+      sendTag = keep && `${keep}:head`;
+      let h;
+      try { h = await sendText(`${head}\n\n${label} ↓`); } finally { sendTag = keep; }
       if (!h.ok) return h;
       headerSent.add(msg.wamid);
       // Matches no forward row (only the file's wamid is kept), but a held
@@ -442,7 +468,7 @@ async function maybeRemind(now = Date.now()) {
   pruneReminders.run(now - 30 * 24 * 60 * 60 * 1000);
 
   const waiting = pendingCountQ.get().n;
-  const text = `⏰ Dealer-message forwarding pauses at ${istDateTime(w.closesAt)} (India time).\n`
+  const text = `⏰ Dealer-message forwarding pauses at ${istDateTime(w.closesAt)} (${LOCALE.tzLabel}).\n`
     + 'Reply anything — even "ok" — to keep it on for another 24 hours.'
     + (waiting ? `\n${waiting} message${waiting === 1 ? '' : 's'} waiting to be forwarded.` : '');
   const r = await sendText(text);
@@ -476,7 +502,9 @@ async function announceCapped(now = Date.now()) {
     const r = await sendText(`📎 ${senderOf(waId)} sent ${n} more file${n === 1 ? '' : 's'} — see the inbox.\n`
       + `Forwarding passes on at most ${MEDIA_CAP.perHour} files an hour from one sender.`);
     if (r.ok) {
-      markNoted.run(Date.now(), now, waId);
+      // Stamped with the claim's time, so a late refusal can find exactly the files this note announced.
+      markNoted.run(now, now, waId);
+      setNoteWamid.run(r.wamid, waId);
       if (r.failure) onDeliveryFailure(r.failure);
       continue;
     }
@@ -518,6 +546,22 @@ const live = () => S.config.forwardEnabled && S.config.forwardTo && CFG.accessTo
 
 // Recorded after Meta accepted. If even this fails (disk full) the row is
 // remembered, so this process never sends it again, and re-marked next pass.
+// A held status tagged for this forward means an unanswered try arrived: recorded as sent, and its failure (if any) handled.
+function settleIfLanded(row) {
+  const wamid = heldTagged(fwdTag(row.wamid));
+  if (!wamid) return false;
+  const msg = getMessage.get(row.wamid);
+  const to = S.config.forwardTo;
+  let failure = null;
+  try { failure = recordOutbound({ wamid, waId: to, name: getThread.get(to)?.name, type: 'text',
+                                   body: `[forward of a ${(LABEL[msg?.type] || 'message').toLowerCase()} — confirmed by Meta's report]` }); }
+  catch (e) { log('error', `Forwarding: ${wamid} arrived but could not be recorded — ${e.message}`); }
+  if (!recordSent(row.wamid, { wamid, note: 'An earlier try got no answer, but Meta\'s report shows it arrived' })) return true;
+  log('info', `Forwarding: a try that got no answer had arrived (Meta's report) — not sending it again`);
+  if (failure) onDeliveryFailure(failure);
+  return true;
+}
+
 function recordSent(rowWamid, r) {
   const at = Date.now();
   headerSent.delete(rowWamid);
@@ -551,6 +595,9 @@ async function work() {
       continue;
     }
 
+    // An earlier try that got no answer may have arrived after all: its own status, held under its tag, settles it unsent-again.
+    if (row.attempts > 0 && settleIfLanded(row)) continue;
+
     // Out of tries. One plain-text notice still goes, so the mirror learns a
     // dealer wrote even when the message itself would not go: a give-up the
     // mirror never hears about is the silent loss this module exists to stop.
@@ -564,8 +611,12 @@ async function work() {
         log('error', `Forwarding gave up on a message from ${who} — open the inbox to read it.`);
         continue;
       }
-      const n = await sendText(`${header(msg)}\n\n[${LABEL[msg.type] || 'Message'}] could not be forwarded after `
-        + `${MAX_ATTEMPTS} tries. Open the dashboard inbox to read it.`);
+      let n;
+      sendTag = fwdTag(row.wamid);
+      try {
+        n = await sendText(`${header(msg)}\n\n[${LABEL[msg.type] || 'Message'}] could not be forwarded after `
+          + `${MAX_ATTEMPTS} tries. Open the dashboard inbox to read it.`);
+      } finally { sendTag = null; }
       if (n.ok) {
         if (!pausedUntil) stopped = null;
         if (!recordSent(row.wamid, { ...n, note: `Sent as a notice after ${MAX_ATTEMPTS} failed tries` })) return;
@@ -587,11 +638,13 @@ async function work() {
     // that will not parse). Charged like any other failure about the message,
     // so it backs off and is eventually given up on — never retried at the
     // head of the queue every minute while everything behind it waits.
+    sendTag = fwdTag(row.wamid);
     try { r = await forwardOne(row); }
     catch (e) {
       log('error', `Forwarding message ${row.wamid} threw — ${e.stack || e.message}`);
       r = { ok: false, error: `Unexpected error: ${e.message}` };
     }
+    finally { sendTag = null; }
 
     if (r.ok) {
       if (!pausedUntil) stopped = null;
@@ -638,6 +691,14 @@ function onDeliveryFailure({ wamid, waId, code }) {
   if (toMirror && isStop(c) && !LATCH.has(c)) {
     pausedUntil = Date.now() + pauseFor(c);
     stopped = { error: `Meta refused a forward after accepting it [${c}] — pausing until ${istDateTime(pausedUntil)}`, at: Date.now() };
+  }
+  // A refused over-limit note: the files it announced wait for the next one, so the mirror is still told.
+  const note = wamid ? noteByWamidQ.get(wamid) : null;
+  if (note) {
+    unnoteQ.run(note.noted_at, note.wa_id);
+    releaseNoteQ.run(isStop(c) ? 1 : 0, note.wa_id);
+    log('warn', `Forwarding: the note about files held back from ${senderOf(note.wa_id)} was refused after Meta accepted it [${c}] — it goes again ${isStop(c) ? 'when forwarding can send' : 'within the hour'}`);
+    return true;
   }
   if (!wamid || !bySentWamid.get(wamid)) return false;
   const why = `Meta accepted it, then refused delivery [${c}]`;

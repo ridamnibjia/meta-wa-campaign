@@ -3,6 +3,7 @@ const crypto = require('crypto');
 const { CFG } = require('../config');
 const { log }  = require('../state');
 const audit = require('../services/audit');
+const { callerKey } = require('../lib/net');
 
 // Fails closed: this URL is public and holds a token that spends money, so no password means locked, never open.
 
@@ -17,8 +18,8 @@ const sessions = new Map();   // token → { expiresAt, lastSeen, label, ip, dev
 const MAX_ATTEMPTS      = 10;
 const ATTEMPT_WINDOW_MS = 15 * 60 * 1000;
 const MAX_TRACKED       = 10000;
-const GLOBAL_SLOW_AFTER = 50;
-const GLOBAL_DELAY_MS   = 2000;
+// Mutable so a test can shrink it: past `after` failures in a window, one password check per `delayMs`, `maxQueue` waiting.
+const LOGIN_SLOW = { after: 50, delayMs: 2000, maxQueue: 20 };
 const attempts = new Map();   // caller key → { count, resetAt }
 let globalFails = { count: 0, resetAt: 0 };
 
@@ -49,13 +50,8 @@ function sweep(map, expired, now, force = false) {
   for (const [k, v] of map) if (expired(v, now)) map.delete(k);
 }
 
-// IPv6 callers rotate inside their /64, so the /64 is the caller.
-function callerKey(ip) {
-  const s = String(ip || 'unknown');
-  if (!s.includes(':') || s.startsWith('::ffff:')) return s;
-  return s.split(':').slice(0, 4).join(':') + '::/64';
-}
 
+// False while under the limit; otherwise how many tries past it, so the first block alone is recorded.
 function rateLimited(ip, now = Date.now()) {
   const key = callerKey(ip);
   const rec = attempts.get(key);
@@ -70,14 +66,28 @@ function rateLimited(ip, now = Date.now()) {
     return false;
   }
   rec.count += 1;
-  return rec.count > MAX_ATTEMPTS;
+  return rec.count > MAX_ATTEMPTS ? rec.count - MAX_ATTEMPTS : false;
 }
 const clearAttempts = ip => attempts.delete(callerKey(ip));
 
+// Returns the failures in this window, so the log and the audit trail can stop itemising at the limit.
 function noteGlobalFailure(now = Date.now()) {
   if (now > globalFails.resetAt) globalFails = { count: 0, resetAt: now + ATTEMPT_WINDOW_MS };
   globalFails.count += 1;
-  return globalFails.count > GLOBAL_SLOW_AFTER;
+  return globalFails.count;
+}
+const globallySlow = (now = Date.now()) => now <= globalFails.resetAt && globalFails.count >= LOGIN_SLOW.after;
+
+// Past the server-wide limit passwords are checked one at a time, each after the delay, so parallel requests cannot outrun it.
+let slowLine = Promise.resolve();
+let slowWaiting = 0;
+async function waitSlowTurn() {
+  if (slowWaiting >= LOGIN_SLOW.maxQueue) return false;
+  slowWaiting += 1;
+  const turn = slowLine.then(() => sleep(LOGIN_SLOW.delayMs));
+  slowLine = turn;
+  try { await turn; } finally { slowWaiting -= 1; }
+  return true;
 }
 
 // A short, stable name for a session that reveals nothing of the token.
@@ -113,6 +123,12 @@ function getSession(token, now = Date.now()) {
 }
 const validSession = token => !!getSession(token);
 
+// The same validity test without counting as use: an open socket is not someone at the keyboard.
+function sessionAlive(token, now = Date.now()) {
+  const s = token ? sessions.get(token) : null;
+  return !!s && now <= s.expiresAt && now - s.lastSeen <= SESSION_IDLE_MS;
+}
+
 // Live sockets per session, so signing out also cuts the stream of customer messages (C10).
 const socketsBySession = new Map();   // token → Set<socket>
 function destroySession(token) {
@@ -130,7 +146,7 @@ function revokeOthers(keepToken) {
 
 // A session that expired while its socket stayed open is closed within a minute.
 setInterval(() => {
-  for (const token of [...socketsBySession.keys()]) if (!getSession(token)) destroySession(token);
+  for (const token of [...socketsBySession.keys()]) if (!sessionAlive(token)) destroySession(token);
 }, 60 * 1000).unref();
 
 // Never throws: a malformed cookie on the unauthenticated socket handshake crashed the process (C1).
@@ -192,7 +208,7 @@ function socketAuth(socket, next) {
   try {
     if (!isConfigured()) return next(new Error('APP_PASSWORD not configured'));
     const token = readCookie({ headers: socket?.handshake?.headers }, SESSION_COOKIE);
-    if (!validSession(token)) return next(new Error('Not signed in'));
+    if (!sessionAlive(token)) return next(new Error('Not signed in'));
     if (!socketsBySession.has(token)) socketsBySession.set(token, new Set());
     socketsBySession.get(token).add(socket);
     socket.on?.('disconnect', () => socketsBySession.get(token)?.delete(socket));
@@ -213,15 +229,27 @@ function mount(app) {
     }
     const ip = ipOf(req);
     const who = actorOf(null, req);
-    if (rateLimited(ip)) {
-      log('warn', `login blocked — too many attempts from ${ip}`);
-      safeRecord({ actor: who, action: 'Login blocked (too many attempts)', status: 429 });
+    const over = rateLimited(ip);
+    if (over) {
+      // One row and one line when a caller is first blocked; each later try would be a disk write anyone can buy.
+      if (over === 1) {
+        log('warn', `login blocked — too many attempts from ${ip}`);
+        safeRecord({ actor: who, action: 'Login blocked (too many attempts)', status: 429 });
+      }
       return res.status(429).json({ ok: false, error: 'Too many attempts. Wait 15 minutes and try again.' });
     }
+    if (globallySlow() && !(await waitSlowTurn())) {
+      return res.status(429).json({ ok: false, error: 'Too many sign-in attempts on this server right now. Wait a few minutes and try again.' });
+    }
     if (!checkPassword(req.body?.password)) {
-      log('warn', `failed login from ${ip}`);
-      safeRecord({ actor: who, action: 'Failed login', status: 401 });
-      if (noteGlobalFailure()) await sleep(GLOBAL_DELAY_MS);
+      const n = noteGlobalFailure();
+      if (n <= LOGIN_SLOW.after) {
+        log('warn', `failed login from ${ip}`);
+        safeRecord({ actor: who, action: 'Failed login', status: 401 });
+      } else if (n === LOGIN_SLOW.after + 1) {
+        log('warn', `more than ${LOGIN_SLOW.after} failed logins in 15 minutes from many addresses — sign-in is slowed for everyone, and further failures are not listed one by one`);
+        safeRecord({ actor: who, action: `Failed logins past ${LOGIN_SLOW.after} in 15 minutes — sign-in slowed, the rest not listed`, status: 401 });
+      }
       return res.status(401).json({ ok: false, error: 'Wrong password' });
     }
     clearAttempts(ip);
@@ -254,5 +282,6 @@ module.exports = {
   deviceOf, callerKey, UNSAFE, SESSION_IDLE_MS,
   // socket.io's allowRequest reuses this: CORS never applies to a WebSocket upgrade.
   originAllowed,
-  _reset: () => { attempts.clear(); globalFails = { count: 0, resetAt: 0 }; },
+  _reset: () => { attempts.clear(); globalFails = { count: 0, resetAt: 0 }; slowLine = Promise.resolve(); slowWaiting = 0; },
+  _sessions: sessions, sessionAlive, LOGIN_SLOW,
 };

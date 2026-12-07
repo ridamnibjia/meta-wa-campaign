@@ -6,6 +6,8 @@ const { verifySignature, safeEqual } = require('../lib/signature');
 const { recordEnvelope, markEnvelopeProcessed } = require('../services/messages');
 const { processEnvelope } = require('../services/ingest');
 
+const { callerKey: keyOf } = require('../lib/net');
+
 const router = express.Router();
 
 // Mounted before requireAuth and before any body parser: Meta cannot sign in, it signs (C3).
@@ -20,12 +22,8 @@ const STRIKE_WINDOW_MS = 60 * 1000;
 const strikes = new Map();   // caller key → { n, resetAt }
 let lastSweep = 0;
 
-// IPv6 callers rotate inside their /64, so the /64 is the caller.
-function callerKey(req) {
-  const ip = String(req.ip || req.socket?.remoteAddress || 'unknown');
-  if (!ip.includes(':') || ip.startsWith('::ffff:')) return ip;
-  return ip.split(':').slice(0, 4).join(':') + '::/64';
-}
+// One IPv4 address or one IPv6 /64 is one caller (lib/net.js).
+const callerKey = req => keyOf(req.ip || req.socket?.remoteAddress);
 
 function strike(req, now = Date.now()) {
   if (now - lastSweep > STRIKE_WINDOW_MS) {
@@ -66,7 +64,8 @@ function gate(req, res, next) {
   // Meta signs plain JSON; inflating an unverified gzip body is a 12x amplifier.
   const enc = String(req.get('content-encoding') || 'identity').toLowerCase();
   if (enc !== 'identity') {
-    log('error', `webhook POST refused — body arrived ${enc}-encoded; Meta sends plain JSON`);
+    strike(req);
+    warnOnce('enc', `webhook POST refused — body arrived ${enc}-encoded; Meta sends plain JSON`);
     return res.sendStatus(415);
   }
   next();
@@ -91,7 +90,13 @@ router.get('/webhook', (req, res) => {
 router.post('/webhook', gate, readRaw, (req, res) => {
   // A JSON parser mounted ahead of this route would hand us an object; the HMAC needs the bytes.
   if (!Buffer.isBuffer(req.body)) {
-    log('error', 'webhook misconfigured — a body parser ran before the webhook route; nothing stored');
+    // No body at all is a caller's fault, not ours: Meta always sends one.
+    if (!req.get('content-length') && !req.get('transfer-encoding')) {
+      strike(req);
+      warnOnce('empty', 'webhook POST refused — it carried no body');
+      return res.sendStatus(400);
+    }
+    warnOnce('parser', 'webhook misconfigured — a body parser ran before the webhook route; nothing stored');
     return res.sendStatus(500);
   }
   const raw = req.body;

@@ -142,9 +142,11 @@ function TemplateAlerts() {
   const unseen = (tmplEvents.events || []).filter(e => !e.seen);
   if (!unseen.length) return null;
   const worst = unseen.some(e => templateEventLine(e).tone === 'destructive') ? 'destructive' : 'warning';
+  // Templates, not events: three changes to one template is still one template.
+  const templates = new Set(unseen.map(e => `${e.name}\u0000${e.language}`)).size;
   return (
     <div className="mb-4">
-      <Alert variant={worst} title={`Meta changed ${unseen.length === 1 ? 'a template' : `${unseen.length} templates`}`}
+      <Alert variant={worst} title={`Meta changed ${templates === 1 ? 'a template' : `${templates} templates`}`}
         action={<Button size="sm" variant="outline" onClick={() => dismissTmplEvents()}>Dismiss</Button>}>
         <ul className="space-y-1">
           {unseen.slice(0, 4).map(e => <li key={e.id}>{templateEventLine(e, ss.pricing?.rates, ss.pricing?.currency).text}</li>)}
@@ -309,6 +311,9 @@ function App() {
   const serverRef = useRef([]);
   serverRef.current = JSON.parse(serverSlots);
   const [paramsError, setParamsError] = useState(null);
+  // A refusal is about the campaign that was sending; once the values unlock it no longer applies.
+  const valuesOpen = paramsEditable(ss);
+  useEffect(() => { if (valuesOpen) setParamsError(null); }, [valuesOpen]);
   const setParams = useCallback(fn => { editVer.current++; setParamsRaw(fn); }, []);
 
   // Seeded from the server, so opening the dashboard shows (and never overwrites) what a campaign sends.
@@ -318,8 +323,14 @@ function App() {
   }, [slotCount, serverSlots]);
 
   const saveParams = useCallback(async (ver, values) => {
-    const r = await api.post('/api/params', { paramValues: values }).catch(() => ({ ok: false, error: 'Network error — the values were not saved' }));
+    const r = await api.post('/api/params', { paramValues: values }).catch(() => ({ error: 'Network error' }));
     if (r.ok) { ackVer.current = Math.max(ackVer.current, ver); setParamsError(null); return r; }
+    // No answer, or a server fault: the edit stays unsaved on screen, and Start or a test send tries it again.
+    if (r.ok !== false) {
+      const error = `The values were not saved (${r.error || 'no answer from the server'}) — they will be sent again before anything goes out.`;
+      setParamsError(error);
+      return { ok: false, error };
+    }
     // Refused (a live campaign): drop the local edit and show what is really being sent.
     ackVer.current = editVer.current;
     setParamsError(r.error);

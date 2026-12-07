@@ -272,6 +272,9 @@ router.post('/resume', (req, res) => {
   if (stopped) {
     return res.json({ ok: false, error: `This campaign was stopped on ${istDateTime(stopped.at)} — a stopped campaign does not continue. Upload a list to start a new one.` });
   }
+  // A value blanked during the pause would go out as the fallback word "there" to everyone left, so Resume asks what Start asks.
+  const blank = [...missingParams().map(n => `{{${n}}}`), ...missingExtras()];
+  if (blank.length) return res.json({ ok: false, error: `Fill in a value for ${blank.join(', ')} before resuming` });
   forgetHeaderFaults();   // Resume is the operator saying the file is fixed: one more re-upload is theirs to ask for
   flags.pauseFlag = false; S.phase = 'running'; S.pauseReason = null; saveCampaignNow(); broadcast(); log('info', 'Resumed'); if (!flags.running) startLoop(); res.json({ ok: true });
 });
