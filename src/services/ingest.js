@@ -13,11 +13,13 @@ const { broadcast } = require('./status');
 const { disable, isDisabled, reasonFor } = require('./contacts');
 const { applyStatus, markEnvelopeProcessed, waIdForWamid } = require('./messages');
 const { deliveryFailed } = require('./delivery');
+const { saveCampaign } = require('./campaign');
 const { fetchAccountInfo } = require('./graph');
 const { QUALITY_RATINGS, adoptQuality } = require('./warmup');
 const inbox = require('./inbox');
 const forward = require('./forward');
 const { personKey, displayId, isBsuid, canonicalPhone } = require('../lib/phone');
+const { istDateTime } = require('../lib/schedule');
 
 // Another number's traffic (one Meta app, several businesses) must never become our threads or opt-outs (C4).
 const forOurNumber = change => {
@@ -46,6 +48,57 @@ function onSystem(m, from, isNew) {
     const now = canonicalPhone(sys.wa_id || sys.new_wa_id);
     log('warn', `${displayId(from)} changed their WhatsApp number to ${now ? `+${now}` : 'a new number'} — `
       + 'campaigns still dial the old one; add the new number to your list if they should get them');
+  }
+}
+
+// Meta writes "en-US" in these webhooks and "en_US" everywhere else.
+const langKey = l => String(l || '').replace(/-/g, '_').toLowerCase();
+const CATEGORIES = ['MARKETING', 'UTILITY', 'AUTHENTICATION'];
+const setCategory = db.prepare("UPDATE templates SET category = ? WHERE name = ? AND (? = '' OR replace(lower(language), '-', '_') = ?)");
+
+// An announced change is only said; a finished one moves the stored row and, for the template being sent, the cost and routing.
+function onCategory(v) {
+  const name = v.message_template_name, lang = langKey(v.message_template_language);
+  const label = `template "${name}"${v.message_template_language ? ` (${v.message_template_language})` : ''}`;
+  if (v.correct_category && v.category_update_timestamp) {
+    log('warn', `${label} will be recategorised as ${v.correct_category} on ${istDateTime(Number(v.category_update_timestamp) * 1000)}`
+      + ` — it is ${v.new_category || 'something else'} now, and every message after that date costs the ${v.correct_category} rate`);
+    return;
+  }
+  const next = String(v.new_category || '').toUpperCase();
+  if (!name || !CATEGORIES.includes(next)) return;
+  setCategory.run(next, name, lang, lang);
+  const sending = S.config.templateName === name && (!lang || langKey(S.config.templateLanguage) === lang);
+  if (sending && S.config.templateCategory !== next) {
+    S.config.templateCategory = next;
+    saveCampaign();
+    broadcast();
+  }
+  log('warn', `${label} was moved by Meta from ${v.previous_category || 'its old category'} to ${next}`
+    + `${sending ? ' — it is the template campaigns send, so the cost estimate now uses the ' + next + ' rate' : ''}`);
+  emit('templates');
+}
+
+// Every account event is said; the ones that stop sending are errors, so a ban never looks like a quiet day.
+function onAccount(v) {
+  const ev = String(v.event || '');
+  const ban = v.ban_info || {};
+  if (ev === 'DISABLED_UPDATE' && ban.waba_ban_state === 'REINSTATE') {
+    log('success', 'Meta reinstated this WhatsApp Business Account — sending can resume');
+  } else if (ev === 'DISABLED_UPDATE' && ban.waba_ban_state === 'SCHEDULE_FOR_DISABLE') {
+    log('error', `Meta will disable this WhatsApp Business Account${ban.waba_ban_date ? ` on ${ban.waba_ban_date}` : ''} — appeal in WhatsApp Manager before then`);
+  } else if (ev === 'DISABLED_UPDATE') {
+    log('error', `Meta disabled this WhatsApp Business Account${ban.waba_ban_date ? ` (${ban.waba_ban_date})` : ''} — nothing can be sent until it is reinstated; appeal in WhatsApp Manager`);
+  } else if (ev === 'ACCOUNT_RESTRICTION') {
+    const what = (v.restriction_info || []).map(r => `${r.restriction_type || 'a restriction'}`
+      + `${r.expiration ? ` until ${istDateTime(Number(r.expiration) * 1000)}` : ''}`).join('; ');
+    log('error', `Meta restricted this account: ${what || 'no details given'} — campaigns will fail until it lifts`);
+  } else if (ev === 'ACCOUNT_VIOLATION') {
+    log('error', `Meta recorded a policy violation on this account: ${v.violation_info?.violation_type || 'type not given'} — check WhatsApp Manager`);
+  } else if (ev === 'ACCOUNT_DELETED' || ev === 'ACCOUNT_OFFBOARDED') {
+    log('error', `Meta reports this account was ${ev === 'ACCOUNT_DELETED' ? 'deleted' : 'offboarded'} — nothing can be sent from it`);
+  } else {
+    log('info', `Meta account update: ${ev || 'unnamed event'}`);
   }
 }
 
@@ -107,6 +160,32 @@ function processEnvelope(body) {
         const v = change.value || {};
         const limit = v.max_daily_conversations_per_business ?? v.max_daily_conversation_per_phone;
         if (limit != null) log('info', `Meta messaging limit is now ${limitWords(limit)} unique customers per 24 hours, shared by every number in the portfolio`);
+        continue;
+      }
+
+      // Meta moved a template to another category (needs the template_category_update subscription).
+      if (change.field === 'template_category_update') {
+        if (!accountOk) continue;
+        attempt('template category', () => onCategory(change.value || {}));
+        continue;
+      }
+
+      // A template's quality rating moved (needs the message_template_quality_update subscription).
+      if (change.field === 'message_template_quality_update') {
+        if (!accountOk) continue;
+        const v = change.value || {};
+        const now = String(v.new_quality_score || 'UNKNOWN').toUpperCase();
+        const level = ['YELLOW', 'RED'].includes(now) ? 'warn' : 'info';
+        log(level, `template "${v.message_template_name}"${v.message_template_language ? ` (${v.message_template_language})` : ''} quality is now ${now}`
+          + `${v.previous_quality_score ? ` (was ${v.previous_quality_score})` : ''}`
+          + (now === 'RED' ? ' — people are blocking or reporting it; Meta pauses a template that stays low, so fix the copy or slow down' : ''));
+        continue;
+      }
+
+      // A ban, a restriction or a violation on the whole account (needs the account_update subscription).
+      if (change.field === 'account_update') {
+        if (!accountOk) continue;
+        attempt('account update', () => onAccount(change.value || {}));
         continue;
       }
 

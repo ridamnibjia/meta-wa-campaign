@@ -1042,6 +1042,16 @@ anything.
      number in it (250 → 2,000 → 10,000 → 100,000 → unlimited)
    - `user_preferences` — a customer turned marketing messages off (or back on)
      inside WhatsApp itself, without ever writing to you
+   - `template_category_update` — Meta moved a template to another category
+     (UTILITY → MARKETING is the usual one, and it changes what every message
+     costs). An announced change is logged with its date; a finished one updates
+     the stored template and, for the template campaigns send, the cost estimate
+     and the MM API routing
+   - `message_template_quality_update` — a template's own quality rating moved.
+     YELLOW and RED are warnings: Meta pauses a template whose quality stays low
+   - `account_update` — a ban, a scheduled ban, a restriction (with its end date)
+     or a policy violation on the account. Each is an error line in the log, so a
+     banned account never looks like a quiet day
 
 Step 6 is the one people miss. Without `message_template_status_update`, the app
 falls back to polling Meta every 15 seconds for template status, which works but

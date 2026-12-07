@@ -433,6 +433,78 @@ console.log('\nfetchTemplates — pagination');
   });
 }
 
+console.log('\nB18 — template category and quality, and account bans, are acted on or said out loud');
+{
+  const { processEnvelope } = require('./src/services/ingest');
+  const { istDateTime } = require('./src/lib/schedule');
+  const { CFG } = require('./src/config');   // the file's own CFG is declared further down, and these tests run now
+  const send = (field, value, id = CFG.wabaId || '') =>
+    processEnvelope({ object: 'whatsapp_business_account', entry: [{ id, time: 1765100000, changes: [{ field, value }] }] });
+  const said = fn => { const before = S.logs.length; fn(); return S.logs.slice(before); };
+  const adopt = (name, language, category) => {
+    const saved = { n: S.config.templateName, l: S.config.templateLanguage, c: S.config.templateCategory };
+    Object.assign(S.config, { templateName: name, templateLanguage: language, templateCategory: category });
+    return () => Object.assign(S.config, { templateName: saved.n, templateLanguage: saved.l, templateCategory: saved.c });
+  };
+
+  test('a finished recategorisation of the template being sent moves the cost category and says so', () => {
+    const name = `b18_cat_${Date.now().toString(36)}`;   // no long digit run: the log masks those as phone numbers
+    saveTemplateRow({ name, displayName: 'B18', language: 'en_US', category: 'UTILITY', headerFormat: null,
+                      headerText: null, headerAssetId: null, bodyText: 'Hi {{1}}', varCount: 1 });
+    const restore = adopt(name, 'en_US', 'UTILITY');
+    try {
+      const lines = said(() => send('template_category_update', { message_template_id: 1, message_template_name: name,
+        message_template_language: 'en-US', previous_category: 'UTILITY', new_category: 'MARKETING' }));
+      assert.equal(S.config.templateCategory, 'MARKETING', 'Meta now bills it as marketing, so the estimate and the MM API routing must follow');
+      assert.equal(getTemplateRow(name, 'en_US').category, 'MARKETING');
+      assert.ok(lines.some(l => l.level === 'warn' && /UTILITY.*MARKETING/.test(l.msg) && l.msg.includes(name)), 'the operator is told, with both categories');
+    } finally { restore(); }
+  });
+
+  test('an announced recategorisation names its date and changes nothing yet', () => {
+    const restore = adopt('b18_soon', 'en', 'UTILITY');
+    try {
+      const at = Date.UTC(2026, 11, 10, 6, 0) / 1000;
+      const lines = said(() => send('template_category_update', { message_template_name: 'b18_soon', message_template_language: 'en',
+        correct_category: 'MARKETING', new_category: 'UTILITY', category_update_timestamp: at }));
+      assert.equal(S.config.templateCategory, 'UTILITY', 'it has not happened yet');
+      assert.ok(lines.some(l => /will be recategorised as MARKETING/.test(l.msg) && l.msg.includes(istDateTime(at * 1000))),
+        'a change to what every message costs is announced with its date');
+    } finally { restore(); }
+  });
+
+  test('a template falling to RED quality is a warning', () => {
+    const lines = said(() => send('message_template_quality_update', { previous_quality_score: 'GREEN', new_quality_score: 'RED',
+      message_template_name: 'b18_q', message_template_language: 'en' }));
+    assert.ok(lines.some(l => l.level === 'warn' && /b18_q/.test(l.msg) && /RED/.test(l.msg)));
+  });
+
+  test('a ban or a restriction on the account is an error line naming what and until when', () => {
+    const ban = said(() => send('account_update', { event: 'DISABLED_UPDATE', ban_info: { waba_ban_state: 'DISABLE', waba_ban_date: '2026-12-09' } }));
+    assert.ok(ban.some(l => l.level === 'error' && /disabled/i.test(l.msg)), 'a banned account must not look like a quiet day');
+    const until = Date.UTC(2026, 11, 12, 6, 0) / 1000;
+    const rest = said(() => send('account_update', { event: 'ACCOUNT_RESTRICTION',
+      restriction_info: [{ restriction_type: 'RESTRICTED_BIZ_INITIATED_MESSAGING', expiration: until }] }));
+    assert.ok(rest.some(l => l.level === 'error' && /RESTRICTED_BIZ_INITIATED_MESSAGING/.test(l.msg) && l.msg.includes(istDateTime(until * 1000))));
+    const back = said(() => send('account_update', { event: 'DISABLED_UPDATE', ban_info: { waba_ban_state: 'REINSTATE' } }));
+    assert.ok(back.some(l => l.level === 'success' && /reinstated/i.test(l.msg)));
+  });
+
+  test('these events for another account change nothing', () => {
+    const saved = CFG.wabaId; CFG.wabaId = 'b18-ours';
+    const restore = adopt('b18_other', 'en', 'UTILITY');
+    try {
+      const lines = said(() => {
+        send('template_category_update', { message_template_name: 'b18_other', message_template_language: 'en',
+          previous_category: 'UTILITY', new_category: 'MARKETING' }, 'b18-theirs');
+        send('account_update', { event: 'DISABLED_UPDATE', ban_info: { waba_ban_state: 'DISABLE' } }, 'b18-theirs');
+      });
+      assert.equal(S.config.templateCategory, 'UTILITY');
+      assert.ok(!lines.some(l => /disabled/i.test(l.msg)), 'another business\'s ban is not ours');
+    } finally { restore(); CFG.wabaId = saved; }
+  });
+}
+
 console.log('\nB16 — a template deleted at Meta lets go of its header file');
 {
   const { deleteTemplate } = require('./server');
