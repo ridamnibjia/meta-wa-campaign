@@ -6801,6 +6801,8 @@ test('masking: separators in any number or arrangement cannot carry seven dialab
     assert.equal(maskPhones(keep), keep, `"${keep}" carries no customer number and must stay readable`);
   assert.ok(leaks('x') === false && !maskPhones('wa id 919000000123').includes('919000000123'),
     'a bare "id" label is not an exemption: "wa id <number>" is a customer');
+  for (const t of ['account holder 919000000123', 'account 919000000123', 'app id: 919000000123'])
+    assert.ok(!maskPhones(t).includes('919000000123'), `"${t}": a label exempts only a Meta-length id (14+ digits), never a phone`);
 });
 
 test('audit detail: always valid JSON, customer numbers masked, free text and bulk lists summarised', () => {

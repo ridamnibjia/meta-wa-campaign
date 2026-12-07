@@ -33,6 +33,82 @@ const Check = ({ label, on, offLabel = 'not set' }) => (
   <Row label={label} value={on ? 'set' : offLabel} tone={on ? 'good' : 'bad'} />
 );
 
+// Who did what, from which device; the panel is also where a lost phone gets signed out.
+function Activity() {
+  const [entries, setEntries] = useState(null);
+  const [me, setMe] = useState(null);
+  const [more, setMore] = useState(true);
+  const [confirming, setConfirming] = useState(false);
+  const [result, setResult] = useState('');
+
+  const load = useCallback(() => {
+    api.get('/api/audit?limit=50').then(r => { setEntries(r.entries || []); setMore((r.entries || []).length === 50); })
+      .catch(() => setEntries([]));
+    api.get('/api/session').then(setMe).catch(() => {});
+  }, []);
+  useEffect(() => { load(); }, [load]);
+
+  const older = () => {
+    const last = entries[entries.length - 1];
+    api.get(`/api/audit?limit=50&before=${last.id}`)
+      .then(r => { setEntries(e => [...e, ...(r.entries || [])]); setMore((r.entries || []).length === 50); });
+  };
+
+  const revoke = async () => {
+    setConfirming(false);
+    const r = await api.post('/api/sessions/revoke-others', {}).catch(() => null);
+    setResult(r?.ok ? (r.signedOut ? `Signed out ${r.signedOut} other device${r.signedOut === 1 ? '' : 's'}.` : 'No other device was signed in.')
+                    : 'Could not sign the other devices out — try again.');
+    load();
+  };
+
+  return (
+    <Card>
+      <CardHeader row>
+        <div>
+          <CardTitle>Activity</CardTitle>
+          <CardDescription>
+            Every change and every contact export, with the device and address it came from. Kept for a year.
+            {me?.label && <> This device is <span className="font-medium">{me.device || 'this browser'}</span> ({me.label}).</>}
+          </CardDescription>
+        </div>
+        {confirming
+          ? <div className="flex gap-2">
+              <Button variant="destructive" size="sm" onClick={revoke}>Yes, sign them out</Button>
+              <Button variant="outline" size="sm" onClick={() => setConfirming(false)}>Cancel</Button>
+            </div>
+          : <Button variant="outline" size="sm" onClick={() => { setResult(''); setConfirming(true); }}>
+              Sign out every other device
+            </Button>}
+      </CardHeader>
+      <CardContent className="pt-0">
+        {result && <p className="mb-2 text-xs text-muted-foreground">{result}</p>}
+        {!entries ? <p className="text-xs text-muted-foreground">Reading…</p>
+          : !entries.length ? <p className="text-xs text-muted-foreground">Nothing recorded yet.</p>
+          : <div className="divide-y divide-border">
+              {entries.map(e => {
+                const refused = e.detail?.refused || (e.status >= 400 ? `HTTP ${e.status}` : null);
+                return (
+                  <div key={e.id} className="flex flex-wrap items-baseline justify-between gap-x-3 py-1.5 text-xs">
+                    <span className="font-medium">
+                      {e.action}
+                      {refused && <span className="ml-2 font-normal text-destructive">refused — {refused}</span>}
+                    </span>
+                    <span className="text-muted-foreground tabular-nums">
+                      {stampIST(e.at)} · {e.device || 'unknown device'} · {e.ip || '—'}
+                      {e.session && (e.session === me?.label ? ' · this device' : ` · ${e.session}`)}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>}
+        {more && entries?.length > 0 &&
+          <Button variant="ghost" size="sm" className="mt-2" onClick={older}>Show older</Button>}
+      </CardContent>
+    </Card>
+  );
+}
+
 function Diagnostics() {
   const [d, setD] = useState(null);
   const [err, setErr] = useState('');
@@ -225,6 +301,8 @@ function Diagnostics() {
           )}
         </CardContent>
       </Card>
+
+      <Activity />
 
       {/* Rows */}
       <Card>
