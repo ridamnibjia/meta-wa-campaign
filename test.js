@@ -7910,9 +7910,19 @@ console.log('\nper-business settings from .env (one server per business)');
     const walk = d => fs.readdirSync(d, { withFileTypes: true }).flatMap(e =>
       e.isDirectory() ? (e.name === 'vendor' ? [] : walk(pathx.join(d, e.name))) : [pathx.join(d, e.name)]);
     const named = [...walk(pathx.join(__dirname, 'src')), ...walk(pathx.join(__dirname, 'public'))]
-      .filter(f => /\.(js|jsx)$/.test(f) && /timeZone:|Asia\/Kolkata/.test(fs.readFileSync(f, 'utf8')))
+      .filter(f => /\.(js|jsx)$/.test(f) && /timeZone:|Asia\/Kolkata|'\+5 hours'|'\+30 minutes'/.test(fs.readFileSync(f, 'utf8')))
       .map(f => pathx.relative(__dirname, f));
     assert.deepEqual(named, [], 'a hard-coded zone keeps that screen on India time when the business is elsewhere');
+  });
+
+  test('the warm-up\'s sending days in SQL use the same clock as todayKey', () => {
+    const [, s] = freshWith({ TZ_OFFSET: '-05:00' }, './src/lib/schedule');
+    const late = Date.UTC(2026, 11, 9, 2, 30);                    // Tue 8 Dec, 21:30 at UTC-5
+    const day = testDb.prepare("SELECT date(? / 1000, 'unixepoch', ?) AS d").get(late, s.sqlDayShift()).d;
+    assert.equal(day, s.istDayKey(late), 'reconcileWarmupDays merges these days with W.days, so both must roll over at the business\'s midnight');
+    assert.equal(day, '2026-12-08');
+    const ist = require('./src/lib/schedule');
+    assert.equal(testDb.prepare("SELECT date(? / 1000, 'unixepoch', ?) AS d").get(late, ist.sqlDayShift()).d, ist.istDayKey(late));
   });
 
   test('DEFAULT_COUNTRY_CODE drives the guess, and India\'s own number rules stay India\'s', () => {

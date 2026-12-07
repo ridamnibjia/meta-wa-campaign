@@ -111,6 +111,8 @@ const pad2 = n => String(n).padStart(2, '0');
 const istDayKey = (ms = Date.now()) => { const t = new Date(Number(ms) + IST_OFFSET_MS); return `${t.getUTCFullYear()}-${pad2(t.getUTCMonth() + 1)}-${pad2(t.getUTCDate())}`; };
 const istClock24 = (ms = Date.now()) => { const t = new Date(Number(ms) + IST_OFFSET_MS); return `${pad2(t.getUTCHours())}:${pad2(t.getUTCMinutes())}:${pad2(t.getUTCSeconds())}`; };
 const istDate = ms => { const t = new Date(Number(ms) + IST_OFFSET_MS); return `${t.getUTCDate()} ${IST_MONTHS[t.getUTCMonth()]} ${t.getUTCFullYear()}`; };
+// The same offset as a SQLite date() modifier ("+19800 seconds"), bound as a parameter so SQL and istDayKey share one clock.
+const sqlDayShift = (ms = IST_OFFSET_MS) => `${ms < 0 ? '-' : '+'}${Math.abs(ms) / 1000} seconds`;
 
 // The IST calendar month holding `at`, moved by `shift` months: Meta resets the free service count at IST midnight on the 1st.
 function istMonth(at = Date.now(), shift = 0) {
@@ -126,4 +128,4 @@ function istMonth(at = Date.now(), shift = 0) {
 }
 
 module.exports = { deferPastQuietHours, deferIfQuiet, QUIET_WINDOW, IST_OFFSET_MS, startOfIstDay, nextIstMidnight,
-                   istDateTime, istMonth, quietSentence, hourText, istDayKey, istClock24, istDate };
+                   istDateTime, istMonth, quietSentence, hourText, istDayKey, istClock24, istDate, sqlDayShift };

@@ -3,7 +3,7 @@ const { db } = require('../lib/db');
 const { S, flags, retryCounts, campaignActive, log } = require('../state');
 const { explainError, skipDisposition, SENDER_LEVEL, disableReasonFor,
         retryPosition, retryReason, retryExplanation, lastTryIfRefused } = require('../lib/errors');
-const { deferIfQuiet, istDateTime } = require('../lib/schedule');
+const { deferIfQuiet, istDateTime, sqlDayShift } = require('../lib/schedule');
 const { noteServiceThresholds } = require('./servicecount');
 const { displayId } = require('../lib/phone');
 
@@ -369,8 +369,7 @@ const slotFreesAt = (now = Date.now()) => {
 // absent on a machine the deployment moved to. Losing it silently restarted a
 // mature number at twenty messages a day.
 //
-// SQLite's date() works on seconds, hence /1000; '+5 hours','+30 minutes' shifts
-// UTC to IST, which has no daylight saving so the constant is the whole zone.
+// SQLite's date() works on seconds, hence /1000; sqlDayShift() moves UTC to the business's clock, the one todayKey uses.
 // Rows Meta refused are excluded on purpose: a day whose every send was refused
 // is not evidence the number sends steadily, which is the only thing the ladder
 // is measuring.
@@ -378,13 +377,13 @@ const slotFreesAt = (now = Date.now()) => {
 // answering the inbox is not a day this number sent marketing traffic, and the
 // ladder is measuring the latter.
 const sendingDaysQ = db.prepare(`
-  SELECT DISTINCT date(at / 1000, 'unixepoch', '+5 hours', '+30 minutes') AS day
+  SELECT DISTINCT date(at / 1000, 'unixepoch', ?) AS day
     FROM messages
    WHERE dir = 'out' AND type = 'template' AND test = 0 AND (status IS NULL OR status <> 'failed')
    ORDER BY day
 `);
 
-const sendingDays = () => sendingDaysQ.all().map(r => r.day);
+const sendingDays = () => sendingDaysQ.all(sqlDayShift()).map(r => r.day);
 
 // Accepted test sends since `at`, and the oldest of them: the hourly limit and when it next has room.
 const testSendsQ = db.prepare("SELECT count(*) AS n, min(at) AS oldest FROM messages WHERE dir = 'out' AND test = 1 AND at >= ?");
