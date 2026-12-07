@@ -11132,6 +11132,25 @@ console.log('\nsend pipeline — params, ambiguous sends, account faults, test s
     assert.ok(M.validateTemplateInput({ ...base, buttons: [{ type: 'URL', text: 'Shop', url: 'https://shop.example/{{1}}' }] })
       .some(e => /link|URL/i.test(e) && /variable/i.test(e)), 'a dynamic link needs a sample this composer cannot submit');
   });
+
+  // ── B6: a contact with no name is greeted as "there", never as "Contact" ──────
+  testAsync('a nameless contact is queued with no name and greeted with the fallback word', async () => {
+    const bodies = [];
+    await withLoop(async (u, o) => { bodies.push(JSON.parse(o.body)); return graphOk(`wamid.noname.${bodies.length}`); }, async h => {
+      h.M.S.config.paramCount = 1; h.M.S.config.extraSlots = [];
+      h.M.S.config.paramValues = [{ source: 'name', value: '' }];
+      const run = h.stage([{ dialStr: '919000044501', name: 'Contact' }, { dialStr: '919000044502', name: '' },
+                           { dialStr: '919000044503', name: 'Asha' }], 'nameless');
+      assert.equal(h.row(run, '919000044501').name, null, 'the CSV parser\'s placeholder is not a name');
+      assert.equal(h.row(run, '919000044502').name, null, 'and the number is not a name either');
+      h.start();
+      assert.ok(await h.until(() => bodies.length === 3));
+      const said = bodies.map(b => b.template.components[0].parameters[0].text);
+      assert.deepEqual(said, ['there', 'there', 'Asha'], '"Hi Contact" told every nameless dealer they were a row in a spreadsheet');
+      const lines = h.M.S.logs.filter(l => /91900004450[12]/.test(l.msg));
+      assert.ok(lines.length && !lines.some(l => /\bnull\b|\bContact\b/.test(l.msg)), 'log lines name the number instead');
+    });
+  });
 }
 
 // ── Campaign retries: honest status, real dates, final Stop ────────────────────

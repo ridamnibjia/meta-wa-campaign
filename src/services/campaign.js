@@ -310,6 +310,9 @@ const rateWait = (n, retryAfter) => (retryAfter != null
   ? Math.max(BACKOFF.rateFloorMs, retryAfter)
   : Math.min(BACKOFF.rateCapMs, BACKOFF.rateBaseMs * 2 ** Math.max(0, n - 1)));
 
+// A contact in a log line: their name, or their number when the list gave none.
+const who = contact => contact.name || `+${contact.dialStr}`;
+
 // deferIfQuiet is lib/schedule.js's: one definition of night for the loop's
 // clock gate, both retry-deadline writers and the finish estimate.
 
@@ -327,7 +330,7 @@ function scheduleRetry(contact, row, result, n, runId = S.currentRunId) {
   // entrance and the finish estimate ask with.
   const { ladder, made, exhausted } = ladderPosition(row, result.errorCode, retryCounts());
   if (exhausted) {
-    log('warn', `${n} ${contact.name} — still failing after ${(row.attempts || 0) + 1} attempts, reporting it [${result.errorCode}]`);
+    log('warn', `${n} ${who(contact)} — still failing after ${(row.attempts || 0) + 1} attempts, reporting it [${result.errorCode}]`);
     return false;
   }
   // Deferred before it is stored, not before it is read: retry_after is both
@@ -338,10 +341,10 @@ function scheduleRetry(contact, row, result, n, runId = S.currentRunId) {
   // False only when a Stop closed this row while its send was in flight — the
   // SQL guard's answer, which the log must not contradict with a retry time.
   if (!recordRecipientRetry(runId, contact.dialStr, result.errorCode, at)) {
-    log('warn', `${n} ${contact.name} — [${result.errorCode}] not retried: the campaign was stopped.`);
+    log('warn', `${n} ${who(contact)} — [${result.errorCode}] not retried: the campaign was stopped.`);
     return true;
   }
-  log('warn', `${n} ${contact.name} — ${result.hint || result.error} [${result.errorCode}]. Retry ${made + 1} of ${ladder.length} at ${istDateTime(at)}`);
+  log('warn', `${n} ${who(contact)} — ${result.hint || result.error} [${result.errorCode}]. Retry ${made + 1} of ${ladder.length} at ${istDateTime(at)}`);
   return true;
 }
 
@@ -849,7 +852,7 @@ async function campaignLoop() {
       // skip report claim "nothing was attempted" about someone this run
       // messaged. NULL for a fresh row, so this is a no-op on the common path.
       recordRecipientSkipped(runId, contact.dialStr, 'disabled', c.error_code ?? null);
-      log('warn', `${n} skipped — ${contact.name} is disabled (${why})`);
+      log('warn', `${n} skipped — ${who(contact)} is disabled (${why})`);
       saveCampaign();
       broadcast();
       continue;   // no delay: nothing was sent
@@ -913,7 +916,7 @@ async function campaignLoop() {
     // Keyed on the contact AND the attempt: a contact the ladder hands back hours later gets its inline backoff again.
     const rateKey = `${contact.dialStr}:${attempt}`;
     if (rateLimited.key !== rateKey) rateLimited = { key: null, n: 0 };
-    log('info', `${n} ${contact.name} +${contact.dialStr}${attempt > 1 ? ` — attempt ${attempt}` : ''}`);
+    log('info', `${n} ${contact.name ? `${contact.name} ` : ''}+${contact.dialStr}${attempt > 1 ? ` — attempt ${attempt}` : ''}`);
     // The run's own values, read with the run id: S.config can be resized by a re-adopt or written by a page load.
     const set = runParams(runId) ?? paramSet();
     const result = await sendTemplate(contact, { set, tag: callbackTag(runId, c.seq, attempt) });
@@ -932,7 +935,7 @@ async function campaignLoop() {
     // not the operator had stopped.
     if (!result.ok && flags.stopFlag && wouldTryAgain(result, c)) {
       recordRecipientStopped(runId, contact.dialStr, result.errorCode);
-      log('warn', `${n} ${contact.name} — [${result.errorCode}] ${result.error}. Not retried: the campaign was stopped.`);
+      log('warn', `${n} ${who(contact)} — [${result.errorCode}] ${result.error}. Not retried: the campaign was stopped.`);
       if (result.unknown) claimHeldFor(runId, c.seq);   // a held report still settles it as sent
       continue;
     }
@@ -1027,7 +1030,7 @@ async function campaignLoop() {
       // Meta may have sent it. Parked for the confirm window, never re-sent now; its status webhook settles the row.
       if (!scheduleRetry(contact, c, result, n, runId)) {
         recordRecipientSkipped(runId, contact.dialStr, 'failed', result.errorCode);
-        log('error', `${n} ${contact.name} — no answer from Meta and no tries left; reported, not re-sent [-2]`);
+        log('error', `${n} ${who(contact)} — no answer from Meta and no tries left; reported, not re-sent [-2]`);
       }
       const early = claimHeldFor(runId, c.seq);
       if (early) handleDeliveryFailure(early);

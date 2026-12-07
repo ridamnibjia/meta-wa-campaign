@@ -987,13 +987,20 @@ function discardUnstartedRun(runId) {
 // the predicate from services/contacts.js. A disabled contact is recorded as a
 // SKIPPED ROW, not omitted: "we did not message these 40 people, and here is
 // why" is the report, and a row that was never written cannot say anything.
+// parseCSV stamps 'Contact' on a row with no name, and a number is not a name: neither may reach a {{1}}.
+const NAME_PLACEHOLDER = 'Contact';
+const realName = (name, phone) => { const t = String(name ?? '').trim(); return t && t !== NAME_PLACEHOLDER && t !== phone ? t : null; };
+// Queues built before this carry the placeholder or the number; an unsent row is cleared once, so it gets the fallback word.
+db.prepare(`UPDATE run_recipients SET name = NULL
+             WHERE wamid IS NULL AND (name = '${NAME_PLACEHOLDER}' OR name = phone)`).run();
+
 function buildRun(runId, contacts, disabledFor = () => null) {
   db.exec('BEGIN');
   try {
     clearRun.run(runId);
     let seq = 0;
     for (const c of contacts) {
-      insertRecipient.run(runId, c.dialStr, c.name || c.dialStr, seq++,
+      insertRecipient.run(runId, c.dialStr, realName(c.name, c.dialStr), seq++,
         disabledFor(c.dialStr) ? 'disabled' : null);
     }
     db.exec('COMMIT');
