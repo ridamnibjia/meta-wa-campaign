@@ -251,6 +251,21 @@ CREATE TABLE IF NOT EXISTS forward_reminders (
   sent_at      INTEGER NOT NULL
 );
 
+-- A forwarded file Meta cannot carry goes as a private link; only the token's SHA-256 is kept, so a copied database opens nothing.
+CREATE TABLE IF NOT EXISTS forward_links (
+  token_hash TEXT PRIMARY KEY,
+  media_id   TEXT NOT NULL,
+  wamid      TEXT NOT NULL,
+  filename   TEXT,
+  size       INTEGER,
+  own_bytes  INTEGER NOT NULL DEFAULT 0,  -- 1 when the forward fetched the bytes, so the link's expiry may remove them
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  downloads  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_forward_links_media  ON forward_links(media_id, expires_at);
+CREATE INDEX IF NOT EXISTS idx_forward_links_expiry ON forward_links(expires_at);
+
 -- One claim row per IST month per threshold (800, 1000): the warning is logged once, and a reboot does not repeat it.
 CREATE TABLE IF NOT EXISTS service_notices (
   month     TEXT    NOT NULL,

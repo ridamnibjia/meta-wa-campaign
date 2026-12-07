@@ -2611,17 +2611,17 @@ test('nodeVersionOk — 22.5 and above accepted, anything below rejected', () =>
 test('the schema creates every table', () => {
   const d = openDb(':memory:');
   const names = d.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map(r => r.name);
-  assert.deepEqual(names, ['campaign_runs', 'contacts', 'csv_uploads', 'forward_reminders', 'forwards', 'media', 'media_assets',
-                           'messages', 'run_recipients', 'service_notices', 'suppressed', 'templates', 'threads',
-                           'webhook_events']);
+  assert.deepEqual(names, ['campaign_runs', 'contacts', 'csv_uploads', 'forward_links', 'forward_reminders', 'forwards',
+                           'media', 'media_assets', 'messages', 'run_recipients', 'service_notices', 'suppressed', 'templates',
+                           'threads', 'webhook_events']);
 });
 test('the schema creates the thread and run indexes', () => {
   const d = openDb(':memory:');
   const names = d.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'idx_%' ORDER BY name").all().map(r => r.name);
-  assert.deepEqual(names, ['idx_contacts_enabled', 'idx_forwards_pending', 'idx_forwards_sent', 'idx_messages_asset',
-                           'idx_messages_cap', 'idx_messages_run', 'idx_messages_service', 'idx_messages_thread',
-                           'idx_run_recipients_pending', 'idx_run_recipients_retry', 'idx_run_recipients_seq',
-                           'idx_webhook_unprocessed']);
+  assert.deepEqual(names, ['idx_contacts_enabled', 'idx_forward_links_expiry', 'idx_forward_links_media',
+                           'idx_forwards_pending', 'idx_forwards_sent', 'idx_messages_asset', 'idx_messages_cap',
+                           'idx_messages_run', 'idx_messages_service', 'idx_messages_thread', 'idx_run_recipients_pending',
+                           'idx_run_recipients_retry', 'idx_run_recipients_seq', 'idx_webhook_unprocessed']);
 });
 // The two indexes the loop's per-message queries actually need, asserted on the
 // PLAN rather than on the schema — an index that exists but is not chosen is
@@ -8837,8 +8837,13 @@ console.log('\nfile risk classification');
 console.log('\nforwarding hardening — download links, the service-message count, races, the flood cap');
 {
   const FW = require('./src/services/forward');
+  const LK = require('./src/services/links');
   const SC = require('./src/services/servicecount');
+  const DL = require('./src/routes/download');
   const { processEnvelope } = require('./src/services/ingest');
+  const { parsePublicUrl, MEDIA_LIMITS: ML } = require('./src/config');
+  const { sweepOnce } = require('./src/services/retention');
+  const { istDateTime } = require('./src/lib/schedule');
   const fsh = require('fs');
   const MIRROR = '919000000097', DEALER = '919000000021', DEALER2 = '919000000022';
   let hseq = 0;
@@ -8858,7 +8863,7 @@ console.log('\nforwarding hardening — download links, the service-message coun
   const rowOf = wamid => db.prepare('SELECT * FROM forwards WHERE wamid = ?').get(wamid);
   const linksFor = mid => db.prepare('SELECT * FROM forward_links WHERE media_id = ?').all(mid);
   const fresh = (cfg = {}) => {
-    db.exec('DELETE FROM forwards; DELETE FROM forward_reminders;');
+    db.exec('DELETE FROM forwards; DELETE FROM forward_reminders; DELETE FROM forward_links;');
     db.prepare('DELETE FROM threads WHERE wa_id = ?').run(MIRROR);
     Object.assign(S.config, { forwardEnabled: true, forwardTo: MIRROR, forwardRemindMins: 0, forwardEnabledAt: 0 }, cfg);
     FW.settingsChanged();
@@ -8914,6 +8919,190 @@ console.log('\nforwarding hardening — download links, the service-message coun
     try { return await fn(); } finally { CFG.publicUrl = saved; }
   };
   const linkRe = /Download \(expires ([^)]+)\): https:\/\/wa\.example\.test\/f\/([A-Za-z0-9_-]{43})(?:\n|$)/;
+
+  test('PUBLIC_URL must be an https:// address with no credentials, query or fragment — anything else leaves links off', () => {
+    assert.equal(parsePublicUrl('https://wa.example.test/'), 'https://wa.example.test');
+    assert.equal(parsePublicUrl(' https://wa.example.test/app/ '), 'https://wa.example.test/app');
+    for (const bad of ['', undefined, 'http://wa.example.test', 'wa.example.test', 'ftp://wa.example.test',
+      'https://user:pw@wa.example.test', 'https://wa.example.test/?a=1', 'https://wa.example.test/#x', 'javascript:alert(1)']) {
+      assert.equal(parsePublicUrl(bad), '', `a link sent to a phone must be https and nothing else: ${bad}`);
+    }
+  });
+
+  testAsync('a zip is forwarded as a private download link — no upload, only the token\'s hash kept, the bytes kept for the link', async () => {
+    fresh(); openWindow();
+    const zip = zipOf('parts');
+    const g = graph({ bytes: zip, mime: 'application/zip' });
+    try {
+      await withPublicUrl('https://wa.example.test', async () => {
+        const mid = uid('media');
+        const m = doc(DEALER, mid, zip, 'application/zip', 'parts list.zip', 'all the parts we need');
+        processEnvelope(envOf([m]));
+        await FW.kick();
+        assert.equal(g.uploads.length, 0, 'Meta /media does not take archives — uploading one only fails, which is why every zip used to arrive as "skipped"');
+        assert.equal(g.sent.length, 1);
+        assert.equal(g.sent[0].type, 'text');
+        const body = g.sent[0].text.body;
+        assert.match(body, /^From Rahul \(\+919000000021\) · /, 'the usual header: who wrote and when');
+        assert.match(body, /\[Document: parts list\.zip, \d+(\.\d)? (B|KB|MB)\]/, 'name and size, so the mirror knows what the link is');
+        assert.match(body, /all the parts we need/, 'the dealer\'s caption still arrives');
+        const lm = linkRe.exec(body);
+        assert.ok(lm, `the link must be in the message: ${body}`);
+        const token = lm[2];
+        const rows = linksFor(mid);
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].token_hash, shaHex(Buffer.from(token)), 'the row holds the token\'s SHA-256');
+        assert.ok(!JSON.stringify(rows[0]).includes(token), 'and never the token itself — a copied database must not be a set of working links');
+        assert.ok(Math.abs(rows[0].expires_at - (Date.now() + 24 * 3600 * 1000)) < 60 * 1000, 'expires 24 hours from now');
+        assert.equal(lm[1], istDateTime(rows[0].expires_at), 'the expiry is named in IST, with its date');
+        assert.equal(rows[0].filename, 'parts list.zip');
+        assert.equal(rows[0].size, zip.length);
+        const outBodies = db.prepare("SELECT body FROM messages WHERE wa_id = ? AND dir = 'out'").all(MIRROR).map(r => r.body);
+        assert.ok(outBodies.length && outBodies.every(b => !b.includes(token)), 'the transcript copy of the forward must not carry the working token either');
+        assert.ok(getInbound(mid).path, 'the bytes outlive the forward — they must be there when the link is opened');
+        assert.ok(rowOf(m.id).sent_at, 'the forward is settled');
+      });
+    } finally { g.restore(); off(); }
+  });
+
+  testAsync('without PUBLIC_URL a zip arrives as a note naming the fix; a blocked file never gets a link', async () => {
+    fresh(); openWindow();
+    const zip = zipOf('nourl');
+    const g = graph({ bytes: zip, mime: 'application/zip' });
+    try {
+      await withPublicUrl('', async () => {
+        const mid = uid('media');
+        processEnvelope(envOf([doc(DEALER, mid, zip, 'application/zip', 'catalogue.zip')]));
+        await FW.kick();
+        assert.equal(g.uploads.length, 0);
+        assert.match(g.sent.at(-1).text.body, /catalogue\.zip.*not forwarded.*set PUBLIC_URL in \.env to enable download links/s,
+          'the note names the one setting that turns links on');
+        assert.equal(linksFor(mid).length, 0);
+        assert.equal(getInbound(mid).path, null, 'with no link to serve, the bytes go as soon as the note does');
+      });
+      await withPublicUrl('https://wa.example.test', async () => {
+        const exe = Buffer.concat([Buffer.from('MZ'), Buffer.alloc(64, 2)]);
+        const mid = uid('media');
+        g.files.set(mid, { bytes: exe, mime: 'application/x-msdownload' });
+        processEnvelope(envOf([doc(DEALER, mid, exe, 'application/x-msdownload', 'invoice.exe')]));
+        await FW.kick();
+        assert.equal(linksFor(mid).length, 0, 'a file this app blocks must never become a link on someone\'s phone');
+        assert.match(g.sent.at(-1).text.body, /invoice\.exe\] not forwarded — /);
+      });
+    } finally { g.restore(); off(); }
+  });
+
+  testAsync('a supported document Meta refuses to take back (131053) goes as a link instead of a note', async () => {
+    fresh(); openWindow();
+    const docx = zipOf('docx');
+    const g = graph({ bytes: docx, mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      onUpload: () => ({ error: { code: 131053, message: 'Media upload error' } }) });
+    try {
+      await withPublicUrl('https://wa.example.test', async () => {
+        const mid = uid('media');
+        processEnvelope(envOf([doc(DEALER, mid, docx, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'quote.docx')]));
+        await FW.kick();
+        assert.equal(g.uploads.length, 1, 'a supported type is still tried as a file first');
+        assert.ok(linkRe.test(g.sent.at(-1).text.body), 'an upload Meta refuses for the file itself is not worth retrying — the link is');
+        assert.equal(linksFor(mid).length, 1);
+      });
+    } finally { g.restore(); off(); }
+  });
+
+  // Puts real bytes on disk for a media row and mints a link for it, the way a forward does.
+  const seedLinked = async ({ filename = 'parts.zip', ownBytes = true, keep = false } = {}) => {
+    const zip = zipOf('route');
+    const mid = uid('media');
+    const g = graph({ bytes: zip, mime: 'application/zip' });
+    try {
+      recordInbound(doc(DEALER, mid, zip, 'application/zip', filename), 'Rahul');
+      const got = await saveInbound(mid, { provisional: !keep });
+      assert.equal(got.ok, true, got.error);
+    } finally { g.restore(); }
+    const l = LK.createLink({ mediaId: mid, wamid: getInbound(mid).wamid, filename, size: zip.length, ownBytes });
+    return { zip, mid, ...l };
+  };
+  const serve = async fn => {
+    const savedPw = CFG.appPassword; CFG.appPassword = 'locked-for-the-test';
+    const s = http.createServer(app);
+    await new Promise(r => s.listen(0, r));
+    DL._resetLimit();
+    try { return await fn(`http://127.0.0.1:${s.address().port}`); }
+    finally { s.close(); CFG.appPassword = savedPw; DL._resetLimit(); }
+  };
+
+  testAsync('GET /f/:token serves the file as a download-only attachment, outside the password, and counts it', async () => {
+    const { zip, token, hash } = await seedLinked({ filename: 'parts "list"\r\n.zip' });
+    await serve(async base => {
+      const res = await fetch(`${base}/f/${token}`);
+      assert.equal(res.status, 200, 'the link works without a session — the mirror\'s phone has none');
+      assert.equal(res.headers.get('content-type'), 'application/octet-stream', 'never a type a browser would render');
+      assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(res.headers.get('content-security-policy'), "sandbox; default-src 'none'");
+      assert.equal(res.headers.get('cache-control'), 'no-store', 'a capability link must not sit in a shared cache');
+      assert.equal(res.headers.get('referrer-policy'), 'no-referrer', 'the token must not leak to the next site as a Referer');
+      const cd = res.headers.get('content-disposition');
+      assert.match(cd, /^attachment; filename="[^"\r\n]*"; filename\*=UTF-8''/, `a customer's filename cannot break the header: ${cd}`);
+      assert.ok(Buffer.from(await res.arrayBuffer()).equals(zip), 'the exact bytes the dealer sent');
+      assert.equal(db.prepare('SELECT downloads FROM forward_links WHERE token_hash = ?').get(hash).downloads, 1);
+      assert.equal((await fetch(`${base}/api/state`)).status, 401, 'and the rest of the app is still behind the password');
+    });
+  });
+
+  testAsync('an unknown, a malformed and an expired token all get the same 404; a stored path outside MEDIA_DIR is refused', async () => {
+    const { token, hash, mid } = await seedLinked();
+    await serve(async base => {
+      const answers = [];
+      for (const t of ['A'.repeat(43), 'short', `${token.slice(0, -1)}${token.endsWith('A') ? 'B' : 'A'}`]) {
+        const r = await fetch(`${base}/f/${encodeURIComponent(t)}`);
+        answers.push([r.status, await r.text(), r.headers.get('cache-control')]);
+      }
+      db.prepare('UPDATE forward_links SET expires_at = ? WHERE token_hash = ?').run(Date.now() - 1, hash);
+      const exp = await fetch(`${base}/f/${token}`);
+      answers.push([exp.status, await exp.text(), exp.headers.get('cache-control')]);
+      for (const a of answers) {
+        assert.deepEqual(a, answers[0], 'expired and unknown must be indistinguishable, or the 404 confirms a token once existed');
+      }
+      assert.equal(answers[0][0], 404);
+
+      db.prepare('UPDATE forward_links SET expires_at = ? WHERE token_hash = ?').run(Date.now() + 3600 * 1000, hash);
+      const savedPath = getInbound(mid).path;
+      db.prepare('UPDATE media SET path = ? WHERE media_id = ?').run('../../escape.zip', mid);
+      const esc = await fetch(`${base}/f/${token}`);
+      assert.equal(esc.status, 404, 'a path column that escapes MEDIA_DIR must never be streamed');
+      db.prepare('UPDATE media SET path = ? WHERE media_id = ?').run(savedPath, mid);
+    });
+  });
+
+  testAsync('the link route is rate-limited per caller, before any lookup', async () => {
+    const { token } = await seedLinked();
+    const saved = DL.LINK_RATE.max;
+    DL.LINK_RATE.max = 3;
+    try {
+      await serve(async base => {
+        const codes = [];
+        for (let i = 0; i < 5; i++) codes.push((await fetch(`${base}/f/${i < 2 ? token : 'B'.repeat(43)}`)).status);
+        assert.deepEqual(codes, [200, 200, 404, 429, 429], 'a caller guessing tokens is cut off after a handful of tries');
+      });
+    } finally { DL.LINK_RATE.max = saved; }
+  });
+
+  testAsync('the hourly sweep keeps a linked file past the preview window, then removes link and bytes together — never a kept file', async () => {
+    const own = await seedLinked();
+    const kept = await seedLinked({ keep: true });
+    const age = mid => db.prepare('UPDATE media SET downloaded_at = ? WHERE media_id = ?')
+      .run(Date.now() - (ML.previewHours + 2) * 3600 * 1000, mid);
+    age(own.mid);
+    sweepOnce();
+    assert.ok(getInbound(own.mid).path, 'a live link outranks the preview clock: the bytes must outlive the link');
+    db.prepare('UPDATE forward_links SET expires_at = ? WHERE media_id IN (?, ?)').run(Date.now() - 1, own.mid, kept.mid);
+    sweepOnce();
+    assert.equal(linksFor(own.mid).length, 0, 'an expired link row is removed');
+    assert.equal(getInbound(own.mid).path, null, 'and the bytes the forward fetched for it go with it');
+    assert.equal(linksFor(kept.mid).length, 0);
+    assert.ok(getInbound(kept.mid).path, 'a file an operator kept is never deleted by a forward\'s link expiring');
+    assert.ok(fsh.existsSync(inboundPath(getInbound(kept.mid))));
+  });
 
   // ── The monthly service-message count ──────────────────────────────────────
   const IST = 5.5 * 3600 * 1000;

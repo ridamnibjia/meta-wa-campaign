@@ -76,6 +76,16 @@ const PRICES = {
   SERVICE:        num(process.env.PRICE_SERVICE,   0.115),
 };
 
+// The server's public https address, for links sent to a phone; anything that is not a bare https URL is '' (links off).
+function parsePublicUrl(raw) {
+  try {
+    const u = new URL(String(raw ?? '').trim());
+    if (u.protocol !== 'https:' || u.username || u.password || u.search || u.hash) return '';
+    return `${u.origin}${u.pathname.replace(/\/+$/, '')}`;
+  } catch { return ''; }
+}
+CFG.publicUrl = parsePublicUrl(process.env.PUBLIC_URL);
+
 // ── Official Meta character limits ─────────────────────────────────────────────
 const LIMITS = {
   templateName: 512, templateBody: 1024, templateHeader: 60,
@@ -151,5 +161,5 @@ const MEDIA_LIMITS = {
 // WA_DATA_DIR is, and moves this along with everything else the app writes.
 const UPLOAD_DIR = process.env.WA_UPLOAD_DIR || path.join(DATA_DIR, 'uploads');
 
-module.exports = { CFG, PRICES, LIMITS, OPT_OUT_LABEL, QUIET_HOURS, QUIET, FILES, PUBLIC_DIR, MEDIA_DIR, UPLOAD_DIR, ROOT,
+module.exports = { CFG, PRICES, LIMITS, parsePublicUrl, OPT_OUT_LABEL, QUIET_HOURS, QUIET, FILES, PUBLIC_DIR, MEDIA_DIR, UPLOAD_DIR, ROOT,
                    DATA_DIR, TIMEOUTS, CLAMAV, MEDIA_LIMITS };

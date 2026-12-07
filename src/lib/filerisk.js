@@ -314,5 +314,14 @@ function downloadName({ filename, mime, type, at } = {}) {
   return `WhatsApp ${DOWNLOAD_LABEL.get(type) || 'File'}${when ? ` ${when}` : ''}${ext}`;
 }
 
+// Non-ASCII names travel in RFC 5987 filename*=; the quoted fallback is ASCII with quotes, backslashes and controls replaced,
+// and !'()* are percent-encoded because an apostrophe is the ext-value delimiter.
+const rfc5987 = s => encodeURIComponent(s).replace(/['()!*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+function contentDisposition(kind, name) {
+  const clean = String(name).replace(/[\x00-\x1f\x7f]/g, '_');
+  const ascii = clean.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+  return `${kind}; filename="${ascii}"; filename*=UTF-8''${rfc5987(clean)}`;
+}
+
 module.exports = { TIERS, worst, classify, sniff, extOf, knownExt, bareMime, effectiveRisk,
-                   downloadName, DOWNLOAD_EXT };
+                   downloadName, contentDisposition, DOWNLOAD_EXT };

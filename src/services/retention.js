@@ -15,21 +15,25 @@ const { MEDIA_LIMITS } = require('../config');
 const { db }  = require('../lib/db');
 const { log } = require('../state');
 const { dropBytes } = require('./media');
+const { sweepLinks } = require('./links');
 
 const DAY_MS  = 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
+
+// A forwarded file's download link promises the bytes until it expires, whichever clock the file is on.
+const NO_LIVE_LINK = 'AND NOT EXISTS (SELECT 1 FROM forward_links l WHERE l.media_id = media.media_id AND l.expires_at > ?)';
 
 // provisional = 0: a file an operator committed to. The 90-day clock.
 const expiredRows = db.prepare(`
   SELECT media_id, path FROM media
    WHERE path IS NOT NULL AND downloaded_at IS NOT NULL
-     AND downloaded_at < ? AND provisional = 0`);
+     AND downloaded_at < ? AND provisional = 0 ${NO_LIVE_LINK}`);
 
 // provisional = 1: fetched to be looked at, never kept. The hours clock.
 const stalePreviews = db.prepare(`
   SELECT media_id, path FROM media
    WHERE path IS NOT NULL AND downloaded_at IS NOT NULL
-     AND downloaded_at < ? AND provisional = 1`);
+     AND downloaded_at < ? AND provisional = 1 ${NO_LIVE_LINK}`);
 
 // The row survives; only the bytes go. Message history is not media, and a
 // thread read a year later should still say "they sent a photo" even though the
@@ -37,8 +41,8 @@ const stalePreviews = db.prepare(`
 // button — which, past Meta's own 30 days, honestly reports that its copy is
 // gone too.
 function sweepMedia({ now = Date.now() } = {}) {
-  const kept     = expiredRows.all(now - MEDIA_LIMITS.retentionDays * DAY_MS);
-  const previews = stalePreviews.all(now - MEDIA_LIMITS.previewHours * HOUR_MS);
+  const kept     = expiredRows.all(now - MEDIA_LIMITS.retentionDays * DAY_MS, now);
+  const previews = stalePreviews.all(now - MEDIA_LIMITS.previewHours * HOUR_MS, now);
   let swept = 0, freed = 0, errors = 0;
 
   for (const row of [...kept, ...previews]) {
@@ -125,22 +129,25 @@ let lastOptimize = 0;
 // ponytail: setInterval, not a cron dependency. The requirement is "about
 // once an hour", and a restart resetting the clock costs nothing — the next
 // tick is at most an hour away either way.
+// Links first, so the bytes of a link that just expired are gone in this same tick rather than the next.
+function sweepOnce() {
+  sweepLinks();
+  sweepMedia();
+  sweepWebhookEvents();
+  if (Date.now() - lastOptimize >= OPTIMIZE_EVERY_MS) {
+    db.exec('PRAGMA optimize');
+    lastOptimize = Date.now();
+  }
+}
+
 function startRetention() {
-  const sweep = () => {
-    sweepMedia();
-    sweepWebhookEvents();
-    if (Date.now() - lastOptimize >= OPTIMIZE_EVERY_MS) {
-      db.exec('PRAGMA optimize');
-      lastOptimize = Date.now();
-    }
-  };
-  sweep();
-  const t = setInterval(sweep, SWEEP_EVERY_MS);
+  sweepOnce();
+  const t = setInterval(sweepOnce, SWEEP_EVERY_MS);
   t.unref();
   return t;
 }
 
 module.exports = {
-  sweepMedia, sweepWebhookEvents, startRetention, DAY_MS, WEBHOOK_RETENTION_DAYS,
+  sweepMedia, sweepWebhookEvents, sweepOnce, startRetention, DAY_MS, WEBHOOK_RETENTION_DAYS,
   SWEEP_EVERY_MS,
 };

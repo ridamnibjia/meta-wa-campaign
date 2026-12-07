@@ -22,7 +22,8 @@ const { S, log, sleep } = require('../state');
 const { graphSend } = require('./graph');
 const { recordOutbound } = require('./messages');
 const { WINDOW_MS, CAPTION_LIMIT, describe } = require('./inbox');
-const { saveInbound, inboundPath, uploadMedia, insideDir, discardInbound } = require('./media');
+const { saveInbound, inboundPath, uploadMedia, insideDir, discardInbound, MEDIA_KINDS } = require('./media');
+const { createLink, dropLink } = require('./links');
 const { effectiveRisk, bareMime } = require('../lib/filerisk');
 const { istDateTime } = require('../lib/schedule');
 
@@ -287,9 +288,30 @@ const FILE_GONE = /malware|no longer has this file|over this server|carried no m
 // the 90-day retention — then uploaded to this number's /media and sent.
 async function forwardMedia(m, msg, head, lastTry) {
   const r = await forwardMediaNow(m, msg, head, lastTry);
-  // A stop or a charged failure will be retried and can reuse the bytes.
-  if (r.ok) releaseBytes(m[msg.type]?.id);
+  // A stop or a charged failure will be retried and can reuse the bytes; a link's bytes stay until the link expires.
+  if (r.ok && !r.linked) releaseBytes(m[msg.type]?.id);
   return r;
+}
+
+const UPLOADABLE = new Set(Object.values(MEDIA_KINDS).flatMap(k => k.types));
+const refusesFile = up => Number(up.code) === 131053 || (up.code !== -1 && /\b(type|mime|format|unsupported)\b/i.test(up.error || ''));
+
+const sizeText = n => (n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
+
+// One text carrying a private 24-hour link (services/links.js). The transcript copy masks the token: it is a credential.
+async function linkInstead({ desc, msg, row, file, head, caption, label, note, why }) {
+  if (!CFG.publicUrl) return note(`${why}; set PUBLIC_URL in .env to enable download links`);
+  const filename = desc.filename || row.filename || 'document';
+  const size = fs.statSync(file).size;
+  const l = createLink({ mediaId: desc.id, wamid: msg.wamid, filename, size, ownBytes: fetchedHere.has(desc.id) });
+  const line = `${head}\n\n[${label}: ${filename}, ${sizeText(size)}]\nDownload (expires ${istDateTime(l.expiresAt)}): `;
+  const tail = caption ? `\n\n${caption}` : '';
+  const r = await sendText(`${line}${l.url}${tail}`, `${line}${CFG.publicUrl}/f/…${tail}`);
+  if (!r.ok) { dropLink(l.hash); return r; }
+  // The link now owns the bytes; the hourly sweep removes them with it (sweepLinks).
+  fetchedHere.delete(desc.id);
+  log('info', `Forwarding: message ${msg.wamid} went as a download link, expiring ${istDateTime(l.expiresAt)} — ${why}`);
+  return { ...r, linked: true };
 }
 
 async function forwardMediaNow(m, msg, head, lastTry) {
@@ -321,11 +343,19 @@ async function forwardMediaNow(m, msg, head, lastTry) {
   if (!insideDir(MEDIA_DIR, file) || !fs.existsSync(file)) return note('the downloaded file is missing on the server');
 
   const mime = bareMime(row.mime_type || desc.mime_type) || 'application/octet-stream';
+  // Meta's /media takes only its listed types — never an archive — so a document of any other type goes as a private link.
+  if (type === 'document' && !UPLOADABLE.has(mime)) {
+    return linkInstead({ desc, msg, row, file, head, caption, label, note, why: `WhatsApp cannot send this type of file (${mime})` });
+  }
   const up = await uploadMedia(fs.readFileSync(file), mime, desc.filename || `whatsapp-${type}`);
   if (!up.ok) {
     // -1 is uploadMedia's catch-all, which a local fault reaches too, so it is
     // backed off rather than allowed to stop the whole queue.
     if (up.code !== -1 && isStop(up.code)) return { ok: false, stop: true, code: up.code, error: up.error };
+    // A refusal of the file itself (131053, a type Meta will not take) never improves on a retry; a link does.
+    if (type === 'document' && refusesFile(up)) {
+      return linkInstead({ desc, msg, row, file, head, caption, label, note, why: `WhatsApp would not take the file (${up.error})` });
+    }
     return lastTry ? note(`WhatsApp would not take the file back (${up.error})`)
                    : { ok: false, code: up.code, error: `Could not re-upload the ${label.toLowerCase()} — ${up.error}` };
   }
