@@ -18,8 +18,8 @@ const sessions = new Map();   // token → { expiresAt, lastSeen, label, ip, dev
 const MAX_ATTEMPTS      = 10;
 const ATTEMPT_WINDOW_MS = 15 * 60 * 1000;
 const MAX_TRACKED       = 10000;
-// Mutable so a test can shrink it: past `after` failures in a window, one password check per `delayMs`, `maxQueue` waiting.
-const LOGIN_SLOW = { after: 50, delayMs: 2000, maxQueue: 20 };
+// Mutable so a test can shrink it: past `after` failures in a window, every sign-in waits `delayMs` before its check.
+const LOGIN_SLOW = { after: 50, delayMs: 2000 };
 const attempts = new Map();   // caller key → { count, resetAt }
 let globalFails = { count: 0, resetAt: 0 };
 
@@ -77,18 +77,6 @@ function noteGlobalFailure(now = Date.now()) {
   return globalFails.count;
 }
 const globallySlow = (now = Date.now()) => now <= globalFails.resetAt && globalFails.count >= LOGIN_SLOW.after;
-
-// Past the server-wide limit passwords are checked one at a time, each after the delay, so parallel requests cannot outrun it.
-let slowLine = Promise.resolve();
-let slowWaiting = 0;
-async function waitSlowTurn() {
-  if (slowWaiting >= LOGIN_SLOW.maxQueue) return false;
-  slowWaiting += 1;
-  const turn = slowLine.then(() => sleep(LOGIN_SLOW.delayMs));
-  slowLine = turn;
-  try { await turn; } finally { slowWaiting -= 1; }
-  return true;
-}
 
 // A short, stable name for a session that reveals nothing of the token.
 const labelOf = token => 'S-' + crypto.createHash('sha256').update(token).digest('hex').slice(0, 6);
@@ -196,7 +184,8 @@ function requireAuth(req, res, next) {
     return res.status(403).json({ error: 'Cross-origin request refused' });
   }
   const token = readCookie(req, SESSION_COOKIE);
-  const s = getSession(token);
+  // A request the page made by itself (a poll, a socket-driven reload) is checked but not counted as someone using it.
+  const s = req.headers['x-background'] === '1' ? (sessionAlive(token) ? sessions.get(token) : null) : getSession(token);
   if (!s) return res.status(401).json({ error: 'Not signed in', authRequired: true });
   req.sessionToken = token;
   req.actor = actorOf(s, req);
@@ -238,9 +227,8 @@ function mount(app) {
       }
       return res.status(429).json({ ok: false, error: 'Too many attempts. Wait 15 minutes and try again.' });
     }
-    if (globallySlow() && !(await waitSlowTurn())) {
-      return res.status(429).json({ ok: false, error: 'Too many sign-in attempts on this server right now. Wait a few minutes and try again.' });
-    }
+    // Right or wrong, the same wait before the check: an early answer would name a correct guess, and no cap here can lock the owner out.
+    if (globallySlow()) await sleep(LOGIN_SLOW.delayMs);
     if (!checkPassword(req.body?.password)) {
       const n = noteGlobalFailure();
       if (n <= LOGIN_SLOW.after) {
@@ -282,6 +270,6 @@ module.exports = {
   deviceOf, callerKey, UNSAFE, SESSION_IDLE_MS,
   // socket.io's allowRequest reuses this: CORS never applies to a WebSocket upgrade.
   originAllowed,
-  _reset: () => { attempts.clear(); globalFails = { count: 0, resetAt: 0 }; slowLine = Promise.resolve(); slowWaiting = 0; },
+  _reset: () => { attempts.clear(); globalFails = { count: 0, resetAt: 0 }; },
   _sessions: sessions, sessionAlive, LOGIN_SLOW,
 };

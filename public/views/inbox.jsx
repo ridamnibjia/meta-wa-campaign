@@ -474,7 +474,8 @@ function Thread({ waId, onBack }) {
   // nobody was watching — reload is the only correct answer to that.
   const refreshNewest = useCallback(() => {
     if (markedUnread.current) return;
-    api.get(`/api/inbox/${waId}`).then(fresh => {
+    // Pushed by a new message, not asked for: a thread left open must not keep the session alive.
+    api.poll(`/api/inbox/${waId}`).then(fresh => {
       // Set from inside the updater below, then acted on after it returns —
       // setData's updater must stay a pure function of (cur, fresh) since
       // React is free to call it more than once, and load() is a side effect

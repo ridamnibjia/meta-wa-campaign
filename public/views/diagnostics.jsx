@@ -115,8 +115,8 @@ function Diagnostics() {
   const [replaying, setReplaying] = useState(false);
   const [replayResult, setReplayResult] = useState(null);
 
-  const load = useCallback(() => {
-    api.get('/api/diagnostics')
+  const load = useCallback((background = false) => {
+    (background ? api.poll : api.get)('/api/diagnostics')
       .then(r => { if (r.error) setErr(r.error); else { setD(r); setErr(''); } })
       .catch(() => setErr('Could not reach the server'));
   }, []);
@@ -125,7 +125,7 @@ function Diagnostics() {
   // 15-second refresh is well inside "is it working right now".
   useEffect(() => {
     load();
-    const t = setInterval(load, 15000);
+    const t = setInterval(() => load(true), 15000);
     return () => clearInterval(t);
   }, [load]);
 
@@ -157,7 +157,7 @@ function Diagnostics() {
             Node {d.node} · {d.memoryMB} MB resident
           </p>
         </div>
-        <Button variant="outline" size="sm" onClick={load}>Refresh</Button>
+        <Button variant="outline" size="sm" onClick={() => load()}>Refresh</Button>
       </div>
 
       {/* Webhooks — the one place where a failure means permanent data loss */}

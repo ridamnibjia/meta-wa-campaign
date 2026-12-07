@@ -168,6 +168,10 @@ const {
   contacts,
 } = require('./server');
 
+// The log is capped at 500 and drops from the front, so a mark is the last entry itself: an index reads nothing once the log is full.
+const logMark = () => S.logs.at(-1);
+const logsAfter = mark => S.logs.slice(S.logs.lastIndexOf(mark) + 1);
+
 let passed = 0;
 const test = (name, fn) => {
   try { fn(); passed++; console.log(`  ok   ${name}`); }
@@ -446,7 +450,7 @@ console.log('\nB18 — template category and quality, and account bans, are acte
   const { CFG } = require('./src/config');   // the file's own CFG is declared further down, and these tests run now
   const send = (field, value, id = CFG.wabaId || '') =>
     processEnvelope({ object: 'whatsapp_business_account', entry: [{ id, time: 1765100000, changes: [{ field, value }] }] });
-  const said = fn => { const before = S.logs.length; fn(); return S.logs.slice(before); };
+  const said = fn => { const mark = logMark(); fn(); return logsAfter(mark); };
   const adopt = (name, language, category) => {
     const saved = { n: S.config.templateName, l: S.config.templateLanguage, c: S.config.templateCategory };
     Object.assign(S.config, { templateName: name, templateLanguage: language, templateCategory: category });
@@ -3719,7 +3723,7 @@ console.log('\nidentity — who a person is (B1, BSUIDs, B5, B10, B12, B13, B17)
   });
 
   // ── Username users: Meta names them by a business-scoped user ID (BSUID), not a number ──
-  const logsSince = n => S.logs.slice(n).map(l => l.msg).join('\n');
+  const logsSince = mark => logsAfter(mark).map(l => l.msg).join('\n');
   const prefsEnv = items => ({ object: 'whatsapp_business_account', entry: [{ changes: [{ field: 'user_preferences',
     value: { messaging_product: 'whatsapp', metadata: { phone_number_id: CFG.phoneNumberId }, user_preferences: items } }] }] });
   const sysMsg = (id, extra) => ({ id, timestamp: '1765100200', type: 'system', ...extra });
@@ -3729,7 +3733,7 @@ console.log('\nidentity — who a person is (B1, BSUIDs, B5, B10, B12, B13, B17)
     try {
       recordOutbound({ wamid: 'wamid.ID-BS-OUT-1', waId: BS, name: 'Marco', type: 'text', body: 'hello' });
       recordOutbound({ wamid: 'wamid.ID-BS-OUT-2', waId: BS, name: 'Marco', type: 'text', body: 'again' });
-      const mark = S.logs.length;
+      const mark = logMark();
       processEnvelope(env([], [], [
         { id: 'wamid.ID-BS-OUT-1', status: 'delivered', timestamp: '1765100100', recipient_user_id: BS,
           recipient_parent_user_id: 'US.ENT.1180000000000000001' },
@@ -3846,7 +3850,7 @@ console.log('\nidentity — who a person is (B1, BSUIDs, B5, B10, B12, B13, B17)
       processEnvelope(env([{ id: 'wamid.ID-NUM-1', from: SG, timestamp: '1765100000', type: 'text', text: { body: 'hi' } }],
         [{ wa_id: SG, profile: { name: 'Asha' } }]));
       const before = threadOf(SG);
-      const mark = S.logs.length;
+      const mark = logMark();
       processEnvelope(env([sysMsg('wamid.ID-NUM-2', { from: SG,
         system: { type: 'user_changed_number', wa_id: NEWNUM, body: 'Asha changed from +65 9123 4567 to +65 9876 5432' } })]));
       assert.ok(threadOf(SG), 'the conversation stays where it was — campaigns and opt-outs still name the old number');
@@ -3875,7 +3879,7 @@ console.log('\nidentity — who a person is (B1, BSUIDs, B5, B10, B12, B13, B17)
       processEnvelope(stop);
       assert.equal(suppressedUnder(SG)?.reason, 'opt_out', 'the phone they asked from is switched off as an opt-out');
       assert.equal(suppressedUnder(BS)?.reason, 'opt_out', 'and so is their user ID');
-      const mark = S.logs.length;
+      const mark = logMark();
       processEnvelope(stop);
       assert.equal(logsSince(mark), '', 'a replay is a no-op: nothing new to say');
       processEnvelope(prefsEnv([{ wa_id: SG, user_id: BS, category: 'marketing_messages', value: 'resume', timestamp: 1765100100 }]));
@@ -3994,12 +3998,12 @@ console.log('\nidentity — who a person is (B1, BSUIDs, B5, B10, B12, B13, B17)
     };
     try {
       await withRoutes(async api => {
-        const before = S.logs.length;
+        const before = logMark();
         const res = await post(api, 'Name,Phone\nAsha,919000000101.0\nMarco,9.19000000102E+11\n');
         assert.equal(res.ok, true, res.error);
         assert.equal(res.excelDecimal, 1, 'on the response, where the upload screen reads it');
         assert.equal(res.sciNotation, 1);
-        const said = S.logs.slice(before).filter(l => l.level === 'warn').map(l => l.msg).join('\n');
+        const said = logsAfter(before).filter(l => l.level === 'warn').map(l => l.msg).join('\n');
         assert.match(said, /1 number.*"\.0"/, 'the fix-up is said out loud');
         assert.match(said, /scientific notation.*Text/i, 'and the refusal names the fix');
 
@@ -4665,14 +4669,14 @@ console.log('\ncontacts routes — /upload-csv reports the country guess (contra
       const body = `name,phone\nAsha,${bareNum()}\nRahul,+91 ${bareNum()}\n`;
       const form = new FormData();
       form.append('csv', new Blob([Buffer.from(body)], { type: 'text/csv' }), 'list.csv');
-      const before = S.logs.length;
+      const before = logMark();
 
       const res = await (await fetch(`http://127.0.0.1:${port}/api/upload-csv`,
         { method: 'POST', body: form })).json();
       assert.equal(res.ok, true, res.error);
       assert.equal(res.guessedCountry, 1, 'contract C3 — B7 reads this straight off the response, not out of a log line');
 
-      const warned = S.logs.slice(before).some(l => l.level === 'warn' && /assumed to be \+91/.test(l.msg));
+      const warned = logsAfter(before).some(l => l.level === 'warn' && /assumed to be \+91/.test(l.msg));
       assert.ok(warned, 'a guess this large must be said out loud, the same way the guessed-column warning already is');
     } finally { server.close(); S.phase = savedPhase; }
   });
@@ -4708,7 +4712,7 @@ console.log('\ncontacts routes — /upload-csv reports the country guess (contra
       const body = `name,phone\nAsha,+${bareNum()}\n`;
       const form = new FormData();
       form.append('csv', new Blob([Buffer.from(body)], { type: 'text/csv' }), 'list.csv');
-      const before = S.logs.length;
+      const before = logMark();
 
       const res = await (await fetch(`http://127.0.0.1:${port}/api/upload-csv`,
         { method: 'POST', body: form })).json();
@@ -4716,7 +4720,7 @@ console.log('\ncontacts routes — /upload-csv reports the country guess (contra
       assert.equal(res.shortPlus, 1, 'a bare "+" with 10 digits is dialled as written, not re-guessed as Indian');
       assert.equal(res.guessedCountry, 0, 'nothing here was changed before sending, so it is not a guess');
 
-      const warned = S.logs.slice(before).some(l => l.level === 'warn' && /only 10 digits/.test(l.msg));
+      const warned = logsAfter(before).some(l => l.level === 'warn' && /only 10 digits/.test(l.msg));
       assert.ok(warned, 'said out loud beside the guessedCountry warning, the same way that guess already is');
     } finally { server.close(); S.phase = savedPhase; }
   });
@@ -4741,10 +4745,10 @@ console.log('\ncontacts — opt-outs.json import');
   test('an entry the parser could not read is named in the warn log, not just missing from the count', () => {
     const f = tmp();
     fsx.writeFileSync(f, JSON.stringify(['919777700003', 'not-a-number']));
-    const before = S.logs.length;
+    const before = logMark();
     const r = C.migrateOptOuts({ optOuts: f });
     assert.equal(r.imported, 1, 'the one parseable entry still imports');
-    const warned = S.logs.slice(before).some(l => l.level === 'warn' && /not-a-number/.test(l.msg));
+    const warned = logsAfter(before).some(l => l.level === 'warn' && /not-a-number/.test(l.msg));
     assert.ok(warned, 'the count alone cannot say WHICH opt-out did not carry over — the entry has to be named');
     fsx.rmSync(`${f}.migrated`, { force: true });
   });
@@ -4753,10 +4757,10 @@ console.log('\ncontacts — opt-outs.json import');
     const f = tmp();
     const bad = Array.from({ length: 12 }, (_, i) => `bad-entry-${i}`);
     fsx.writeFileSync(f, JSON.stringify(['919777700005', ...bad]));
-    const before = S.logs.length;
+    const before = logMark();
     const r = C.migrateOptOuts({ optOuts: f });
     assert.equal(r.imported, 1);
-    const warned = S.logs.slice(before).find(l => l.level === 'warn' && /could not be read/.test(l.msg));
+    const warned = logsAfter(before).find(l => l.level === 'warn' && /could not be read/.test(l.msg));
     assert.ok(warned, 'still warns even when the list is long');
     assert.match(warned.msg, /^12 entries/, 'the count in the sentence is the true total, matching routes/contacts.js\'s skipped/duplicates reporting');
     assert.ok(warned.msg.includes('…'), 'the list itself is capped at 10, same as skipped/duplicates rows');
@@ -7211,14 +7215,14 @@ test('a source file that fails to parse is left in place, not renamed, and logge
   fsx.writeFileSync(CF.inbox, '{ this is not valid json');
   try {
     const fresh = openDb(':memory:');
-    const before = S.logs.length;
+    const before = logMark();
     const result = migrateJsonToSql(fresh, CF);
     assert.equal(result.threads, 0);
     assert.equal(result.inboundMessages, 0);
     assert.equal(result.outboundMessages, 0);
     assert.equal(fsx.existsSync(CF.inbox), true, 'a corrupt source must not be renamed away');
     assert.equal(fsx.existsSync(`${CF.inbox}.migrated`), false);
-    const logged = S.logs.slice(before).some(l => l.level === 'error' && l.msg.includes(CF.inbox));
+    const logged = logsAfter(before).some(l => l.level === 'error' && l.msg.includes(CF.inbox));
     assert.ok(logged, 'a corrupt or empty source must be logged as an error, not silently declared migrated');
   } finally {
     for (const f of [CF.inbox, CF.msgIndex, `${CF.inbox}.migrated`, `${CF.msgIndex}.migrated`]) {
@@ -7319,11 +7323,11 @@ test('a pre-queue campaign.json is refused rather than resumed against no queue'
                     phase: 'running', dailyCount: 0, dailyDate: null, skipped: 0, config: {} };
   fsx.writeFileSync(F1_FILES.campaign, JSON.stringify(legacy));
   S.currentRunId = null; S.phase = 'idle';
-  const before = S.logs.length;
+  const before = logMark();
   resumeIfInterrupted();
   assert.equal(S.currentRunId, null, 'no run is opened for a queue that does not exist');
   assert.equal(S.phase, 'idle', 'and nothing starts sending');
-  assert.ok(S.logs.slice(before).some(l => /NOT resumed/.test(l.msg)),
+  assert.ok(logsAfter(before).some(l => /NOT resumed/.test(l.msg)),
     'the operator must be told their interrupted run did not come back');
 }));
 // node:sqlite enforces the run_id REFERENCES, so a campaign.json that outlived
@@ -7712,7 +7716,7 @@ test('sessions end after 12 idle hours as well as after 7 days, and a valid use 
     assert.equal(authm.validSession(tok2), false, 'constant use still ends at the absolute 7-day limit');
   } finally { Date.now = realNow; }
 });
-testAsync('a blocked caller costs one audit row, not one per try; past the server-wide limit passwords are checked one at a time', async () => {
+testAsync('a blocked caller costs one audit row, not one per try; past the server-wide limit every sign-in waits, and none is refused', async () => {
   const authm = require('./src/middleware/auth');
   authm._reset();
   const savedPw = CFG.appPassword, savedSlow = { ...authm.LOGIN_SLOW };
@@ -7731,17 +7735,15 @@ testAsync('a blocked caller costs one audit row, not one per try; past the serve
     assert.equal(count('Login blocked%') - before, 1, 'each refused try was a disk write anyone could buy without signing in');
 
     authm._reset();
-    Object.assign(authm.LOGIN_SLOW, { after: 2, delayMs: 150, maxQueue: 2 });
+    Object.assign(authm.LOGIN_SLOW, { after: 2, delayMs: 150 });
     await login('wrong', '198.51.100.21');
     await login('wrong', '198.51.100.22');   // the server-wide limit is reached
     const t0 = Date.now();
-    const res = await Promise.all([1, 2, 3, 4].map(i => login('correct horse battery', `198.51.100.3${i}`)
+    const res = await Promise.all([1, 2, 3, 4].map(i => login(i === 4 ? 'wrong' : 'correct horse battery', `198.51.100.3${i}`)
       .then(r => ({ status: r.status, ms: Date.now() - t0 }))));
-    const ok = res.filter(r => r.status === 200), refused = res.filter(r => r.status === 429);
-    assert.equal(ok.length, 2, 'two wait their turn');
-    assert.equal(refused.length, 2, 'the rest are refused at once rather than queued without end');
-    assert.ok(Math.min(...ok.map(r => r.ms)) >= 140, 'even the right password waits: an early answer would tell a guesser it was right');
-    assert.ok(Math.max(...ok.map(r => r.ms)) >= 290, 'one at a time, so parallel requests cannot outrun the delay');
+    assert.deepEqual(res.map(r => r.status), [200, 200, 200, 401],
+      'a flood of guesses must never refuse the right password — a locked-out owner cannot press Stop');
+    assert.ok(res.every(r => r.ms >= 140), 'right or wrong, every answer waits: an early one would tell a guesser it was right');
   } finally { Object.assign(authm.LOGIN_SLOW, savedSlow); authm._reset(); CFG.appPassword = savedPw; s.close(); }
 });
 test('an open socket is not use: the minute timer and a reconnect leave the idle clock alone', () => {
@@ -7760,6 +7762,44 @@ test('an open socket is not use: the minute timer and a reconnect leave the idle
   } finally { Date.now = realNow; }
   const src = require('node:fs').readFileSync(require('node:path').join(__dirname, 'src', 'middleware', 'auth.js'), 'utf8');
   assert.match(src, /socketsBySession\.keys\(\)\]\) if \(!sessionAlive\(token\)\)/, 'the minute timer peeks rather than refreshing every live socket\'s session');
+});
+test('a request the page makes by itself is checked but not counted as use, so a polling tab still signs out', () => {
+  const authm = require('./src/middleware/auth');
+  const fs = require('node:fs'), path = require('node:path');
+  const savedPw = CFG.appPassword;
+  CFG.appPassword = 'correct horse battery';
+  const realNow = Date.now;
+  const t0 = realNow();
+  const call = (tok, background) => {
+    let status = 200, passed = false;
+    const req = { method: 'GET', ip: '127.0.0.1', socket: {}, headers: { cookie: `wa_session=${tok}`, ...(background ? { 'x-background': '1' } : {}) } };
+    const res = { status(c) { status = c; return this; }, json() { return this; } };
+    authm.requireAuth(req, res, () => { passed = true; });
+    return passed ? 200 : status;
+  };
+  try {
+    Date.now = () => t0;
+    const tok = authm.createSession();
+    Date.now = () => t0 + authm.SESSION_IDLE_MS - 1000;
+    assert.equal(call(tok, true), 200, 'a poll inside the idle limit is answered');
+    assert.equal(authm._sessions.get(tok).lastSeen, t0, 'the diagnostics and forwarding polls every 15-20 s kept a forgotten tab signed in for its whole 7 days');
+    Date.now = () => t0 + authm.SESSION_IDLE_MS + 1000;
+    assert.equal(call(tok, true), 401, 'past it the poll is refused, and the page goes to the sign-in screen');
+    const tok2 = authm.createSession();
+    Date.now = () => t0 + 2 * authm.SESSION_IDLE_MS;
+    assert.equal(call(tok2, false), 200);
+    assert.equal(authm._sessions.get(tok2).lastSeen, Date.now(), 'a request someone asked for still counts as use');
+    authm.destroySession(tok); authm.destroySession(tok2);
+  } finally { Date.now = realNow; CFG.appPassword = savedPw; }
+  const read = f => fs.readFileSync(path.join(__dirname, 'public', f), 'utf8');
+  assert.match(read('views/diagnostics.jsx'), /setInterval\(\(\) => load\(true\), 15000\)/, 'the diagnostics poll is marked');
+  assert.match(read('views/settings.jsx'), /setInterval\(\(\) => loadFwd\(true\), 20000\)/, 'the forwarding card poll is marked');
+  const app = read('app.jsx');
+  assert.match(app, /setInterval\(\(\) => loadTemplates\(undefined, undefined, true\), 15000\)/, 'the template review poll is marked');
+  assert.match(app, /sock\.on\('templates', \(\) => reloadTmpl\.current\(undefined, undefined, true\)\)/, 'a socket-driven reload is not use either');
+  assert.match(app, /sock\.on\('template-events', \(\) => reloadTmplEvt\.current\(true\)\)/);
+  assert.match(app, /poll: +p +=> req\(p, \{ headers: \{ 'X-Background': '1' \} \}\)/);
+  assert.match(read('views/inbox.jsx'), /api\.poll\(`\/api\/inbox\/\$\{waId\}`\)/, 'an open thread refreshed by each new message is not someone reading it');
 });
 test('signing out closes that session\'s live sockets, and "sign out every other device" leaves only this one', () => {
   const authm = require('./src/middleware/auth');
@@ -8180,10 +8220,10 @@ console.log('\nper-business settings from .env (one server per business)');
 
 console.log('\nC8 — a customer\'s words stay in the inbox, never in the log');
 test('an inbound message is logged by type and size, never by its text', () => {
-  const before = S.logs.length;
+  const before = logMark();
   recordInbound({ id: `mid.c8.${Date.now()}`, from: '919000000881', timestamp: String(Math.floor(Date.now() / 1000)),
                   type: 'text', text: { body: 'my card PIN is 4242, please call' } }, 'Sarah');
-  const line = S.logs.slice(before).map(l => l.msg).find(m => /reply from Sarah/.test(m));
+  const line = logsAfter(before).map(l => l.msg).find(m => /reply from Sarah/.test(m));
   assert.ok(line, 'the arrival is still logged, so an operator watching the live log sees it');
   assert.ok(!/PIN|4242|please call/.test(line), `the log reaches every open dashboard and the server journal: ${line}`);
   assert.match(line, /text, 32 characters/, 'what arrived and how much, so the line is still useful');
@@ -10820,12 +10860,12 @@ console.log('\nforwarding hardening — download links, the service-message coun
   });
 
   test('each threshold is noted once per month — a second check, or a reboot, says nothing new', () => {
-    const before = S.logs.length;
+    const before = logMark();
     seedDelivered(istAt(2025, 5, 2), 799);
     const id = uid('cross');
     recordOutbound({ wamid: id, waId: DEALER, name: 'Rahul', type: 'text', body: 'ok', at: istAt(2025, 5, 3) });
     applyStatus({ id, status: 'delivered', timestamp: tsOf(istAt(2025, 5, 3, 13)) });
-    const said = S.logs.slice(before).filter(l => /Service messages/.test(l.msg));
+    const said = logsAfter(before).filter(l => /Service messages/.test(l.msg));
     assert.equal(said.length, 1, 'the delivery that makes it 800 says so, in the log the operator reads');
     assert.equal(said[0].level, 'warn');
     assert.match(said[0].msg, /800 of the 1,000 free .*May 2025/);
@@ -10970,7 +11010,10 @@ console.log('\nforwarding hardening — download links, the service-message coun
       processEnvelope({ object: 'whatsapp_business_account', entry: [{ changes: [{ field: 'messages', value: { statuses: [
         { id: 'wamid.fwd.landed.1', status: 'delivered', recipient_id: MIRROR, timestamp: tsOf(Date.now()), biz_opaque_callback_data: `fwd:${m.id}` }] } }] }] });
       db.prepare('UPDATE forwards SET next_try_at = ? WHERE wamid = ?').run(Date.now() - 1, m.id);
-      await FW.kick();
+      // The no-answer pause (a minute, the first time) has to pass first.
+      const realNow = Date.now;
+      Date.now = () => realNow() + 61 * 1000;
+      try { await FW.kick(); } finally { Date.now = realNow; }
       assert.equal(sent.length, 1, 'Meta\'s report says the first try arrived, so the owner does not get it twice');
       const after = rowOf(m.id);
       assert.equal(after.sent_wamid, 'wamid.fwd.landed.1');
@@ -10978,6 +11021,64 @@ console.log('\nforwarding hardening — download links, the service-message coun
       assert.equal(db.prepare('SELECT status FROM messages WHERE wamid = ?').get('wamid.fwd.landed.1')?.status, 'delivered',
         'its message row exists, so the service count and the transcript see it');
     } finally { global.fetch = real; off(); }
+  });
+
+  testAsync('no answer from Meta ends the pass and pauses the queue, longer each time; an answer clears it', async () => {
+    fresh(); openWindow();
+    const timeout = () => Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+    let silent = true;
+    const g = graph({ onSend: () => { if (silent) throw timeout(); } });
+    const realNow = Date.now;
+    let shift = 0;
+    Date.now = () => realNow() + shift;
+    try {
+      const a = txt(DEALER, 'first'), b = txt(DEALER, 'second');
+      processEnvelope(envOf([a, b]));
+      await FW.kick();
+      assert.equal(g.sent.length, 1, 'the second row is not sent into the same silence — every row would be charged a try for one outage');
+      assert.equal(rowOf(a.id).attempts, 1, 'the unanswered row is charged, as before');
+      assert.equal(rowOf(b.id).attempts, 0, 'the row behind it is untouched');
+      const st = FW.status();
+      assert.ok(st.pausedUntil > Date.now() && st.pausedUntil <= Date.now() + 60 * 1000, 'the first pause is a minute');
+      assert.match(st.blocked || '', /No answer from Meta.*forwarding paused until/s, 'the card says why nothing is going');
+      await FW.kick();
+      assert.equal(g.sent.length, 1, 'nothing goes while paused');
+
+      shift += 61 * 1000;
+      await FW.kick();
+      assert.equal(g.sent.length, 2, 'the pause over, the next due row is tried — the first is still backing off');
+      assert.equal(g.sent[1].biz_opaque_callback_data, `fwd:${b.id}`);
+      const second = FW.status().pausedUntil - Date.now();
+      assert.ok(second > 60 * 1000 && second <= 2 * 60 * 1000, `a second silence in a row pauses longer (${second} ms)`);
+
+      silent = false;
+      shift += 2 * 60 * 1000 + 1000;
+      db.prepare('UPDATE forwards SET next_try_at = ?').run(Date.now() - 1);
+      await FW.kick();
+      assert.equal(rowOf(a.id).sent_at > 0 && rowOf(b.id).sent_at > 0, true, 'Meta answering again sends both');
+      assert.equal(FW.status().blocked, null, 'and clears the line on the card');
+      assert.equal(FW.status().pausedUntil, null);
+    } finally { Date.now = realNow; g.restore(); off(); }
+  });
+
+  testAsync('a download link whose text got no answer stays live: the message may be on the owner\'s phone already', async () => {
+    fresh(); openWindow();
+    const zip = zipOf('noanswer');
+    let silent = true;
+    const g = graph({ bytes: zip, mime: 'application/zip',
+      onSend: () => { if (silent) throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' }); } });
+    try {
+      await withPublicUrl('https://wa.example.test', async () => {
+        const mid = uid('media');
+        processEnvelope(envOf([doc(DEALER, mid, zip, 'application/zip', 'rates.zip')]));
+        await FW.kick();
+        assert.equal(g.sent.length, 1);
+        const rows = linksFor(mid);
+        assert.equal(rows.length, 1, 'a dropped link would be a dead one in the owner\'s chat if the text did arrive');
+        assert.equal(rows[0].own_bytes, 1, 'and it owns the bytes, so they are kept until it expires');
+        assert.ok(getInbound(mid).path, 'the bytes are still on disk');
+      });
+    } finally { g.restore(); off(); }
   });
 
   testAsync('a note about held-back files that Meta refuses after accepting it hands those files back, so the mirror is still told', async () => {
@@ -13243,6 +13344,32 @@ console.log('\nsend pipeline — params, ambiguous sends, account faults, test s
     assert.equal(row.skipped_reason, null, 'an earlier try went out, which is the truth about this contact');
   });
 
+  test('Meta\'s report of ANY earlier unanswered try settles the row — a later try parked, or the contact switched off, does not hide it', () => {
+    const run = M.startRun('settle-earlier');
+    const people = [['919000044261', 'retry', 2], ['919000044262', 'disabled', 1], ['919000044263', 'failed', 5], ['919000044264', 'retry', 1]];
+    M.buildRun(run, people.map(([dialStr]) => ({ dialStr, name: 'Rahul' })));
+    for (const [phone, reason, attempts] of people) {
+      M.db.prepare('UPDATE run_recipients SET skipped_reason = ?, error_code = -2, attempts = ?, attempted_at = ? WHERE run_id = ? AND phone = ?')
+        .run(reason, attempts, Date.now(), run, phone);
+    }
+    const seqOf = phone => M.db.prepare('SELECT seq FROM run_recipients WHERE run_id = ? AND phone = ?').get(run, phone).seq;
+    const report = (phone, attempt, id) => ingestS.processEnvelope(statusEnvelope({ id, status: 'delivered', recipient_id: phone,
+      timestamp: String(Math.floor(Date.now() / 1000)), biz_opaque_callback_data: `run:${run}:${seqOf(phone)}:${attempt}` }));
+    const row = phone => M.db.prepare('SELECT * FROM run_recipients WHERE run_id = ? AND phone = ?').get(run, phone);
+
+    report('919000044261', 1, 'wamid.settle.e1');
+    assert.equal(row('919000044261').wamid, 'wamid.settle.e1', 'try 1 arrived even though try 2 also went unanswered — they were reached');
+    assert.equal(row('919000044261').attempts, 1, 'two tries were made, so one retry: the parked second try is handed back');
+    report('919000044262', 1, 'wamid.settle.e2');
+    assert.equal(row('919000044262').wamid, 'wamid.settle.e2', 'switched off after the try — but the try landed, and the report says so');
+    assert.equal(row('919000044262').attempts, 0, 'one try made');
+    report('919000044263', 3, 'wamid.settle.e3');
+    assert.equal(row('919000044263').wamid, 'wamid.settle.e3', 'an exhausted row settles on an earlier try too');
+    assert.equal(row('919000044263').attempts, 5, 'its last try was never counted as a retry, so nothing is handed back');
+    report('919000044264', 2, 'wamid.settle.e4');
+    assert.equal(row('919000044264').wamid, null, 'try 2 has not been parked yet — it is still on the wire, so its status waits for its send');
+  });
+
   // A13: the wait after an account-level rate limit.
   test('a rate limit waits Retry-After when Meta sends one, else 60 s doubling to 15 minutes', () => {
     assert.equal(M.rateWait(1, null), 60_000);
@@ -15380,11 +15507,11 @@ console.log('\ntemplate changes from Meta — recorded once, shown until dismiss
                       headerText: null, headerAssetId: null, bodyText: 'Hi {{1}}', varCount: 1 });
     assert.equal(TE.observeTemplates([g(name)]), 0, 'nothing is news the first time this server sees a template');
     assert.equal(eventsFor(name).length, 0);
-    const before = S.logs.length;
+    const before = logMark();
     assert.equal(TE.observeTemplates([g(name, { category: 'MARKETING' })]), 1);
     const [e] = eventsFor(name);
     assert.deepEqual([e.kind, e.from, e.to, e.seen, e.source], ['category', 'UTILITY', 'MARKETING', false, 'poll']);
-    assert.ok(S.logs.slice(before).some(l => l.level === 'warn' && l.msg.includes(name) && /MARKETING/.test(l.msg)));
+    assert.ok(logsAfter(before).some(l => l.level === 'warn' && l.msg.includes(name) && /MARKETING/.test(l.msg)));
     assert.equal(getTemplateRow(name, 'en_US').category, 'MARKETING', 'the stored row follows Meta, so the cost estimate does');
     assert.equal(TE.observeTemplates([g(name, { category: 'MARKETING' })]), 0, 'the same list again is not news');
     assert.equal(eventsFor(name).length, 1);

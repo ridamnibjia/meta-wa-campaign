@@ -71,11 +71,11 @@ const unknownRowQ = db.prepare(`
   SELECT r.phone, r.name, r.attempted_at, r.attempts, r.skipped_reason, c.template_body, c.param_values, c.header_asset
     FROM run_recipients r JOIN campaign_runs c ON c.id = r.run_id
    WHERE r.run_id = ? AND r.seq = ? AND r.wamid IS NULL AND r.error_code IS -2`);
-// The retry markRetry/markStoppedTry counted for this attempt never happened, so it is handed back.
+// Every park but an exhausted one counted the unanswered try as a retry that never happened, so it is handed back.
 const settleUnknownQ = db.prepare(`
   UPDATE run_recipients
      SET wamid = ?, skipped_reason = NULL, error_code = NULL, retry_after = NULL,
-         attempts = CASE WHEN skipped_reason IN ('retry', 'stopped') AND attempts > 0 THEN attempts - 1 ELSE attempts END
+         attempts = CASE WHEN skipped_reason IS NOT 'failed' AND attempts > 0 THEN attempts - 1 ELSE attempts END
    WHERE run_id = ? AND seq = ? AND wamid IS NULL AND error_code IS -2`);
 
 // Only a row parked as "no answer" (-2) is settled; a row still in flight is not, so its status is held until the park.
@@ -84,9 +84,9 @@ function settleUnknownSend(status) {
   if (!tag) return false;
   const r = unknownRowQ.get(tag.runId, tag.seq);
   if (!r) return false;
-  // Only the try that went unanswered: a parked row counted it in attempts, an exhausted one did not; a later try is still in flight.
-  const parked = ['retry', 'stopped'].includes(r.skipped_reason) ? r.attempts : r.attempts + 1;
-  if (tag.attempt !== parked) return false;
+  // Any try up to the one parked lands the message (an exhausted row did not count its last); a later try is still in flight.
+  const parked = r.skipped_reason === 'failed' ? r.attempts + 1 : r.attempts;
+  if (tag.attempt > parked) return false;
   const { paramsFor, renderBody } = require('./templates');   // lazily: templates → status → messages
   let set = null;
   try { set = JSON.parse(r.param_values || 'null'); } catch { /* rendered without values below */ }

@@ -1415,13 +1415,18 @@ code is one line. The long reasons live here.
 
 ## Pre-merge review (2026-12) — rules the review added
 
-**An unanswered try is settled only by its OWN status.** `settleUnknownSend`
-compares the tag's attempt with the parked one (`attempts` for a `retry` or
-`stopped` row, `attempts + 1` for an exhausted `failed` one). The row keeps
-`wamid IS NULL AND error_code IS -2` while the NEXT try is on the wire, so a
-status for that next try used to settle the row mid-flight; then `markSent`
-overwrote the requeue and a 131049 contact was written off after one try. A
-later try's status is held and claimed by its own send. `markRetry` and
+**An unanswered try is settled by its own status or an EARLIER one's, never a
+later one's.** `settleUnknownSend` refuses a tag whose attempt is past the
+parked one (`attempts + 1` for an exhausted `failed` row, `attempts` for every
+other reason — `retry`, `stopped`, and `disabled`, which `skipDisabledPending`
+writes keeping the -2). The row keeps `wamid IS NULL AND error_code IS -2` while
+the NEXT try is on the wire, so a status for that next try used to settle the
+row mid-flight; then `markSent` overwrote the requeue and a 131049 contact was
+written off after one try. A later try's status is held and claimed by its own
+send. An EARLIER try's status must settle: try 1 and try 2 both unanswered,
+then try 1's report arrives — strict equality refused it, and the contact Meta
+says was reached was messaged again. `settleUnknownQ` hands back the retry the
+park counted for every reason but `failed`, so "tried N×" stays the tries made. `markRetry` and
 `markSkipped` carry `AND wamid IS NULL`: a row Meta's report already settled as
 sent is not unsent by a later failure of the same contact. The Stop branch
 hands a claimed held failure to `handleDeliveryFailure`, or a 131050 opt-out
@@ -1436,18 +1441,28 @@ same sentence.
 resuming it by itself spent five more contacts on the same fault. Halts still
 auto-resume, because their probe costs one send.
 
-**Logins: one audit row per blocked caller, and one check at a time past the
-server-wide limit.** Each refused try used to be an audit row and an fsync that
-anyone could buy without signing in. Failures past `LOGIN_SLOW.after` in a window
-are not itemised (one summary row). Past it, passwords are checked one at a time
-through a queue, each after `delayMs` — a correct password waits too, or an early
-answer tells a guesser it was right — and a full queue (`maxQueue`) answers 429.
-The owner may be refused sign-in during an attack; existing sessions carry on.
+**Logins: one audit row per blocked caller, and the same wait for everyone past
+the server-wide limit.** Each refused try used to be an audit row and an fsync
+that anyone could buy without signing in. Failures past `LOGIN_SLOW.after` in a
+window are not itemised (one summary row). Past it, every sign-in sleeps
+`delayMs` BEFORE the password is checked, right or wrong: the old code answered a
+correct password at once, so a guesser could drop any request not answered in
+100 ms. A one-at-a-time queue with a cap was tried and removed — a flood kept it
+full and refused the RIGHT password, and a locked-out owner cannot press Stop.
+The global wait slows a botnet; it does not cap it. The cap is per caller (10 per
+15 minutes per address or /64) and the password's strength
+(`passwordWeakness` warns at boot).
 
-**An open socket is not use.** `sessionAlive` validates without touching
-`lastSeen`; the minute timer and the socket handshake use it. `getSession`
-refreshed every socket's session every minute, so a forgotten tab never reached
-the 12-hour idle limit.
+**An open socket is not use, and neither is a poll.** `sessionAlive` validates
+without touching `lastSeen`; the minute timer and the socket handshake use it.
+`getSession` refreshed every socket's session every minute, so a forgotten tab
+never reached the 12-hour idle limit. The same was true over HTTP: the
+Diagnostics (15 s) and forwarding-card (20 s) polls, the template-review poll,
+the socket-driven template reloads and the open thread's refresh on each new
+message all went through `requireAuth`. Those use `api.poll`, which sends
+`X-Background: 1`, and `requireAuth` checks such a request with `sessionAlive`.
+A request someone asked for still counts. Anything new the page fetches on a
+timer or a socket event goes through `api.poll`; there is a test on each.
 
 **One caller rule, `lib/net.js:callerKey`.** IPv6 is expanded (`::`, leading
 zeros, zone id) before taking the /64; split on `:` as written, one /64 read as
@@ -1463,6 +1478,13 @@ retried within the minute. Every forward carries
 `biz_opaque_callback_data = fwd:<inbound wamid>` (a media header `…:head`), and
 before a second try `settleIfLanded` asks `heldTagged` whether Meta's status for
 the first one arrived — if so the row is settled as sent and nothing is re-sent.
+No answer is about the line to Meta, not the message, so it also ENDS the pass
+and pauses the queue (`pauseNoAnswer`: 1, 2, 4, 8, then 15 minutes, reset by any
+answer and by `settingsChanged`) with the reason on the card; carrying on
+charged every queued row a try for one outage. A download link whose text got
+no answer is kept, and owns the bytes from then on: the text may be in the
+owner's chat, and dropping the link made it a dead one. A last try that got no
+answer never becomes a "refused" note — the file may have arrived.
 
 **A refused over-limit note hands its files back.** `forward_cap_notes.note_wamid`
 records the note; a late refusal clears the files' `noted_at` so the next note
@@ -1594,6 +1616,11 @@ the poll knows when it looked, not when Meta acted.
   ran, and the suite hung under load while passing on a quiet machine.
   `sleepUntil` now awaits `sleep(0)` for a deadline already past (or NaN), and
   there is a test that a past deadline lets a queued timer fire.
+- **A log assertion marks an ENTRY, never an index.** `S.logs` is capped at 500
+  and drops from the front, so `S.logs.slice(S.logs.length)` taken when the log
+  is full reads nothing — a "was it logged" test fails and a "was it NOT logged"
+  test passes vacuously, depending on how many tests ran before it. Use
+  `logMark()` / `logsAfter(mark)` at the top of `test.js`.
 - **A timing assertion must out-margin the wait it measures.** `sleepUntil`
   polls once a second, so "Stop answered within 1.5 s" failed one run in
   twenty under load. The budget is 2.5 s, which still proves Stop is not ignored.

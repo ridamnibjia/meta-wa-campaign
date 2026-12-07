@@ -20,6 +20,8 @@ const api = {
   del:    p       => req(p, { method: 'DELETE' }),
   patch:  (p, d)  => req(p, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(d || {}) }),
   upload: (p, fd) => req(p, { method: 'POST', body: fd }),
+  // A GET the page makes by itself: the server checks the session but does not count it as use, so a forgotten tab still signs out.
+  poll:   p       => req(p, { headers: { 'X-Background': '1' } }),
 };
 
 // Pure slot logic, fenced so test.js can run it as plain JS.
@@ -351,8 +353,8 @@ function App() {
     () => (editVer.current > ackVer.current && slotCount ? saveParams(editVer.current, params) : Promise.resolve({ ok: true })),
     [slotCount, params, saveParams]);
 
-  const loadTemplates = useCallback(async (preferName, preferLang) => {
-    const r = await api.get('/api/templates').catch(() => ({ error: 'Network error' }));
+  const loadTemplates = useCallback(async (preferName, preferLang, background = false) => {
+    const r = await (background ? api.poll : api.get)('/api/templates').catch(() => ({ error: 'Network error' }));
     if (r.error) { setTmplErr(r.error); return; }
     setTmplErr(null);
     setTemplates(r.templates);
@@ -379,8 +381,8 @@ function App() {
   useEffect(() => { reloadTmpl.current = loadTemplates; }, [loadTemplates]);
 
   const [tmplEvents, setTmplEvents] = useState({ events: [], unseen: 0, manageUrl: null, appealSteps: null });
-  const loadTmplEvents = useCallback(async () => {
-    const r = await api.get('/api/template-events').catch(() => null);
+  const loadTmplEvents = useCallback(async (background = false) => {
+    const r = await (background ? api.poll : api.get)('/api/template-events').catch(() => null);
     if (r && Array.isArray(r.events)) setTmplEvents(r);
   }, []);
   const dismissTmplEvents = useCallback(async ids => {
@@ -404,8 +406,8 @@ function App() {
     sock.on('state', s  => setSS(s));
     sock.on('log',   e  => setLogs(p => [...p.slice(-400), e]));
     sock.on('logs',  ls => setLogs(ls.slice(-400)));
-    sock.on('templates', () => reloadTmpl.current());
-    sock.on('template-events', () => reloadTmplEvt.current());
+    sock.on('templates', () => reloadTmpl.current(undefined, undefined, true));
+    sock.on('template-events', () => reloadTmplEvt.current(true));
     sock.on('inbox', s => { setThreads(s.threads || []); });
     return () => sock.disconnect();
   }, [session.authed]);
@@ -449,7 +451,7 @@ function App() {
   // Poll Meta while anything in the list is still under review.
   useEffect(() => {
     if (!session.authed || !templates.some(t => t.status === 'PENDING')) return;
-    const id = setInterval(() => loadTemplates(), 15000);
+    const id = setInterval(() => loadTemplates(undefined, undefined, true), 15000);
     return () => clearInterval(id);
   }, [templates, loadTemplates, session.authed]);
 

@@ -31,12 +31,12 @@ function SettingsView() {
   const [fwdStatus, setFwdStatus] = useState(null);
   // A failed poll must not leave the last good status on screen — a green
   // "forwarding" from ten minutes ago is exactly the wrong thing to keep.
-  const loadFwd = () => api.get('/api/forwarding')
+  const loadFwd = (background = false) => (background ? api.poll : api.get)('/api/forwarding')
     .then(setFwdStatus)
     .catch(e => setFwdStatus({ loadError: e?.message || 'the server did not answer' }));
   useEffect(() => {
     loadFwd();
-    const t = setInterval(loadFwd, 20000);
+    const t = setInterval(() => loadFwd(true), 20000);
     return () => clearInterval(t);
   }, [ss.config?.forwardEnabled, ss.config?.forwardTo]);
 

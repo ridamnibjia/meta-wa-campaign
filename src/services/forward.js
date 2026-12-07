@@ -183,6 +183,8 @@ let stopped = null;            // { error, at }
 // A queue-wide pause set by a late refusal that is about the account or a rate
 // limit (see RATE above). Until it passes, nothing is sent.
 let pausedUntil = 0;
+// Sends in a row Meta did not answer; each pauses the queue longer (1, 2, 4, 8, then 15 minutes), so a dead network is not walked row by row.
+let noAnswer = 0;
 // Audio/sticker forwards whose "From …" header already went: a retry after a
 // STOP sends only the file. In memory — a restart costs one repeated header.
 const headerSent = new Set();
@@ -351,7 +353,11 @@ async function linkInstead({ desc, msg, row, file, head, caption, label, note, w
   const line = `${head}\n\n[${label}: ${filename}, ${sizeText(size)}]${scan}\nDownload (expires ${istDateTime(l.expiresAt)}): `;
   const tail = caption ? `\n\n${caption}` : '';
   const r = await sendText(`${line}${l.url}${tail}`, `${line}${CFG.publicUrl}/f/…${tail}`);
-  if (!r.ok) { dropLink(l.hash); return r; }
+  if (!r.ok) {
+    // No answer: the text may already be in the mirror's chat, so its link stays live and owns the bytes from now on.
+    if (r.code === -2) fetchedHere.delete(desc.id); else dropLink(l.hash);
+    return r;
+  }
   // The link now owns the bytes; the hourly sweep removes them with it (sweepLinks).
   fetchedHere.delete(desc.id);
   log('info', `Forwarding: message ${msg.wamid} went as a download link, expiring ${istDateTime(l.expiresAt)} — ${why}`);
@@ -430,7 +436,8 @@ async function forwardMediaNow(m, msg, head, lastTry) {
     return sendToMirror({ type, [type]: { id: up.mediaId } }, { type, body: recordBody });
   };
   const r = await send();
-  if (!r.ok && !r.stop && lastTry) return note(`WhatsApp refused to send the file (${r.error})`);
+  // Not on no answer: the file may have arrived, and a note saying it was refused would be false.
+  if (!r.ok && !r.stop && r.code !== -2 && lastTry) return note(`WhatsApp refused to send the file (${r.error})`);
   return r;
 }
 
@@ -618,6 +625,7 @@ async function work() {
           + `${MAX_ATTEMPTS} tries. Open the dashboard inbox to read it.`);
       } finally { sendTag = null; }
       if (n.ok) {
+        noAnswer = 0;
         if (!pausedUntil) stopped = null;
         if (!recordSent(row.wamid, { ...n, note: `Sent as a notice after ${MAX_ATTEMPTS} failed tries` })) return;
         log('warn', `Forwarding: a message from ${who} would not go after ${MAX_ATTEMPTS} tries — sent a notice instead`);
@@ -630,6 +638,7 @@ async function work() {
         return;
       }
       chargeAttempt.run(`Notice failed — ${n.error}`, Date.now(), row.wamid);
+      if (n.code === -2) return pauseNoAnswer(n.error);
       continue;
     }
 
@@ -647,6 +656,7 @@ async function work() {
     finally { sendTag = null; }
 
     if (r.ok) {
+      noAnswer = 0;
       if (!pausedUntil) stopped = null;
       if (!recordSent(row.wamid, r)) return;
       if (r.note) log('warn', `Forwarding: ${r.note}`);
@@ -668,8 +678,17 @@ async function work() {
       continue;
     }
     chargeAttempt.run(r.error, Date.now(), row.wamid);
+    if (r.code === -2) return pauseNoAnswer(r.error);
     log('warn', `Forwarding: try ${row.attempts + 1} of ${MAX_ATTEMPTS} failed — ${r.error}. Trying again later; the rest of the queue goes on.`);
   }
+}
+
+// No answer is about the line to Meta, not the message: the pass ends, so the rows behind it are not each sent into the same silence.
+function pauseNoAnswer(error) {
+  noAnswer++;
+  pausedUntil = Date.now() + Math.min(15, 2 ** (noAnswer - 1)) * 60 * 1000;
+  stopped = { error: `${error} — forwarding paused until ${istDateTime(pausedUntil)}`, at: Date.now() };
+  log('warn', `Forwarding: ${stopped.error}`);
 }
 
 // ── A forward Meta accepted and then refused ───────────────────────────────────
@@ -718,6 +737,7 @@ function settingsChanged() {
   refusedWindow = null;
   stopped = null;
   pausedUntil = 0;
+  noAnswer = 0;
   reminderError = null;
   return kick();
 }
