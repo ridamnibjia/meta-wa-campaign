@@ -9046,6 +9046,28 @@ console.log('\nforwarding hardening — download links, the service-message coun
     } finally { g.restore(); off(); }
   });
 
+  // ── B11: an inbox send refused before its own bookkeeping ran ───────────────
+  testAsync('an inbox reply Meta refuses before it is recorded is stored as refused and reported — not "sent" forever', async () => {
+    const MARCO = '919000000023';
+    const now = Date.now();
+    db.prepare('INSERT OR REPLACE INTO threads (wa_id, name, unread, last_inbound_at, last_at) VALUES (?, ?, 0, ?, ?)').run(MARCO, 'Marco', now, now);
+    let wamid;
+    const g = graph({ afterAccept: id => {
+      wamid = id;
+      applyStatus({ id, status: 'failed', timestamp: tsOf(Date.now()), recipient_id: MARCO,
+        errors: [{ code: 131000, title: 'Something went wrong' }] });
+    } });
+    try {
+      const r = await sendReply(MARCO, 'it is in stock');
+      const row = db.prepare('SELECT status, error_code FROM messages WHERE wamid = ?').get(wamid);
+      assert.equal(row.status, 'failed', 'the held refusal is claimed by the reply\'s own bookkeeping');
+      assert.equal(row.error_code, 131000);
+      assert.equal(r.ok, false, 'the operator must learn the reply never arrived, and keep the text they typed');
+      assert.match(r.error, /refused/i);
+      assert.ok(!inboxThread(MARCO).messages.some(m => m.id === wamid), 'and the transcript does not show words the customer never got');
+    } finally { g.restore(); }
+  });
+
 }
 
 console.log('\nclamav scanning');

@@ -445,7 +445,7 @@ function runTemplate(runId) {
 // INTENDED — and the one thing the old History could not say was what went out.
 const insertOut = db.prepare(`
   INSERT OR IGNORE INTO messages (wamid, wa_id, dir, type, body, at, status, run_id, asset_id)
-  VALUES (?, ?, 'out', ?, ?, ?, 'accepted', ?, ?)
+  VALUES (?, ?, 'out', ?, ?, ?, ?, ?, ?)
 `);
 
 // last_inbound_at is untouched: an outbound message does not open the customer
@@ -465,10 +465,10 @@ const upsertOutThread = db.prepare(`
 // campaign decision, and this module does not import the loop. Claimed after
 // the COMMIT, so the row the held status is about already exists.
 function recordOutbound({ wamid, waId, name, type = 'template', body = null, at = Date.now(), runId = null,
-                          assetId = null }) {
+                          assetId = null, status = 'accepted' }) {
   db.exec('BEGIN');
   try {
-    insertOut.run(wamid, waId, type, body, at, runId, assetId ?? null);
+    insertOut.run(wamid, waId, type, body, at, status, runId, assetId ?? null);
     upsertOutThread.run(waId, name || waId, at);
     db.exec('COMMIT');
   } catch (e) {
