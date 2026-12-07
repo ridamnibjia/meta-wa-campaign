@@ -6905,6 +6905,45 @@ testAsync('business_capability_update and the new quality-webhook field are read
   } finally { global.fetch = saved.fetch; CFG.wabaId = saved.waba; }
 });
 
+console.log('\nB9 — clamd answering mid-stream');
+
+testAsync('B9: clamd refusing a large file mid-stream reads as oversize, not as the scanner being down', async () => {
+  const net = require('node:net');
+  const { scanBuffer } = require('./src/lib/clamav');
+  const { CLAMAV } = require('./src/config');
+  let pingAnswers = true;
+  // Like real clamd: past StreamMaxLength it answers at once and hangs up while the client is still writing.
+  const srv = net.createServer(sock => {
+    let got = 0, answered = false, head = '';
+    sock.on('error', () => {});
+    sock.on('data', d => {
+      head += head.length < 16 ? d.toString('latin1', 0, 16) : '';
+      if (head.startsWith('zPING')) { if (pingAnswers) sock.end('PONG\0'); else sock.destroy(); return; }
+      got += d.length;
+      if (!answered && got > 256 * 1024) {
+        answered = true;
+        sock.write('INSTREAM size limit exceeded. ERROR\0', () => sock.destroy());
+      }
+    });
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const saved = CLAMAV.address;
+  CLAMAV.address = `127.0.0.1:${srv.address().port}`;
+  try {
+    for (let i = 0; i < 5; i++) {
+      const r = await scanBuffer(Buffer.alloc(30 * 1024 * 1024, 7));
+      assert.equal(r.status, 'oversize',
+        `a 30 MB video must be "too big to scan", not "scanner down" — got ${r.status}: ${r.signature}`);
+    }
+    pingAnswers = false;
+    const down = await scanBuffer(Buffer.alloc(30 * 1024 * 1024, 7));
+    assert.ok(down.status === 'error' || down.status === 'oversize' && /size limit/.test(down.signature),
+      `a clamd that hangs up and then will not answer PING is down, unless it said "size limit" first — got ${down.status}`);
+    const small = await scanBuffer(Buffer.alloc(1024, 7));
+    assert.notEqual(small.status, 'oversize', 'a small file is never called oversize because the daemon hung up');
+  } finally { CLAMAV.address = saved; await new Promise(r => srv.close(r)); }
+});
+
 console.log('\nsecurity headers');
 testAsync('the SPA shell and an API response both carry the baseline hardening headers', async () => {
   const s = http.createServer(app);

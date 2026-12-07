@@ -14,7 +14,6 @@
 // (`n`) exists too; `z` is used here because it does not care what is in the
 // data it is framing.
 const net = require('node:net');
-const { Readable } = require('node:stream');
 const { CLAMAV } = require('../config');
 
 // The EICAR test string: not malware, but every scanner on earth is required to
@@ -64,6 +63,26 @@ function* frames(buf) {
   yield Buffer.alloc(4);   // uint32be 0 — end of stream
 }
 
+// Resolves on 'drain', or on 'close' when the peer hangs up first, and leaves no listener behind.
+// clamd's liveness check on a fresh connection: true only on PONG, never throws.
+function ping(addr = CLAMAV.address) {
+  return new Promise(resolve => {
+    const sock = net.connect(connectOptions(addr));
+    let reply = '';
+    const end = ok => { sock.destroy(); resolve(ok); };
+    sock.setTimeout(Math.min(CLAMAV.timeoutMs, 5000), () => end(false));
+    sock.on('connect', () => sock.write('zPING\0'));
+    sock.on('data', d => { reply += d.toString(); if (/PONG/.test(reply)) end(true); });
+    sock.on('error', () => end(false));
+    sock.on('close', () => end(/PONG/.test(reply)));
+  });
+}
+
+const drainedOrGone = sock => new Promise(r => {
+  const fin = () => { sock.off('drain', fin); sock.off('close', fin); r(); };
+  sock.on('drain', fin); sock.on('close', fin);
+});
+
 // Never throws and never rejects. Every caller is a save path that has to turn
 // the outcome into a database row and a sentence for an operator, and an
 // exception here would be indistinguishable at the catch site from a clean
@@ -72,33 +91,43 @@ function scanBuffer(buf) {
   if (!scannerConfigured()) return Promise.resolve({ status: 'skipped', signature: null });
 
   return new Promise(resolve => {
-    let settled = false;
-    const done = r => { if (!settled) { settled = true; sock.destroy(); resolve(r); } };
+    let settled = false, wrote = 0;
+    const done = r => { if (!settled) { settled = true; sock.destroy(); Promise.resolve(r).then(resolve); } };
+    // Node destroys the socket on a write error before clamd's answer can be read, so a hang-up part-way
+    // through an accepted stream is asked about: a clamd that still answers PING refused the file's size (B9).
+    const hungUp = why => (wrote > 0 && buf.length > 65536 ? ping().then(alive => (alive
+      ? { status: 'oversize', signature: 'clamd stopped reading part-way and answers PING — the file is past its StreamMaxLength' }
+      : { status: 'error', signature: why })) : { status: 'error', signature: why });
 
     const sock = net.connect(connectOptions(CLAMAV.address));
     sock.setTimeout(CLAMAV.timeoutMs);
 
     let reply = '';
-    // pipe, not a write loop. sock.write() does not block — it returns false
-    // once the kernel buffer is full and queues the rest in userland. A loop
-    // that ignores that return value runs to completion in microseconds and
-    // leaves the whole file sitting in the socket's write queue, so scanning
-    // one 100 MB document cost 100 MB for the buffer plus 100 MB for its copy.
-    // Piping a generator gives us clamd's own backpressure for free and holds
-    // the framing to one chunk at a time.
-    //
-    // end: false — half-closing the socket here would be legal, but clamd's
-    // answer comes back on the same connection and `done` owns the teardown.
-    sock.on('connect', () => Readable.from(frames(buf)).pipe(sock, { end: false }));
+    // One frame, then a turn of the event loop: clamd answers mid-stream past StreamMaxLength and hangs up,
+    // and a pipe queues every frame at once, so the EPIPE beat the answer and "too big" read as "down" (B9).
+    sock.on('connect', async () => {
+      for (const frame of frames(buf)) {
+        if (settled || sock.destroyed) return;
+        wrote += frame.length;
+        if (!sock.write(frame)) await drainedOrGone(sock);
+        await new Promise(r => setImmediate(r));
+      }
+    });
 
-    sock.on('data',  d => { reply += d.toString(); });
+    sock.on('data',  d => {
+      reply += d.toString();
+      if (reply.includes('\0')) done(parseReply(reply));
+    });
+    // A write error after an answer is clamd closing on us; with no answer it closed mid-file or never listened.
+    sock.on('error', e => done(reply ? parseReply(reply)
+      : /EPIPE|ECONNRESET/.test(e.code || '') ? hungUp(`clamd closed the connection mid-file at ${CLAMAV.address}: ${e.message}`)
+      : { status: 'error', signature: `clamd unreachable at ${CLAMAV.address}: ${e.message}` }));
     // Both, because a daemon that answers and hangs up may fire either first
     // and `done` is idempotent. A close with nothing received parses as the
     // error it is.
     sock.on('end',   () => done(parseReply(reply)));
     sock.on('close', () => done(parseReply(reply)));
     sock.on('timeout', () => done({ status: 'error', signature: `clamd timed out after ${CLAMAV.timeoutMs}ms` }));
-    sock.on('error', e => done({ status: 'error', signature: `clamd unreachable at ${CLAMAV.address}: ${e.message}` }));
   });
 }
 
