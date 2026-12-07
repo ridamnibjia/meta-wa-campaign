@@ -12,6 +12,8 @@ const META_ERRORS = {
   // report told the operator to look -1 up in Meta's error reference, which does
   // not mention it and never will.
   '-1':   ['Could not reach Meta from this server',   'A network problem on the machine running this server — DNS, TLS, no outbound access, or credentials that are not set. Nothing is wrong with the contact, and a running campaign retries the send on its own.'],
+  // Ours too: the request may have reached Meta, so it is never blindly re-sent.
+  '-2':   ['No answer from Meta — it may have sent this one', 'The request timed out or the connection dropped after it went out, so Meta may already have delivered it. The campaign waits 30 minutes for Meta\'s delivery report and tries again only if none arrives. If this keeps happening, check this server\'s connection to graph.facebook.com.'],
   4:      ['App hit its hourly API call limit',        'The loop backs off on its own. If it repeats, raise "Delay between sends".'],
   10:     ['Permission denied for this action',        'The token is missing whatsapp_business_messaging or whatsapp_business_management. Regenerate it with both.'],
   33:     ['Phone Number ID not found',                'PHONE_NUMBER_ID is wrong, or the token belongs to a different app. Recheck WhatsApp → API Setup.'],
@@ -139,7 +141,8 @@ const SKIP_DISPOSITIONS = ['retry', 'permanent', 'fix', 'unclassified'];
 //          pacing limit — both lift on their own, on a scale of hours. 131048
 //          is also SENDER_LEVEL (below): it parks the whole loop, not one row.
 //   131057 is Meta's own maintenance mode.
-const RETRY = new Set([-1, 4, 80007, 130429, 131000, 131016, 131048, 131049, 131056, 131057]);
+//   -2     is ours: no answer after the request may have arrived; its rungs are the confirmation wait.
+const RETRY = new Set([-2, -1, 4, 80007, 130429, 131000, 131016, 131048, 131049, 131056, 131057]);
 
 // About the NUMBER — or, for 131050, about the person's own choice. No amount of
 // retrying changes the answer, and campaign.js:suppressIfPermanent has already
@@ -289,12 +292,16 @@ const retryCountsOf = (counts = DEFAULT_RETRY_COUNTS) => ({
 // campaignLoop) — so they are how long the whole run waits, not just one row.
 const SENDER_LADDER_MS = Object.freeze([4, 12, 24].map(h => h * HOUR_MS));
 
+// How long a send with no answer waits for Meta's status webhook before it is tried again.
+const CONFIRM_WAIT_MS = 30 * 60 * 1000;
+
 // One place answers "how long until this code's next go" for BOTH entrances —
 // the send response and the failure webhook — so they cannot walk two ladders.
 function backoffFor(code, counts) {
   const c = retryCountsOf(counts);
   const n = Number(code);
   if (n === 131048) return SENDER_LADDER_MS;
+  if (n === -2)     return Array(c.retriesDefault).fill(CONFIRM_WAIT_MS);
   if (n === 131049) return Array(c.retries131049).fill(CAP_STEP_MS);
   return Array(c.retriesDefault).fill(RETRY_STEP_MS);
 }
@@ -368,6 +375,7 @@ function retryPosition(row, counts) {
 // reason somebody is queued; these are the codes that actually queue people.
 // Anything else falls back to the title, then to the bare code.
 const RETRY_REASON = {
+  '-2':   'no answer from Meta — waiting for its delivery report',
   '-1':   'a network problem on this server',
   4:      'the app\'s hourly API limit',
   80007:  'Meta\'s rate limit for this account',
@@ -430,7 +438,28 @@ function lastTryIfRefused(row, defer = t => t, counts) {
   return at;
 }
 
-module.exports = { META_ERRORS, explainError, skipDisposition, SKIP_DISPOSITIONS, haltsCampaign,
+// ── Did a failed request ever reach Meta? ──────────────────────────────────────
+// Only these prove it did not, so only these may be re-sent at once; ECONNRESET and a timeout cannot say.
+const NEVER_SENT = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH',
+                            'UND_ERR_CONNECT_TIMEOUT', 'EPROTO', 'DEPTH_ZERO_SELF_SIGNED_CERT',
+                            'SELF_SIGNED_CERT_IN_CHAIN', 'CERT_HAS_EXPIRED', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE']);
+function requestNeverSent(err) {
+  if (err?.beforeSend) return true;
+  const c = err?.cause;
+  const code = String(c?.code ?? c?.errors?.[0]?.code ?? err?.code ?? '');
+  return NEVER_SENT.has(code) || /^ERR_(TLS|SSL)_/.test(code);
+}
+
+// Retry-After as delay-seconds or an HTTP-date; null when absent or unreadable.
+function retryAfterMs(header, now = Date.now()) {
+  const raw = String(header ?? '').trim();
+  if (!raw) return null;
+  if (/^\d+$/.test(raw)) return Number(raw) * 1000;
+  const at = Date.parse(raw);
+  return Number.isFinite(at) ? Math.max(0, at - now) : null;
+}
+
+module.exports = { META_ERRORS, explainError, requestNeverSent, retryAfterMs, CONFIRM_WAIT_MS, skipDisposition, SKIP_DISPOSITIONS, haltsCampaign,
                    SENDER_LEVEL, isSenderLevel, disableReasonFor,
                    RETRY_BACKOFF_MS, RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition,
                    maxRetriesTotal, retryCountsOf, validRetryCount, parseRetryCount, DEFAULT_RETRY_COUNTS, RETRY_COUNT_MAX,

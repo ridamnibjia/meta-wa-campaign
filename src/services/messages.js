@@ -50,6 +50,62 @@ function claimHeld(wamid) {
   return failure;
 }
 
+// A SAVEPOINT nests where BEGIN cannot, so a caller already inside a transaction can still call this.
+let txDepth = 0;
+function tx(fn) {
+  const name = `sp${++txDepth}`;
+  db.exec(`SAVEPOINT ${name}`);
+  try { const r = fn(); db.exec(`RELEASE ${name}`); return r; }
+  catch (e) { db.exec(`ROLLBACK TO ${name}`); db.exec(`RELEASE ${name}`); throw e; }
+  finally { txDepth--; }
+}
+
+// ── A send nobody heard back from ──────────────────────────────────────────────
+// Every campaign send carries run:<run>:<seq>:<attempt> as biz_opaque_callback_data, and Meta echoes it on each status.
+const callbackTag = (runId, seq, attempt) => `run:${runId}:${seq}:${attempt}`;
+const parseTag = t => { const m = /^run:(\d+):(\d+):(\d+)$/.exec(String(t ?? '')); return m ? { runId: +m[1], seq: +m[2], attempt: +m[3] } : null; };
+
+const unknownRowQ = db.prepare(`
+  SELECT r.phone, r.name, r.attempted_at, c.template_body, c.param_values, c.header_asset
+    FROM run_recipients r JOIN campaign_runs c ON c.id = r.run_id
+   WHERE r.run_id = ? AND r.seq = ? AND r.wamid IS NULL AND r.error_code IS -2`);
+// The retry markRetry/markStoppedTry counted for this attempt never happened, so it is handed back.
+const settleUnknownQ = db.prepare(`
+  UPDATE run_recipients
+     SET wamid = ?, skipped_reason = NULL, error_code = NULL, retry_after = NULL,
+         attempts = CASE WHEN skipped_reason IN ('retry', 'stopped') AND attempts > 0 THEN attempts - 1 ELSE attempts END
+   WHERE run_id = ? AND seq = ? AND wamid IS NULL AND error_code IS -2`);
+
+// Only a row parked as "no answer" (-2) is settled; a row still in flight is not, so its status is held until the park.
+function settleUnknownSend(status) {
+  const tag = parseTag(status.biz_opaque_callback_data);
+  if (!tag) return false;
+  const r = unknownRowQ.get(tag.runId, tag.seq);
+  if (!r) return false;
+  const { paramsFor, renderBody } = require('./templates');   // lazily: templates → status → messages
+  let set = null;
+  try { set = JSON.parse(r.param_values || 'null'); } catch { /* rendered without values below */ }
+  const body = renderBody(r.template_body, paramsFor(set?.body, { name: r.name, dialStr: r.phone })) ?? null;
+  const at = r.attempted_at ?? Date.now();
+  tx(() => {
+    insertOut.run(status.id, r.phone, 'template', body, at, tag.runId, r.header_asset ?? null);
+    upsertOutThread.run(r.phone, r.name || r.phone, at);
+    settleUnknownQ.run(status.id, tag.runId, tag.seq);
+  });
+  log('info', `+${r.phone} — Meta's delivery report shows the unanswered send went out (try ${tag.attempt}); not sending again.`);
+  return true;
+}
+
+// Called right after the loop parks a row as -2: a status that beat the timeout is waiting in `held`.
+function claimHeldFor(runId, seq) {
+  let failure = null;
+  for (const [wamid, list] of [...held]) {
+    const t = list.map(s => parseTag(s.biz_opaque_callback_data)).find(Boolean);
+    if (t && t.runId === runId && t.seq === seq) failure = claimHeld(wamid) || failure;
+  }
+  return failure;
+}
+
 // Meta redelivers statuses and does not promise order, so a `delivered` can land
 // after its own `read`. Ranking them means a message only ever moves forward.
 // A `read` with no preceding `delivered` still counts as delivered — you cannot
@@ -111,7 +167,10 @@ function applyStatus(status) {
   const id = status.id;
   const st = status.status;
   const row = exists.get(id);
-  if (!row) return onUnknownStatus(status);
+  if (!row) {
+    if (!settleUnknownSend(status)) return onUnknownStatus(status);
+    return claimHeld(id) || applyStatus(status);
+  }
 
   // Meta's own clock, not ours — the same idiom the inbound path uses. The
   // server clock dated a Diagnostics replay's every delivery and failure to
@@ -1335,6 +1394,7 @@ module.exports = {
   applyStatus, STATUS_RANK, countsForRun, listRuns, runDetail,
   recordEnvelope, markEnvelopeProcessed, unprocessedWebhookCount,
   startRun, restampRun, runTemplate, runParams, setRunParams, filesForRun, recordOutbound,
+  callbackTag, claimHeldFor, tx,
   buildRun, nextPending, recordRecipientSent, recordRecipientSkipped,
   recordRecipientRetry, recordRecipientStopped, requeueFailedRecipient, recipientFor, runExists,
   discardUnstartedRun, runWalked, closeOutRun, runStopped,

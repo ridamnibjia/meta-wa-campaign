@@ -51,7 +51,8 @@ const CFG = {
 // undici's own ~5-minute timers, so one wedged connection held the single send
 // loop — and Stop — for minutes per contact. JSON calls are small and get 30s;
 // byte transfers (a 100 MB header upload, an inbound download) get 5 minutes.
-const TIMEOUTS = { graphMs: 30_000, transferMs: 300_000 };
+// A campaign send gets 60s: cut off early, an accept Meta was still writing becomes an outcome nobody knows.
+const TIMEOUTS = { graphMs: 30_000, sendMs: 60_000, transferMs: 300_000 };
 
 // `Number(x) || fallback` cannot express zero, and zero is a legitimate setting
 // twice over: PRICE_UTILITY=0 (utility inside the service window is genuinely

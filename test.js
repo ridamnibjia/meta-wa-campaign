@@ -10149,14 +10149,13 @@ console.log('\na Reset that lands mid-send');
     });
   });
 
-  // A thrown fetch (DNS, TLS, no network) is a moment, not three hours: it goes
-  // through the same in-loop backoff a rate limit gets, and only lands on the
-  // ladder after RATE_LIMIT_RETRIES straight misses.
+  // A fetch that provably never left (DNS here) is a moment, not three hours: it goes through
+  // the in-loop backoff, and only lands on the ladder after RATE_LIMIT_RETRIES straight misses.
   testAsync('a thrown fetch is transient — in-loop backoff first, the ladder only after', async () => {
     const saved = { token: CFGr.accessToken, phone: CFGr.phoneNumberId, fetch: global.fetch,
                     header: S.config.headerAssetId };
     CFGr.accessToken = 't'; CFGr.phoneNumberId = 'p'; S.config.headerAssetId = null;
-    global.fetch = async () => { throw new Error('ECONNRESET'); };
+    global.fetch = async () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } }); };
     try {
       const r = await M.sendTemplate({ name: 'X', dialStr: '919300000901' });
       assert.equal(r.ok, false);
@@ -10179,20 +10178,20 @@ console.log('\na Reset that lands mid-send');
     o.signal?.addEventListener('abort', () => rej(o.signal.reason)));
   const orHang = (p, ms = 1000) => Promise.race([p, new Promise(r => setTimeout(() => r('still waiting'), ms))]);
 
-  testAsync('a campaign send that never answers times out into the transient path', async () => {
+  testAsync('a campaign send that never answers times out into the unknown path', async () => {
     const { TIMEOUTS } = require('./src/config');
-    const saved = { fetch: global.fetch, graphMs: TIMEOUTS.graphMs, header: S.config.headerAssetId };
-    TIMEOUTS.graphMs = 20; S.config.headerAssetId = null;
+    const saved = { fetch: global.fetch, sendMs: TIMEOUTS.sendMs, header: S.config.headerAssetId };
+    TIMEOUTS.sendMs = 20; S.config.headerAssetId = null;
     global.fetch = hungFetch;
     try {
       const t0 = Date.now();
       const r = await orHang(M.sendTemplate({ name: 'X', dialStr: '919300000905' }));
       assert.notEqual(r, 'still waiting', 'the send must carry a timeout — without one a wedged socket holds the whole loop');
-      assert.equal(r.errorCode, -1, 'an abort is a network failure like any other…');
-      assert.equal(r.transient, true, '…so the loop backs off and retries this contact in seconds, not on the ladder');
-      assert.ok(Date.now() - t0 < 500, 'and it is the Graph timeout that ended it, not a five-minute one');
+      assert.equal(r.errorCode, -2, 'an abort after the request went out is an outcome nobody knows…');
+      assert.equal(r.unknown, true, '…so the loop parks it for Meta\'s delivery report instead of re-sending in seconds');
+      assert.ok(Date.now() - t0 < 500, 'and it is the send timeout that ended it, not a five-minute one');
     } finally {
-      global.fetch = saved.fetch; TIMEOUTS.graphMs = saved.graphMs; S.config.headerAssetId = saved.header;
+      global.fetch = saved.fetch; TIMEOUTS.sendMs = saved.sendMs; S.config.headerAssetId = saved.header;
     }
   });
 
@@ -10850,6 +10849,164 @@ console.log('\nsend pipeline — params, ambiguous sends, account faults, test s
     assert.equal(f.paramsEditable({ phase: 'running' }), false);
     assert.equal(f.paramsEditable({ phase: 'paused', pauseReason: M.USER_PAUSE }), true);
     assert.equal(f.paramsEditable({ phase: 'idle' }), true);
+  });
+
+  // ── A2: a send whose outcome nobody knows is parked, never re-sent at once ────
+  const statusEnvelope = status => ({ object: 'whatsapp_business_account',
+    entry: [{ changes: [{ field: 'messages', value: { statuses: [status] } }] }] });
+  const ingestS = require('./src/services/ingest');
+  // Hangs until its own timeout fires: Meta may have accepted it, the answer never came back.
+  const acceptedThenSilent = (u, o = {}) => new Promise((_, rej) =>
+    o.signal?.addEventListener('abort', () => rej(o.signal.reason)));
+  const netErr = code => Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error(code), { code }) });
+
+  test('only an error that proves the request never left counts as never sent', () => {
+    for (const code of ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT', 'ERR_TLS_CERT_ALTNAME_INVALID', 'CERT_HAS_EXPIRED']) {
+      assert.equal(M.requestNeverSent(netErr(code)), true, `${code} fails before a byte of the request reaches Meta`);
+    }
+    const agg = Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new AggregateError([Object.assign(new Error('x'), { code: 'ECONNREFUSED' })]), {}) });
+    assert.equal(M.requestNeverSent(agg), true, 'happy-eyeballs wraps the refusals in an AggregateError');
+    assert.equal(M.requestNeverSent(netErr('ECONNRESET')), false, 'a reset can land after Meta read the request');
+    assert.equal(M.requestNeverSent(new DOMException('timed out', 'TimeoutError')), false, 'a timeout says nothing about whether Meta sent it');
+    assert.equal(M.requestNeverSent(new Error('ECONNRESET')), false, 'no code is no proof');
+    assert.equal(M.requestNeverSent(Object.assign(new Error('upload'), { beforeSend: true })), true);
+  });
+
+  test('Retry-After is read as seconds or as an HTTP-date', () => {
+    const now = Date.UTC(2026, 11, 7, 10, 0, 0);
+    assert.equal(M.retryAfterMs('120', now), 120000);
+    assert.equal(M.retryAfterMs(new Date(now + 90000).toUTCString(), now), 90000,
+      'parseInt of an HTTP-date is NaN, and sleepUntil(NaN) does not sleep at all');
+    assert.equal(M.retryAfterMs(new Date(now - 5000).toUTCString(), now), 0);
+    assert.equal(M.retryAfterMs('soon', now), null);
+    assert.equal(M.retryAfterMs(undefined, now), null);
+  });
+
+  test('a campaign send waits 60 s for Meta, other Graph calls keep 30 s', () => {
+    assert.equal(timeoutsS.sendMs, 60_000, 'a slow accept that is cut off at 30 s becomes an outcome nobody knows');
+    assert.equal(timeoutsS.graphMs, 30_000);
+  });
+
+  testAsync('sendTemplate tells "never left" from "nobody knows", and tags every campaign send', async () => {
+    const saved = { fetch: global.fetch, sendMs: timeoutsS.sendMs, header: M.S.config.headerAssetId };
+    M.S.config.headerAssetId = null;
+    const c = { name: 'Asha', dialStr: '919000044201' };
+    try {
+      global.fetch = async () => { throw netErr('ENOTFOUND'); };
+      let r = await M.sendTemplate(c);
+      assert.equal(r.transient, true, 'DNS failed, nothing reached Meta: retrying in seconds is safe');
+      assert.equal(r.errorCode, -1);
+      for (const [why, stub] of [
+        ['a reset after the request went out', async () => { throw netErr('ECONNRESET'); }],
+        ['a timeout', acceptedThenSilent],
+        ['a 200 whose body is not JSON', async () => ({ ok: true, headers: new Map(), json: async () => { throw new SyntaxError('Unexpected token <'); } })],
+        ['a 200 with no message id', async () => ({ ok: true, headers: new Map(), json: async () => ({}) })],
+      ]) {
+        global.fetch = stub; timeoutsS.sendMs = 20;
+        r = await M.sendTemplate(c);
+        assert.equal(r.unknown, true, `${why}: Meta may have sent it`);
+        assert.equal(r.errorCode, -2, why);
+        assert.ok(!r.transient && !r.rateLimit, `${why} must not take the in-loop re-send`);
+      }
+      let body;
+      global.fetch = async (u, o) => { body = JSON.parse(o.body); return graphOk('wamid.tag.1'); };
+      await M.sendTemplate(c, { tag: 'run:7:3:2' });
+      assert.equal(body.biz_opaque_callback_data, 'run:7:3:2', 'the status webhook echoes this back, which is what lets an unanswered send be matched later');
+      await M.sendTemplate(c);
+      assert.equal('biz_opaque_callback_data' in body, false, 'a test send has no queue row to match');
+    } finally {
+      global.fetch = saved.fetch; timeoutsS.sendMs = saved.sendMs; M.S.config.headerAssetId = saved.header;
+    }
+  });
+
+  testAsync('a send that times out after Meta accepted it goes out ONCE until the confirm window passes', async () => {
+    const bodies = [];
+    const savedMs = timeoutsS.sendMs;
+    timeoutsS.sendMs = 30;
+    try {
+      await withLoop(async (u, o) => {
+        bodies.push(JSON.parse(o.body));
+        return bodies.length === 1 ? acceptedThenSilent(u, o) : graphOk('wamid.second.1');
+      }, async h => {
+        const run = h.stage([{ dialStr: '919000044211', name: 'Rahul' }], 'unknown-once');
+        h.start();
+        assert.ok(await h.until(() => h.row(run, '919000044211').error_code === -2), 'parked as "no answer"');
+        await new Promise(r => setTimeout(r, 300));
+        const row = h.row(run, '919000044211');
+        assert.equal(bodies.length, 1, 'no inline re-send: a timeout is not proof Meta did not deliver it');
+        assert.equal(row.skipped_reason, 'retry');
+        assert.ok(Math.abs(row.retry_after - Date.now() - M.CONFIRM_WAIT_MS) < 5000, 'parked for the confirm window');
+        assert.equal(bodies[0].biz_opaque_callback_data, `run:${run}:0:1`);
+        // A11 too: the loop sleeps toward a 30-minute deadline and must wake when an earlier one appears.
+        h.M.db.prepare('UPDATE run_recipients SET retry_after = ? WHERE run_id = ?').run(Date.now() - 1, run);
+        assert.ok(await h.until(() => bodies.length === 2, 4000), 'with no delivery report the window passes and it is tried again');
+        assert.equal(bodies[1].biz_opaque_callback_data, `run:${run}:0:2`, 'the second try is tagged as the second');
+        assert.ok(await h.until(() => h.row(run, '919000044211').wamid === 'wamid.second.1'));
+      });
+    } finally { timeoutsS.sendMs = savedMs; }
+  });
+
+  testAsync('a late status webhook settles the unanswered send — stamped, recorded, never re-sent', async () => {
+    let sends = 0;
+    const savedMs = timeoutsS.sendMs;
+    timeoutsS.sendMs = 30;
+    try {
+      await withLoop(async (u, o) => { sends++; return acceptedThenSilent(u, o); }, async h => {
+        const run = h.stage([{ dialStr: '919000044221', name: 'Marco' }], 'unknown-late');
+        h.start();
+        assert.ok(await h.until(() => h.row(run, '919000044221').error_code === -2));
+        ingestS.processEnvelope(statusEnvelope({ id: 'wamid.late.1', status: 'delivered', timestamp: String(Math.floor(Date.now() / 1000)),
+          recipient_id: '919000044221', biz_opaque_callback_data: `run:${run}:0:1` }));
+        const row = h.row(run, '919000044221');
+        assert.equal(row.wamid, 'wamid.late.1', 'the queue learns the send went out');
+        assert.equal(row.skipped_reason, null, 'and stops owing this contact a message');
+        const msg = h.M.db.prepare('SELECT run_id, status, wa_id FROM messages WHERE wamid = ?').get('wamid.late.1');
+        assert.deepEqual({ ...msg }, { run_id: run, status: 'delivered', wa_id: '919000044221' }, 'the message row exists, so the funnel and the thread can show it');
+        assert.ok(await h.until(() => h.M.S.phase === 'done', 3000), 'nothing left waiting, so the run finishes now rather than in 30 minutes');
+        assert.equal(sends, 1, 'one message, not two');
+        ingestS.processEnvelope(statusEnvelope({ id: 'wamid.late.1', status: 'delivered', biz_opaque_callback_data: `run:${run}:0:1` }));
+        assert.equal(h.row(run, '919000044221').wamid, 'wamid.late.1', 'a redelivery changes nothing');
+      });
+    } finally { timeoutsS.sendMs = savedMs; }
+  });
+
+  testAsync('a status that beats the timeout is held, then settles the row the moment it is parked', async () => {
+    let sends = 0, run;
+    const savedMs = timeoutsS.sendMs;
+    timeoutsS.sendMs = 30;
+    try {
+      await withLoop(async (u, o) => {
+        sends++;
+        ingestS.processEnvelope(statusEnvelope({ id: 'wamid.early.1', status: 'sent', biz_opaque_callback_data: JSON.parse(o.body).biz_opaque_callback_data }));
+        return acceptedThenSilent(u, o);
+      }, async h => {
+        run = h.stage([{ dialStr: '919000044231', name: 'Sarah' }], 'unknown-early');
+        h.start();
+        assert.ok(await h.until(() => h.row(run, '919000044231').wamid === 'wamid.early.1'),
+          'the held status names its queue row, so the park settles at once');
+        assert.ok(await h.until(() => h.M.S.phase === 'done', 3000));
+        assert.equal(sends, 1);
+      });
+    } finally { timeoutsS.sendMs = savedMs; }
+  });
+
+  testAsync('a network failure the ladder returns gets its in-loop retries again', async () => {
+    let sends = 0;
+    const saved = M.BACKOFF.transientMs;
+    M.BACKOFF.transientMs = 0;
+    try {
+      await withLoop(async () => { sends++; throw netErr('ENOTFOUND'); }, async h => {
+        const run = h.stage([{ dialStr: '919000044241', name: 'Asha' }], 'transient-again');
+        h.start();
+        const first = M.RATE_LIMIT_RETRIES + 1;
+        assert.ok(await h.until(() => h.row(run, '919000044241').skipped_reason === 'retry'));
+        assert.equal(sends, first);
+        h.M.db.prepare('UPDATE run_recipients SET retry_after = ? WHERE run_id = ?').run(Date.now() - 1, run);
+        assert.ok(await h.until(() => sends >= first * 2 && h.row(run, '919000044241').attempts === 2, 4000),
+          'the counter used to survive the ladder, so the returning contact went straight back after one try');
+        assert.equal(sends, first * 2);
+      });
+    } finally { M.BACKOFF.transientMs = saved; }
   });
 }
 

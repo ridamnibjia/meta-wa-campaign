@@ -10,9 +10,9 @@ const { recordOutbound, funnelForRun, startRun, buildRun, nextPending,
         recordRecipientSent, recordRecipientSkipped, recordRecipientRetry, recordRecipientStopped,
         requeueFailedRecipient, recipientFor, runExists, discardUnstartedRun, runStopped,
         nextRetryForRun, progressForRun, senderThrottleUntil, slotFreesAt,
-        finishEstimate, runLabelOf, runParams, setRunParams } = require('./messages');
+        finishEstimate, runLabelOf, runParams, setRunParams, callbackTag, claimHeldFor } = require('./messages');
 const { paramsFor, renderBody } = require('./templates');
-const { explainError, skipDisposition, haltsCampaign, disableReasonFor,
+const { explainError, skipDisposition, haltsCampaign, disableReasonFor, requestNeverSent,
         RETRY_BACKOFF_MS, RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition } = require('../lib/errors');
 const { deferIfQuiet, nextIstMidnight, istDateTime } = require('../lib/schedule');
 const { graphHeaders, fetchAccountInfo } = require('./graph');
@@ -141,7 +141,8 @@ const SKIPPABLE = [131026, 131047, 131049, 131050, 131051];
 
 // ── Meta Cloud API — send one template message ─────────────────────────────────
 // `set` is the run's snapshot for a campaign send; a test send fills from what is on screen now.
-async function sendTemplate(contact, { set = paramSet() } = {}) {
+// `tag` (callbackTag) names the queue row, so a status for a send that never answered can find it.
+async function sendTemplate(contact, { set = paramSet(), tag = null } = {}) {
   if (!CFG.accessToken || !CFG.phoneNumberId) {
     return { ok: false, error: 'Missing credentials', errorCode: -1 };
   }
@@ -154,10 +155,11 @@ async function sendTemplate(contact, { set = paramSet() } = {}) {
   // document — not for a particular document. Resolving the asset here rather
   // than at approval is what lets next month's price list reuse this month's
   // approved template.
+  // beforeSend: a header that could not be attached means the template request itself never went out.
   const attach = async ({ force = false } = {}) => {
     if (!assetId) return null;
-    const h = await headerComponent(assetId, { force });
-    if (!h.ok) throw new Error(h.error);
+    const h = await headerComponent(assetId, { force }).catch(e => ({ ok: false, error: e.message }));
+    if (!h.ok) throw Object.assign(new Error(h.error), { beforeSend: true });
     return h.component;
   };
 
@@ -181,6 +183,7 @@ async function sendTemplate(contact, { set = paramSet() } = {}) {
         language: { code: S.config.templateLanguage },
       },
     };
+    if (tag) body.biz_opaque_callback_data = tag;
     // Meta requires header before body, and rejects an empty parameters array
     // as readily as a missing required one (132000) — so each component is
     // attached only when it actually carries something.
@@ -189,14 +192,11 @@ async function sendTemplate(contact, { set = paramSet() } = {}) {
     if (params.length) components.push({ type: 'body', parameters: params });
     if (components.length) body.template.components = components;
 
-    // A timeout of its own, read per call: the loop is single, and with no
-    // signal a wedged connection held it — and Stop — on undici's five-minute
-    // timers, once per contact. An abort throws into the catch below, which is
-    // already the transient -1 path: back off seconds, retry this contact.
+    // A timeout of its own: with no signal a wedged connection held the loop, and Stop, for minutes per contact.
     const res = await fetch(
       `https://graph.facebook.com/${CFG.apiVersion}/${CFG.phoneNumberId}/${endpoint}`,
       { method: 'POST', headers: graphHeaders(), body: JSON.stringify(body),
-        signal: AbortSignal.timeout(TIMEOUTS.graphMs) }
+        signal: AbortSignal.timeout(TIMEOUTS.sendMs) }
     );
     return { res, data: await res.json() };
   };
@@ -226,6 +226,8 @@ async function sendTemplate(contact, { set = paramSet() } = {}) {
     if (res.ok && data.messages?.[0]?.id) {
       return { ok: true, messageId: data.messages[0].id, params, assetId: header ? assetId : null };
     }
+    // An answer that is neither an id nor Meta's error object says nothing about whether it went out.
+    if (!data?.error) return unknownOutcome(`Meta answered HTTP ${res.status ?? '?'} with no message id`);
     const err     = data.error || {};
     const code    = err.code        || 0;
     const subcode = err.error_subcode || 0;
@@ -252,17 +254,21 @@ async function sendTemplate(contact, { set = paramSet() } = {}) {
     }
     return { ok: false, error: msg, errorCode: code, hint };
   } catch (e) {
-    // fetch itself threw — DNS, TLS, or no outbound network from this host — or
-    // the header asset could not be uploaded, which attach() raises.
-    // `transient` routes it through the same in-loop backoff a rate limit gets:
-    // a 30-second blip at contact #340 should cost 30 seconds, not park that
-    // contact — and, one by one, the whole rest of the list — three hours out
-    // on the ladder.
-    return { ok: false, error: `Could not send: ${e.message}`, errorCode: -1,
-             transient: true, retryAfter: 30000,
-             hint: 'Network problem on the machine running this server, or the header file could not be uploaded to Meta.' };
+    // Only proof the request never left (DNS, refused, TLS, the header upload) earns an inline re-send in seconds.
+    if (requestNeverSent(e)) {
+      return { ok: false, error: `Could not send: ${e.message}`, errorCode: -1,
+               transient: true, retryAfter: BACKOFF.transientMs,
+               hint: 'Network problem on the machine running this server, or the header file could not be uploaded to Meta.' };
+    }
+    // A timeout, a reset or an unreadable answer: Meta may have sent it, so it is parked, never re-sent at once.
+    return unknownOutcome(`No answer from Meta: ${e.name === 'TimeoutError' ? `timed out after ${TIMEOUTS.sendMs / 1000}s` : e.message}`);
   }
 }
+
+const unknownOutcome = error => ({ ok: false, unknown: true, errorCode: -2, error, hint: explainError(-2) });
+
+// The in-loop backoff after a request that provably never left; an object so test.js can shorten it.
+const BACKOFF = { transientMs: 30000 };
 
 // ── Retrying a failure that was about the moment ───────────────────────────────
 // The ladders themselves — RETRY_BACKOFF_MS, RETRY_LADDERS, backoffFor,
@@ -507,12 +513,21 @@ function wouldTryAgain(result, row) {
 // through campaignBlocker(). Fourteen thousand no-op timer wakeups over a
 // four-hour wait cost nothing measurable; fifteen seconds of "still stopping"
 // after clicking Stop reads as the button having failed.
-async function sleepUntil(at) {
+// `wake` is asked each slice too: a retry wait ends early when the queue grows a sooner deadline.
+async function sleepUntil(at, wake = null) {
   while (Date.now() < at) {
     if (flags.stopFlag || flags.pauseFlag) return;
+    if (wake && wake()) return;
     await sleep(Math.min(1000, at - Date.now()));
   }
 }
+
+// True when the retry wait for `at` is out of date: something is sendable now, due sooner, or nothing waits at all.
+const retryWaitStale = (runId, at) => () => {
+  if (nextPending(runId)) return true;
+  const r = nextRetryForRun(runId);
+  return !r || r.at < at;
+};
 
 // Quality gates the warm-up climb (warmup.js:rawStep), and the rating the loop
 // holds was read at /start — or whenever someone last opened Settings. A
@@ -650,7 +665,7 @@ async function campaignLoop() {
   // times in a row it has done so. Loop-local rather than on S: it is about this
   // walk of the queue and means nothing across a restart, and the durable answer
   // — the ladder — is a column on the row.
-  let rateLimited = { phone: null, n: 0 };
+  let rateLimited = { key: null, n: 0 };
   while (true) {
     // Only /stop and /reset set stopFlag, and both mean idle — so a Stop leaves
     // the campaign idle, whatever was painted since. It used to keep any phase
@@ -691,7 +706,8 @@ async function campaignLoop() {
         //
         // Nothing an operator can act on happens in a wait this short, so it is
         // spent silently: same sleep, no phase flap, no fsync, no broadcast.
-        if (retry.at - Date.now() <= ANNOUNCE_WAIT_MS) { await sleepUntil(retry.at); continue; }
+        const wake = retryWaitStale(S.currentRunId, retry.at);
+        if (retry.at - Date.now() <= ANNOUNCE_WAIT_MS) { await sleepUntil(retry.at, wake); continue; }
         S.phase = 'waiting';
         // "In progress", not "Waiting". The ladder runs for up to a day now, and
         // an operator who reads this as stalled presses Stop — which abandons
@@ -703,7 +719,7 @@ async function campaignLoop() {
           + (fin ? `. If Meta keeps refusing, the last retries are due about ${istDateTime(fin.at)}.` : '');
         log('info', S.pauseReason);
         saveCampaignNow(); broadcast();
-        await sleepUntil(retry.at);
+        await sleepUntil(retry.at, wake);
         // Stop and Pause are handled at the top of the loop; falling through
         // with the phase still 'waiting' would strand it there.
         if (!flags.stopFlag && !flags.pauseFlag) { S.phase = 'running'; S.pauseReason = null; broadcast(); }
@@ -861,15 +877,13 @@ async function campaignLoop() {
     // when the webhook ladder un-stamps a wamid, and a reader with no other
     // signal reads that as the loop starting over.
     const attempt = (c.attempts || 0) + 1;
-    // The counter only ever describes the contact in hand. Moving on to anyone
-    // else means the last one's rate-limit history is spent — otherwise a contact
-    // handed to the ladder here would come back hours later already at the
-    // ceiling and skip its inline backoff, which is the cheap fix for a burst.
-    if (rateLimited.phone !== contact.dialStr) rateLimited = { phone: null, n: 0 };
+    // Keyed on the contact AND the attempt: a contact the ladder hands back hours later gets its inline backoff again.
+    const rateKey = `${contact.dialStr}:${attempt}`;
+    if (rateLimited.key !== rateKey) rateLimited = { key: null, n: 0 };
     log('info', `${n} ${contact.name} +${contact.dialStr}${attempt > 1 ? ` — attempt ${attempt}` : ''}`);
     // The run's own values, read with the run id: S.config can be resized by a re-adopt or written by a page load.
     const set = runParams(runId) ?? paramSet();
-    const result = await sendTemplate(contact, { set });
+    const result = await sendTemplate(contact, { set, tag: callbackTag(runId, c.seq, attempt) });
     // ── A Stop that landed while this send was on the wire ────────────────────
     // /stop and /reset close the queue out synchronously and do not wait for
     // this await. A success falls through and is recorded as sent — it went out,
@@ -885,6 +899,7 @@ async function campaignLoop() {
     if (!result.ok && flags.stopFlag && wouldTryAgain(result, c)) {
       recordRecipientStopped(runId, contact.dialStr, result.errorCode);
       log('warn', `${n} ${contact.name} — [${result.errorCode}] ${result.error}. Not retried: the campaign was stopped.`);
+      if (result.unknown) claimHeldFor(runId, c.seq);   // a held report still settles it as sent
       continue;
     }
     // A fault that fails EVERY send the same way — an expired token, a billing
@@ -967,6 +982,14 @@ async function campaignLoop() {
         recordRecipientSkipped(runId, contact.dialStr, 'skipped', result.errorCode);
         log('warn', `${n} skipped — ${result.hint || result.error} [${result.errorCode}]`);
       }
+    } else if (result.unknown) {
+      // Meta may have sent it. Parked for the confirm window, never re-sent now; its status webhook settles the row.
+      if (!scheduleRetry(contact, c, result, n, runId)) {
+        recordRecipientSkipped(runId, contact.dialStr, 'failed', result.errorCode);
+        log('error', `${n} ${contact.name} — no answer from Meta and no tries left; reported, not re-sent [-2]`);
+      }
+      const early = claimHeldFor(runId, c.seq);
+      if (early) handleDeliveryFailure(early);
     } else if ((result.rateLimit || result.transient) && rateLimited.n < RATE_LIMIT_RETRIES) {
       // Counted per contact — the reset above guarantees this counter is about
       // the contact in hand. A limit that clears after one wait is a burst and
@@ -975,7 +998,7 @@ async function campaignLoop() {
       // whole campaign on one number. Past the ceiling this condition is false
       // and the row falls through to scheduleRetry below — 130429 / 80007 / 4
       // are all in skipDisposition's RETRY set, so the ladder takes them.
-      rateLimited = { phone: contact.dialStr, n: rateLimited.n + 1 };
+      rateLimited = { key: rateKey, n: rateLimited.n + 1 };
       const what = result.rateLimit ? 'Rate limit' : 'Network problem';
       log('warn', `${what} — backing off ${Math.round(result.retryAfter / 1000)}s (${rateLimited.n} of ${RATE_LIMIT_RETRIES}). ${result.hint || result.error} [${result.errorCode}]`);
       // A Pause, a halt or a Stop that landed while this send was in flight
@@ -1115,5 +1138,5 @@ module.exports = {
   startLoop, saveCampaign, saveCampaignNow, clearCampaignFile, loadCampaign, resumeIfInterrupted,
   campaignActive, campaignBlocker, scheduleRetry, handleDeliveryFailure, RETRY_BACKOFF_MS,
   RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition,
-  USER_PAUSE, RATE_LIMIT_RETRIES, refreshQuality,
+  USER_PAUSE, RATE_LIMIT_RETRIES, BACKOFF, refreshQuality,
 };
