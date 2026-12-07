@@ -10743,6 +10743,30 @@ test('the tracked backup scripts and the README that documents them carry no hos
     'a real hosting username in a public repo is exactly what docs/ is gitignored for');
 });
 
+// ── Send-pipeline hardening (2026-12) ─────────────────────────────────────────
+console.log('\nsend pipeline — params, ambiguous sends, account faults, test sends');
+{
+  const M = require('./server');
+  const fss = require('node:fs');
+  const { CFG: cfgS, FILES: filesS, TIMEOUTS: timeoutsS } = require('./src/config');
+
+  // A16: campaign.json is the only record of which run is current and who paused it.
+  test('writeJSON fsyncs the file before the rename and the directory after it', () => {
+    const { writeJSON } = require('./src/lib/store');
+    const real = { fsync: fss.fsyncSync, rename: fss.renameSync };
+    const order = [];
+    fss.fsyncSync = fd => { order.push('fsync'); return real.fsync(fd); };
+    fss.renameSync = (a, b) => { order.push('rename'); return real.rename(a, b); };
+    const file = require('path').join(process.env.WA_DATA_DIR, 'durable-test.json');
+    try {
+      writeJSON(file, { a: 1 });
+      assert.deepEqual(order, ['fsync', 'rename', 'fsync'],
+        'without the first fsync a power cut can leave an empty file renamed over the good one; without the second the rename itself can be lost');
+      assert.deepEqual(JSON.parse(fss.readFileSync(file, 'utf8')), { a: 1 });
+    } finally { Object.assign(fss, { fsyncSync: real.fsync, renameSync: real.rename }); fss.rmSync(file, { force: true }); }
+  });
+}
+
 // ── Campaign retries: honest status, real dates, final Stop ────────────────────
 // docs: the 2026-10 design. The owner read "next attempt 01:55 pm" — which meant
 // TOMORROW — as an overdue retry, pressed Stop to unstick it, and 72 people sat
