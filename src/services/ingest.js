@@ -12,7 +12,7 @@ const { S, log, emit } = require('../state');
 const { broadcast } = require('./status');
 const { disable, isDisabled, reasonFor } = require('./contacts');
 const { applyStatus, markEnvelopeProcessed, waIdForWamid } = require('./messages');
-const { handleDeliveryFailure } = require('./campaign');
+const { deliveryFailed } = require('./delivery');
 const { fetchAccountInfo } = require('./graph');
 const { QUALITY_RATINGS, adoptQuality } = require('./warmup');
 const inbox = require('./inbox');
@@ -169,9 +169,8 @@ function processEnvelope(body) {
           // A descriptor comes back only on the transition INTO 'failed', which keeps replay idempotent.
           const failure = applyStatus(status);
           if (failure) {
-            // A refused FORWARD is not a campaign fact: it must not switch the owner's phone off.
-            if (!(failure.runId == null && failure.waId === S.config.forwardTo)) handleDeliveryFailure(failure);
-            forward.onDeliveryFailure(failure);
+            // The one failure rule, shared with sends whose own bookkeeping claimed an early refusal.
+            deliveryFailed(failure);
             failedTransition = true;
           }
           changed = true;
