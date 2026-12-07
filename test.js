@@ -9302,6 +9302,15 @@ console.log('\nforwarding hardening — download links, the service-message coun
     } finally { FW.MEDIA_CAP.perHour = saved; g.restore(); off(); }
   });
 
+  test('nothing still tells the operator that replies and forwards are free', () => {
+    for (const f of ['public/views/settings.jsx', 'src/services/forward.js', 'README.md']) {
+      const src = fsh.readFileSync(require('path').join(__dirname, f), 'utf8');
+      assert.doesNotMatch(src, /Free: nothing here|free by design|so it is free|FREE ONLY|nothing here ever costs money/i,
+        `${f}: service messages past 1,000 a month are charged — saying "free" is how an owner gets an invoice they did not expect`);
+    }
+    const readme = fsh.readFileSync(require('path').join(__dirname, 'README.md'), 'utf8');
+    assert.doesNotMatch(readme, /charges per conversation/i, 'pricing has been per message since 1 July 2025');
+  });
 }
 
 console.log('\nclamav scanning');

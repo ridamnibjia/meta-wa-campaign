@@ -3,13 +3,8 @@
 // (the "mirror", Settings › Forwarding), because dealers write to the business
 // number and nobody watches the dashboard inbox.
 //
-// FREE ONLY, by owner decision. A forward is a free-form service message, which
-// Meta accepts only inside the mirror's 24-hour customer service window — the
-// window the MIRROR opens by messaging the business number. Nothing here ever
-// sends a template, so nothing here ever costs money. While the window is
-// closed, forwards wait in the `forwards` table and go out the moment the
-// mirror writes in again; shortly before it closes, one free reminder asks
-// them to reply (forwardRemindMins, 0 = none).
+// Never a template (owner decision): forwards and the reminder are service messages, sent only inside the window the
+// mirror opens by writing in — the first 1,000 delivered a month are free, then about ₹0.115 each (servicecount.js).
 //
 // The one promise this module keeps above all: a dealer's enquiry is never
 // LOST in silence. Every way a forward can fail ends in one of three places —
@@ -24,6 +19,7 @@ const { recordOutbound } = require('./messages');
 const { WINDOW_MS, CAPTION_LIMIT, describe } = require('./inbox');
 const { saveInbound, inboundPath, uploadMedia, insideDir, discardInbound, MEDIA_KINDS } = require('./media');
 const { createLink, dropLink } = require('./links');
+const { serviceHistory } = require('./servicecount');
 const { effectiveRisk, bareMime } = require('../lib/filerisk');
 const { istDateTime } = require('../lib/schedule');
 
@@ -435,9 +431,7 @@ async function forwardOne(row) {
 }
 
 // ── The reminder ───────────────────────────────────────────────────────────────
-// Sent INSIDE the window, so it is free. Once per window: the claim row is
-// taken before the send and released if the send fails, so a restart, a
-// second tick or a kick racing the timer cannot remind twice.
+// A service message inside the window like any forward; claimed before the send and released on failure, so once per window.
 async function maybeRemind(now = Date.now()) {
   const mins = S.config.forwardRemindMins;
   if (!mins) return;
@@ -692,6 +686,8 @@ function status(now = Date.now()) {
     // Files the flood cap held back in the last day, and the cap itself, for the card.
     capped: cappedTodayQ.get(now - 24 * HOUR_MS).n,
     capPerHour: MEDIA_CAP.perHour,
+    // Service messages delivered per IST month, newest first — the Settings card's twelve-month record.
+    service: serviceHistory(now),
     configured: !!(CFG.accessToken && CFG.phoneNumberId),
   };
 }

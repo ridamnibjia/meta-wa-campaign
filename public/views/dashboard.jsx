@@ -4,7 +4,7 @@ function Dashboard() {
   const { ss, account, threads, logs, contacts } = useApp();
   const { phase, total, dailyCount, dailyCap, capCount, capWindow,
           pricing = {}, warmup, retrying = 0, nextRetry, finish, lastRun, currentIdx = 0,
-          funnel } = ss;
+          funnel, service } = ss;
 
   // ONE source for the outcome tiles, and it is the same one the breakdown card
   // below renders. They used to be split: Accepted/Delivered/Read came from
@@ -257,6 +257,20 @@ function Dashboard() {
               <p className="rounded-md bg-muted/60 p-2 text-[11px] text-muted-foreground">
                 {num(failed)} failed {failed === 1 ? 'message costs' : 'messages cost'} nothing — only delivered messages are billed.
               </p>
+            )}
+            {/* Replies and forwards are billed apart from campaigns: 1,000 delivered free a month, then per message. */}
+            {service && (
+              <div className={cn('rounded-md border p-2 text-[11px] space-y-0.5',
+                service.delivered >= service.warnAt ? 'border-warning/50 bg-warning/10' : 'border-border')}>
+                <p className="text-xs font-medium">Replies &amp; forwards — {service.label}</p>
+                <p className="tabular-nums">
+                  {num(service.delivered)} of {num(service.freeTier)} free delivered
+                  {service.freeLeft > 0 ? '' : ` · about ${money(service.estimate, service.currency || cur)} past the free tier`}
+                </p>
+                <p className="text-muted-foreground">
+                  Then about {service.currency || cur}{service.rate} each. Counted, never held back — Settings › Forwarding has every month.
+                </p>
+              </div>
             )}
           </CardContent>
         </Card>
