@@ -7914,6 +7914,17 @@ console.log('\nper-business settings from .env (one server per business)');
   });
 }
 
+console.log('\nC8 — a customer\'s words stay in the inbox, never in the log');
+test('an inbound message is logged by type and size, never by its text', () => {
+  const before = S.logs.length;
+  recordInbound({ id: `mid.c8.${Date.now()}`, from: '919000000881', timestamp: String(Math.floor(Date.now() / 1000)),
+                  type: 'text', text: { body: 'my card PIN is 4242, please call' } }, 'Sarah');
+  const line = S.logs.slice(before).map(l => l.msg).find(m => /reply from Sarah/.test(m));
+  assert.ok(line, 'the arrival is still logged, so an operator watching the live log sees it');
+  assert.ok(!/PIN|4242|please call/.test(line), `the log reaches every open dashboard and the server journal: ${line}`);
+  assert.match(line, /text, 32 characters/, 'what arrived and how much, so the line is still useful');
+});
+
 console.log('\nC14 — a stored path never reads outside its folder');
 {
   const pathMod = require('path');

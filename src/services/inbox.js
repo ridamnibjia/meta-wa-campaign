@@ -168,7 +168,9 @@ function recordInbound(m, profileName, from, username = null) {
     throw e;
   }
 
-  log('info', `${m.type === 'system' ? 'notice about' : 'reply from'} ${name} (${displayId(waId)}): ${text.slice(0, 60)}`);
+  // The customer's words go to the inbox only: the log reaches every open dashboard and the server journal (C8).
+  const what = m.type === 'system' ? text.slice(0, 60) : `${m.type || 'text'}, ${text.length} characters`;
+  log('info', `${m.type === 'system' ? 'notice about' : 'reply from'} ${name} (${displayId(waId)}): ${what}`);
   return { id: m.id, dir: 'in', type: m.type || 'text', text, at };
 }
 
