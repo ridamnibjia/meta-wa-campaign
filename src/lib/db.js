@@ -391,6 +391,8 @@ function openDb(file) {
   // short-lived; without their age a month-old one was reused for every new
   // template and failed at submit with an error that blamed the template.
   addColumn(d, 'media_assets', 'meta_handle_at', 'INTEGER');
+  // The @username Meta sends in contacts[].profile: the only handle a person with no visible number has.
+  addColumn(d, 'threads', 'username', 'TEXT');
   // Backfill: every contact disabled before the suppressed table existed. An
   // INSERT OR IGNORE over a table that is usually empty, so it is idempotent and
   // free on every later boot. Without it, the first CSV re-upload after this

@@ -2,7 +2,7 @@
 const { CFG, LIMITS, MEDIA_LIMITS } = require('../config');
 const { db } = require('../lib/db');
 const { log, emit } = require('../state');
-const { personKey, isBsuid } = require('../lib/phone');
+const { personKey, isBsuid, canonicalPhone, displayId, addressee } = require('../lib/phone');
 const { graphSend } = require('./graph');
 const { explainError } = require('../lib/errors');
 const { INBOUND_TTL_MS, getAsset, ensureMediaId, holdAsset } = require('./media');
@@ -31,19 +31,41 @@ function describe(m) {
   if (m.type === 'interactive') return m.interactive?.button_reply?.title
                                     || m.interactive?.list_reply?.title || '[interactive]';
   if (m.type === 'reaction')    return m.reaction?.emoji || '[reaction]';
+  if (m.type === 'system')      return describeSystem(m.system || {});
   return `[${m.type || 'unsupported'}]`;
 }
+
+// WhatsApp's own notices about a person; new_wa_id is the older payload's name for the new number.
+function describeSystem(sys) {
+  if (sys.type === 'user_changed_number') {
+    const now = canonicalPhone(sys.wa_id || sys.new_wa_id);
+    return now ? `Changed their number to +${now}` : 'Changed their WhatsApp number';
+  }
+  if (sys.type === 'user_changed_user_id') return 'Their WhatsApp user ID changed';
+  return sys.body || '[system]';
+}
+
+// The name a person is shown by: their profile name, else their @username, else what they are.
+const nameOf = t => (t.name && t.name !== t.wa_id ? t.name
+  : isBsuid(t.wa_id) ? (t.username ? `@${t.username}` : 'Username user') : t.wa_id);
 
 // Learn the profile name once Meta sends it, but never overwrite a real name
 // with the number — COALESCE(NULLIF(...)) keeps whichever is more informative.
 const upsertInboundThread = db.prepare(`
-  INSERT INTO threads (wa_id, name, unread, last_inbound_at, last_at)
-  VALUES (?, ?, 1, ?, ?)
+  INSERT INTO threads (wa_id, name, unread, last_inbound_at, last_at, username)
+  VALUES (?, ?, 1, ?, ?, ?)
   ON CONFLICT(wa_id) DO UPDATE SET
     name            = COALESCE(NULLIF(excluded.name, threads.wa_id), threads.name),
     unread          = threads.unread + 1,
     last_inbound_at = max(threads.last_inbound_at, excluded.last_inbound_at),
-    last_at         = max(threads.last_at, excluded.last_at)
+    last_at         = max(threads.last_at, excluded.last_at),
+    username        = COALESCE(excluded.username, threads.username)
+`);
+
+// A notice from WhatsApp is not the customer writing: it neither opens the reply window nor raises the badge.
+const upsertSystemThread = db.prepare(`
+  INSERT INTO threads (wa_id, name, unread, last_inbound_at, last_at) VALUES (?, ?, 0, 0, ?)
+  ON CONFLICT(wa_id) DO UPDATE SET last_at = max(threads.last_at, excluded.last_at)
 `);
 
 const insertInbound = db.prepare(`
@@ -77,7 +99,7 @@ const touchThread = db.prepare('UPDATE threads SET last_at = max(last_at, ?) WHE
 // (services/ingest.js): summary() rebuilds every thread that ever replied, and
 // an emit per message was that rebuild once per reply in a batch Meta sent as
 // one. Null for a redelivery, which is how the caller knows nothing is new.
-function recordInbound(m, profileName, from) {
+function recordInbound(m, profileName, from, username = null) {
   // Meta's identity is already complete: never re-guess a country onto it (B1); a username user is their BSUID.
   const waId = from || personKey(m.from) || personKey(m.from_user_id);
   if (!waId) throw new Error(`inbound ${m?.id || '?'} has no phone number or user ID`);
@@ -91,7 +113,8 @@ function recordInbound(m, profileName, from) {
   db.exec('BEGIN');
   try {
     insertInbound.run(m.id, waId, m.type || 'text', text, JSON.stringify(m), at);
-    upsertInboundThread.run(waId, name, at, at);
+    if (m.type === 'system') upsertSystemThread.run(waId, name, at);
+    else upsertInboundThread.run(waId, name, at, at, username || null);
     // Recorded, not downloaded. Bytes are fetched on operator request in P3;
     // this row is what makes that possible after the envelope is gone.
     const desc = MEDIA_TYPES.includes(m.type) ? m[m.type] : null;
@@ -107,8 +130,34 @@ function recordInbound(m, profileName, from) {
     throw e;
   }
 
-  log('info', `reply from ${name} (${isBsuid(waId) ? waId : '+' + waId}): ${text.slice(0, 60)}`);
+  log('info', `${m.type === 'system' ? 'notice about' : 'reply from'} ${name} (${displayId(waId)}): ${text.slice(0, 60)}`);
   return { id: m.id, dir: 'in', type: m.type || 'text', text, at };
+}
+
+// WhatsApp gave a username user a new ID: their conversation moves with them. Idempotent — a replay finds nothing left to move.
+const moveMessages = db.prepare('UPDATE messages SET wa_id = ? WHERE wa_id = ?');
+const fullThread   = db.prepare('SELECT * FROM threads WHERE wa_id = ?');
+const putThread    = db.prepare(`INSERT INTO threads (wa_id, name, unread, last_inbound_at, last_at, username) VALUES (?, ?, ?, ?, ?, ?)
+  ON CONFLICT(wa_id) DO UPDATE SET name = excluded.name, unread = excluded.unread,
+    last_inbound_at = excluded.last_inbound_at, last_at = excluded.last_at, username = excluded.username`);
+const dropThread   = db.prepare('DELETE FROM threads WHERE wa_id = ?');
+
+function rekeyThread(from, to) {
+  if (!from || !to || from === to) return false;
+  db.exec('BEGIN');
+  try {
+    const moved = moveMessages.run(to, from).changes;
+    const old = fullThread.get(from), cur = fullThread.get(to);
+    if (old) {
+      const real = t => (t?.name && t.name !== t.wa_id ? t.name : null);
+      putThread.run(to, real(cur) || real(old) || to, (cur?.unread || 0) + old.unread,
+        Math.max(cur?.last_inbound_at || 0, old.last_inbound_at), Math.max(cur?.last_at || 0, old.last_at),
+        cur?.username || old.username || null);
+      dropThread.run(from);
+    }
+    db.exec('COMMIT');
+    return moved > 0 || !!old;
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
 }
 
 function markRead(waId) {
@@ -146,6 +195,18 @@ function markUnread(waId) {
   return { ok: true, waId };
 }
 
+// 131062: Meta will not deliver this message to a user ID; the sentence names the way round it.
+const BSUID_REFUSED = 'WhatsApp will not deliver this message to a contact known only by their username [131062]. '
+  + 'Ask them to share their phone number in the chat, then message that number instead.';
+
+// One answer for a refused reply or file: the code, Meta's words or ours, and the hint.
+function refused(what, waId, data) {
+  const code = data.error?.code || 0;
+  const hint = explainError(code) || explainError(data.error?.error_subcode);
+  log('error', `${what} to ${displayId(waId)} failed [${code}] ${data.error?.message || 'unknown'}`);
+  return { ok: false, error: code === 131062 ? BSUID_REFUSED : (data.error?.message || 'Send failed'), hint };
+}
+
 // Free-form text, only inside the window. The check lives here rather than in
 // the route so it cannot be skipped by a caller — and it is re-checked against
 // the clock at send time, not against whatever the browser last rendered.
@@ -166,16 +227,11 @@ async function sendReply(waId, text) {
     const { res, data } = await graphSend('POST', `${CFG.phoneNumberId}/messages`, {
       messaging_product: 'whatsapp',
       recipient_type:    'individual',
-      to:                waId,
+      ...addressee(waId),
       type:              'text',
       text:              { body },
     });
-    if (!res.ok || !data.messages?.[0]?.id) {
-      const code = data.error?.code || 0;
-      const hint = explainError(code) || explainError(data.error?.error_subcode);
-      log('error', `reply to +${waId} failed [${code}] ${data.error?.message || 'unknown'}`);
-      return { ok: false, error: data.error?.message || 'Send failed', hint };
-    }
+    if (!res.ok || !data.messages?.[0]?.id) return refused('reply', waId, data);
     const entry = { id: data.messages[0].id, dir: 'out', type: 'text', text: body, at: Date.now(), status: 'sent' };
     db.exec('BEGIN');
     try {
@@ -184,7 +240,7 @@ async function sendReply(waId, text) {
       db.exec('COMMIT');
     } catch (e) { db.exec('ROLLBACK'); throw e; }
     emit('inbox', summary());
-    log('success', `replied to ${t.name || waId} (+${waId})`);
+    log('success', `replied to ${nameOf(t)} (${displayId(waId)})`);
     return { ok: true, message: entry };
   } catch (e) {
     return { ok: false, error: `Could not reach graph.facebook.com: ${e.message}` };
@@ -251,7 +307,7 @@ async function sendMediaNow(waId, assetId, caption = '') {
   const post = body => graphSend('POST', `${CFG.phoneNumberId}/messages`, {
     messaging_product: 'whatsapp',
     recipient_type:    'individual',
-    to:                waId,
+    ...addressee(waId),
     type:              asset.kind,
     [asset.kind]:      body,
   });
@@ -274,12 +330,7 @@ async function sendMediaNow(waId, assetId, caption = '') {
       ({ res, data } = await post({ ...payload, id: again.mediaId }));
     }
 
-    if (!res.ok || !data.messages?.[0]?.id) {
-      const code = data.error?.code || 0;
-      const hint = explainError(code) || explainError(data.error?.error_subcode);
-      log('error', `media reply to +${waId} failed [${code}] ${data.error?.message || 'unknown'}`);
-      return { ok: false, error: data.error?.message || 'Send failed', hint };
-    }
+    if (!res.ok || !data.messages?.[0]?.id) return refused('media reply', waId, data);
     // The body is what the transcript, the search index and every thread preview
     // read. A media message with a NULL body is a blank line in all three, so
     // the filename stands in when there is no caption.
@@ -293,7 +344,7 @@ async function sendMediaNow(waId, assetId, caption = '') {
       db.exec('COMMIT');
     } catch (e) { db.exec('ROLLBACK'); throw e; }
     emit('inbox', summary());
-    log('success', `sent ${asset.filename} to ${t.name || waId} (+${waId})`);
+    log('success', `sent ${asset.filename} to ${nameOf(t)} (${displayId(waId)})`);
     return { ok: true, message: entry };
   } catch (e) {
     return { ok: false, error: `Could not reach graph.facebook.com: ${e.message}` };
@@ -338,7 +389,7 @@ const VISIBLE = `NOT (m.dir = 'out' AND m.status IS 'failed')`;
 // window function — 0ms at this scale on the (wa_id, at DESC) index, and it
 // reads like what it does. Revisit if a deployment ever measures otherwise.
 const listThreads = db.prepare(`
-  SELECT t.wa_id, t.name, t.unread, t.last_at, t.last_inbound_at,
+  SELECT t.wa_id, t.name, t.username, t.unread, t.last_at, t.last_inbound_at,
          (SELECT m.body FROM messages m WHERE m.wa_id = t.wa_id AND ${VISIBLE} ORDER BY m.at DESC, m.rowid DESC LIMIT 1) AS preview,
          (SELECT m.dir  FROM messages m WHERE m.wa_id = t.wa_id AND ${VISIBLE} ORDER BY m.at DESC, m.rowid DESC LIMIT 1) AS last_dir
     FROM threads t
@@ -346,7 +397,7 @@ const listThreads = db.prepare(`
    ORDER BY t.last_at DESC
 `);
 
-const getThread = db.prepare('SELECT wa_id, name, last_inbound_at FROM threads WHERE wa_id = ?');
+const getThread = db.prepare('SELECT wa_id, name, username, last_inbound_at FROM threads WHERE wa_id = ?');
 
 // The one integer buildState needs. It used to read summary().unread, which
 // runs listThreads — a full scan-and-sort of `threads` with two correlated
@@ -458,7 +509,8 @@ function summary({ all = false, now = Date.now() } = {}) {
   const rows = listThreads.all(all ? 1 : 0);
   const threads = rows.map(t => ({
     waId:   t.wa_id,
-    name:   t.name || t.wa_id,
+    name:   nameOf(t),
+    username: t.username || null,
     unread: t.unread,
     lastAt: t.last_at,
     windowOpen: isWindowOpen({ lastInboundAt: t.last_inbound_at }, now),
@@ -489,7 +541,8 @@ function thread(waId, { now = Date.now(), before = null, limit = PAGE_SIZE } = {
 
   return {
     waId: t.wa_id,
-    name: t.name || t.wa_id,
+    name: nameOf(t),
+    username: t.username || null,
     messages: page.slice().reverse().map(r => toEntry(r, now)),
     total: countMessages.get(waId).n,
     // Not in the transcript, and not hidden either: the thread states the count
@@ -517,14 +570,14 @@ function thread(waId, { now = Date.now(), before = null, limit = PAGE_SIZE } = {
 // the symptom is a search that quietly cannot find a conversation you are
 // looking at.
 const searchAll = db.prepare(`
-  SELECT m.wamid, m.wa_id, m.dir, m.type, m.body, m.at, t.name
+  SELECT m.wamid, m.wa_id, m.dir, m.type, m.body, m.at, t.name, t.username
     FROM messages m JOIN threads t ON t.wa_id = m.wa_id
    WHERE m.body LIKE ? ESCAPE '\\' AND ${VISIBLE}
    ORDER BY m.at DESC LIMIT ?
 `);
 
 const searchThread = db.prepare(`
-  SELECT m.wamid, m.wa_id, m.dir, m.type, m.body, m.at, t.name
+  SELECT m.wamid, m.wa_id, m.dir, m.type, m.body, m.at, t.name, t.username
     FROM messages m JOIN threads t ON t.wa_id = m.wa_id
    WHERE m.wa_id = ? AND m.body LIKE ? ESCAPE '\\' AND ${VISIBLE}
    ORDER BY m.at DESC LIMIT ?
@@ -533,7 +586,7 @@ const searchThread = db.prepare(`
 // Also searches who you were talking to, not only what was said: an operator
 // looking for "Asha" means the person at least as often as the word.
 const searchPeople = db.prepare(`
-  SELECT wa_id, name, last_at FROM threads
+  SELECT wa_id, name, username, last_at FROM threads
    WHERE wa_id LIKE ? ESCAPE '\\' OR name LIKE ? ESCAPE '\\'
    ORDER BY last_at DESC LIMIT ?
 `);
@@ -556,15 +609,15 @@ function search(q, { waId = null, limit = 50 } = {}) {
     scope: waId || null,
     tooShort: false,
     messages: rows.map(r => ({
-      id: r.wamid, waId: r.wa_id, name: r.name || r.wa_id,
+      id: r.wamid, waId: r.wa_id, name: nameOf(r), username: r.username || null,
       dir: r.dir, type: r.type, text: r.body ?? '', at: r.at,
     })),
     // Only for a global search: inside one thread you already know who it is.
     people: waId ? [] : searchPeople.all(like, like, 10).map(t => ({
-      waId: t.wa_id, name: t.name || t.wa_id, lastAt: t.last_at,
+      waId: t.wa_id, name: nameOf(t), username: t.username || null, lastAt: t.last_at,
     })),
   };
 }
 
-module.exports = { WINDOW_MS, PAGE_SIZE, CAPTION_LIMIT, isWindowOpen, recordInbound, markRead, markUnread,
+module.exports = { WINDOW_MS, PAGE_SIZE, CAPTION_LIMIT, isWindowOpen, recordInbound, rekeyThread, markRead, markUnread,
                    sendReply, sendMedia, summary, unreadCount, thread, describe, search };

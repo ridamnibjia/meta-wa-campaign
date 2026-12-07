@@ -122,7 +122,7 @@ router.post('/stage-contacts', (req, res) => {
   try {
     const blocked = campaignBlocker();
     if (blocked) return res.json({ ok: false, error: blocked });
-    const parsed = contacts.list().map(r => ({ name: r.name, dialStr: r.phone }));
+    const parsed = contacts.list({ phonesOnly: true }).map(r => ({ name: r.name, dialStr: r.phone }));
     if (!parsed.length) return res.json({ ok: false, error: 'No contacts on this server yet — upload a CSV first.' });
     S.phase = 'idle'; S.failLog = [];
     stageRun(parsed, `${S.config.templateName || 'campaign'} (server list)`);
@@ -148,7 +148,7 @@ router.post('/stage-contacts', (req, res) => {
 // csvField (lib/phone.js) defuses formula injection and strips control chars —
 // the name is a customer-controlled string and this file opens in Excel.
 router.get('/contacts/directory/export.csv', (req, res) => {
-  const rows = contacts.list();
+  const rows = contacts.list({ phonesOnly: true });
   const csv = '\ufeff' + ['Name,Mobile Phone',
     ...rows.map(r => `${csvField(r.name || r.phone)},+${r.phone}`)].join('\r\n') + '\r\n';
   res.setHeader('Content-Disposition', `attachment; filename="contacts-${todayKey()}.csv"`);

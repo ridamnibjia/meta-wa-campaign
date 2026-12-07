@@ -587,7 +587,7 @@ function Thread({ waId, onBack }) {
         <Button variant="ghost" size="sm" className="md:hidden" onClick={onBack}>←</Button>
         <div className="min-w-[7rem] flex-1">
           <p className="truncate text-sm font-semibold">{data.name}</p>
-          <p className="font-mono text-[11px] text-muted-foreground">+{data.waId}</p>
+          <p className="font-mono text-[11px] text-muted-foreground">{idLabel(data.waId, data.username)}</p>
         </div>
         {/* Only where the customer has written in. A thread that only campaign
             sends ever touched is not in the inbox list, so the server refuses
@@ -741,7 +741,7 @@ function SearchResults({ q, onOpen }) {
         <button key={p.waId} onClick={() => onOpen(p.waId)}
                 className="flex w-full items-center justify-between gap-2 p-3 text-left hover:bg-accent">
           <span className="truncate text-sm font-medium">{p.name}</span>
-          <span className="shrink-0 font-mono text-[10px] text-muted-foreground">+{p.waId}</span>
+          <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{idLabel(p.waId, p.username)}</span>
         </button>
       ))}
       {data.messages.length > 0 && (

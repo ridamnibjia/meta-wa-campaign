@@ -15,7 +15,7 @@ const { db } = require('../lib/db');
 const { log } = require('../state');
 const { readJSON } = require('../lib/store');
 // Every caller hands this module a STORED key (a CSV dialStr, a wa_id, a row's phone): re-guessing a country here filed people under strangers (B1).
-const { personKey } = require('../lib/phone');
+const { personKey, isBsuid } = require('../lib/phone');
 
 const REASONS = ['manual', 'opt_out', 'failed_hard'];
 
@@ -92,6 +92,11 @@ function isDisabled(phone) {
 }
 
 const isEnabled = phone => !isDisabled(phone);
+
+// Why a key is off: the suppression's reason, else the row's — for carrying it to the same person's next identity.
+const reasonQ = db.prepare(`SELECT reason FROM suppressed WHERE phone = ?
+  UNION ALL SELECT disabled_reason FROM contacts WHERE phone = ? AND enabled = 0 LIMIT 1`);
+const reasonFor = phone => { const d = personKey(phone); return (d && reasonQ.get(d, d)?.reason) || 'opt_out'; };
 
 // Creates the row when it is missing: a customer can tap the opt-out button on
 // a message sent by a previous tool, or from a number that never came from any
@@ -187,7 +192,8 @@ function upsertFromCsv(contacts, { filename = null, skippedCount = 0, duplicateC
   }
 }
 
-const list         = () => allRows.all();
+// phonesOnly: what a campaign may be staged from or re-uploaded as — a user ID is never dialled.
+const list         = ({ phonesOnly = false } = {}) => allRows.all().filter(r => !phonesOnly || !isBsuid(r.phone));
 const disabledRows = () => disabledQ.all();
 
 // ── The directory, a page at a time ────────────────────────────────────────────
@@ -320,7 +326,7 @@ function migrateOptOuts(files = FILES) {
 }
 
 module.exports = {
-  REASONS, REAPPLY_SUPPRESSION_SQL, isDisabled, isEnabled, disable, enable, markMessaged,
+  REASONS, REAPPLY_SUPPRESSION_SQL, isDisabled, isEnabled, reasonFor, disable, enable, markMessaged,
   upsertFromCsv, list, disabledRows, counts, getRow: p => getRow.get(personKey(p) || ''),
   page, rename, remove,
   migrateOptOuts,

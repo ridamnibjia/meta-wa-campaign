@@ -18,6 +18,8 @@
 function normalize(raw) {
   if (!raw) return null;
   const s = String(raw).trim();
+  // A user ID is not a number: stripped of letters it dials a stranger (US.1234567890 → 911234567890).
+  if (isBsuid(s)) return null;
   let d = s.replace(/\D/g, '');
   if (!d || d.length < 7) return null;
   // 00 is the international access prefix European and Gulf exports dial
@@ -98,6 +100,15 @@ const personKey = x => (isBsuid(x) ? x : canonicalPhone(x));
 
 // A key as a person reads it, and as the log masker finds it: +digits for a phone, a BSUID as itself.
 const displayId = k => (isBsuid(k) ? k : `+${k}`);
+
+// Who wrote, for a human: "Asha (+6591234567)", or "Marco (@marco.k)" for a username user — never "+US.…".
+function whoLabel(key, name, username) {
+  const id = isBsuid(key) ? (username ? `@${username}` : 'a WhatsApp username user') : `+${key}`;
+  return name && name !== key ? `${name} (${id})` : id;
+}
+
+// Meta addresses a username user by "recipient"; if "to" is also present it wins, so it must be absent.
+const addressee = k => (isBsuid(k) ? { recipient: k } : { to: k });
 
 // Excel's "Unicode CSV" and several CRM exports are UTF-16 with a BOM. Decoded
 // as UTF-8 every character grows a NUL neighbour, no header check can match,
@@ -318,4 +329,4 @@ function csvField(v) {
   return /[",]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }
 
-module.exports = { normalizePhone, canonicalPhone, isBsuid, personKey, displayId, parseCSV, csvField };
+module.exports = { normalizePhone, canonicalPhone, isBsuid, personKey, displayId, whoLabel, addressee, parseCSV, csvField };

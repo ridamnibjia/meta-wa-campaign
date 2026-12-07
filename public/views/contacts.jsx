@@ -39,7 +39,7 @@ function ContactRow({ c, onDisable, onEnable, onRename, onDelete }) {
       <div className="min-w-0 flex-1">
         <p className="truncate font-medium">{c.name || '—'}</p>
         <p className="font-mono text-[11px] text-muted-foreground">
-          +{c.phone}
+          {idLabel(c.phone)}
           {c.lastMessaged ? ` · last messaged ${timeAgo(c.lastMessaged)}` : ''}
         </p>
       </div>

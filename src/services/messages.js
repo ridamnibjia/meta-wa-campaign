@@ -4,6 +4,7 @@ const { S, flags, retryCounts, campaignActive, log } = require('../state');
 const { explainError, skipDisposition, SENDER_LEVEL, disableReasonFor,
         retryPosition, retryReason, retryExplanation, lastTryIfRefused } = require('../lib/errors');
 const { deferIfQuiet } = require('../lib/schedule');
+const { displayId } = require('../lib/phone');
 
 // An unknown ID is usually a message this server never sent — traffic from
 // another tool on the same number, or a status from before the SQL store. But
@@ -155,7 +156,7 @@ function applyStatus(status) {
     if (!alreadyFailed) {
       S.failLog.push({ time: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }), phone: row.wa_id, error: title, code, hint, source: 'webhook' });
       if (S.failLog.length > 50) S.failLog.shift();
-      log('warn', `delivery failed — +${row.wa_id} [${code}] ${title || ''}`);
+      log('warn', `delivery failed — ${displayId(row.wa_id)} [${code}] ${title || ''}`);
       if (hint) log('warn', `   ↳ ${hint}`);
     }
     // Gated on the same transition as the log for the same reason: replay and

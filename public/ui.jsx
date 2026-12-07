@@ -31,6 +31,13 @@ const REASON_LABEL = {
 // whenIST says "today"/"tomorrow" because it runs at RENDER time, against the
 // clock it is read by. The server never does — its strings are stored and go
 // stale across midnight.
+// A person's id for a reader: +digits for a phone, @username (or "username user") for a WhatsApp user ID.
+// Fenced so test.js checks it against lib/phone.js's isBsuid; never print a bare + in front of a key.
+// <identity>
+const isBsuidKey = k => /^[A-Z]{2}\.(?:ENT\.)?[A-Za-z0-9]{1,128}$/.test(String(k || ''));
+const idLabel = (key, username) => (isBsuidKey(key) ? (username ? `@${username}` : 'username user') : `+${key}`);
+// </identity>
+
 // <ist-dates>
 const IST_MS = 5.5 * 3600000;
 const IST_DAY_NAMES   = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
