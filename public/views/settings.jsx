@@ -236,7 +236,7 @@ function SettingsView() {
             Changing either number during a campaign is fine: it applies from each person's{' '}
             <strong>next</strong> failure. Retries already scheduled keep their time, and someone who
             has already had more tries than a lowered number is given up on if their next one fails.
-            Nothing is sent between 11:00 pm and 5:00 am IST — anything due then waits for 5:00 am.
+            Campaigns send only {QUIET_SENTENCE} — anything due at night waits for {hourLabel(LOCALE.quietEnd)}.
           </p>
           <Button size="sm" onClick={saveRetries}>Save retries</Button>
         </CardContent>
@@ -258,8 +258,8 @@ function SettingsView() {
         </CardHeader>
         <CardContent className="space-y-3">
           <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="Forward to (WhatsApp number)" hint="With country code, e.g. +91 98xxx xxxxx">
-              <Input className="font-mono" value={fwd.to} placeholder="+91…"
+            <Field label="Forward to (WhatsApp number)" hint={`With country code, e.g. ${PHONE_HINT.replace('…', '')} 98xxx xxxxx`}>
+              <Input className="font-mono" value={fwd.to} placeholder={PHONE_HINT}
                      onChange={e => setFwd(p => ({ ...p, to: e.target.value }))} />
             </Field>
             <Field label="Remind them before forwarding pauses"
@@ -279,8 +279,8 @@ function SettingsView() {
           </p>
           <p className="text-xs text-muted-foreground">
             <strong>What it costs:</strong> forwards, the reminder and your inbox replies are service
-            messages. Meta gives this number the first 1,000 delivered each month (India time) free,
-            then charges about ₹0.115 each — and if the WhatsApp account has no payment method, Meta
+            messages. Meta gives this number the first 1,000 delivered each month free,
+            then charges about {ss.service?.currency || pricing.currency || '₹'}{ss.service?.rate ?? 0.115} each — and if the WhatsApp account has no payment method, Meta
             stops delivering them after the 1,000th. This app counts them and warns at 800 and 1,000;
             it never holds one back.
           </p>

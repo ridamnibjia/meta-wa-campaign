@@ -209,7 +209,7 @@ function ButtonEditor({ buttons, onChange }) {
                    value={b.url || ''} onChange={e => set(i, { url: e.target.value })} />
           )}
           {b.type === 'PHONE_NUMBER' && (
-            <Input className="min-w-[12rem] flex-1 font-mono" placeholder="+91 90000 00000"
+            <Input className="min-w-[12rem] flex-1 font-mono" placeholder={`${PHONE_HINT.replace('…', '')} 90000 00000`}
                    value={b.phone_number || ''} onChange={e => set(i, { phone_number: e.target.value })} />
           )}
           <Button variant="ghost" size="sm" onClick={() => onChange(buttons.filter((_, j) => j !== i))}>Remove</Button>
@@ -766,11 +766,12 @@ function Campaign() {
                 one containing <code className="font-mono">Mobile</code>. Extra columns are ignored.
               </p>
               <p className="mt-1.5 font-medium text-foreground">
-                Write every number with its country code — <code className="font-mono">+91…</code>, <code className="font-mono">+1…</code>, <code className="font-mono">+44…</code>
+                Write every number with its country code — <code className="font-mono">{PHONE_HINT}</code>, <code className="font-mono">+1…</code>, <code className="font-mono">+44…</code>
               </p>
               <p className="mt-0.5">
-                Spaces, dashes and brackets are fine. A number with no country code is assumed
-                to be Indian, which is wrong for everyone else.
+                Spaces, dashes and brackets are fine. {LOCALE.countryCode
+                  ? `A number with no country code is assumed to be +${LOCALE.countryCode}, which is wrong for everyone else.`
+                  : 'A number with no country code is refused — this server guesses no country.'}
               </p>
               <a className="mt-2 inline-block font-medium text-primary underline underline-offset-2"
                  download="contacts-template.csv"
@@ -811,8 +812,8 @@ function Campaign() {
               {contacts.breakdown?.guessedCountry > 0 && (
                 <p className="text-[11px] font-medium text-warning">
                   {num(contacts.breakdown.guessedCountry)} number{contacts.breakdown.guessedCountry === 1 ? '' : 's'} had no
-                  country code and {contacts.breakdown.guessedCountry === 1 ? 'was' : 'were'} assumed Indian (+91) — check the
-                  list below if this is not an Indian audience.
+                  country code and {contacts.breakdown.guessedCountry === 1 ? 'was' : 'were'} assumed to be +{LOCALE.countryCode} — check the
+                  list below if some of these people are in another country.
                 </p>
               )}
               {/* Not a guess — dialled exactly as written, since the same shape
@@ -1062,7 +1063,7 @@ function Campaign() {
           <Field label="Test on your own number first"
                  hint="Sent outside the warm-up ceiling. Confirms Meta accepts sends from this number and template — watch the message arrive on your phone.">
             <div className="flex gap-2">
-              <Input className="flex-1 font-mono" value={test.to} placeholder="+91 98765 43210"
+              <Input className="flex-1 font-mono" value={test.to} placeholder={`${PHONE_HINT.replace('…', '')} 98765 43210`}
                      onChange={e => setTest(t => ({ ...t, to: e.target.value }))} />
               <Button variant="outline" onClick={sendTest} disabled={!approved || test.sending || !test.to}>
                 {test.sending ? 'Sending…' : 'Send test'}
@@ -1096,8 +1097,8 @@ function Campaign() {
               limit, a Meta hiccup — retry every three hours, up to {num(ss.config?.retriesDefault ?? 5)} times.
               The per-person marketing cap (131049) retries once a day, up
               to {num(ss.config?.retries131049 ?? 3)} times, because Meta itself asks for 24 hours between
-              attempts and blocks harder when you retry sooner. Campaigns send only between 5:00 am and
-              11:00 pm IST; anything due at night waits for 5:00 am. The campaign is not finished until
+              attempts and blocks harder when you retry sooner. Campaigns send only {QUIET_SENTENCE};
+              anything due at night waits for {hourLabel(LOCALE.quietEnd)}. The campaign is not finished until
               then, and it carries on by itself across a restart.
             </Alert>
           )}

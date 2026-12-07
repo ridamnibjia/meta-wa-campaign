@@ -4503,7 +4503,7 @@ console.log('\ncontacts routes — /upload-csv reports the country guess (contra
       assert.equal(res.ok, true, res.error);
       assert.equal(res.guessedCountry, 1, 'contract C3 — B7 reads this straight off the response, not out of a log line');
 
-      const warned = S.logs.slice(before).some(l => l.level === 'warn' && /assumed Indian/.test(l.msg));
+      const warned = S.logs.slice(before).some(l => l.level === 'warn' && /assumed to be \+91/.test(l.msg));
       assert.ok(warned, 'a guess this large must be said out loud, the same way the guessed-column warning already is');
     } finally { server.close(); S.phase = savedPhase; }
   });
@@ -7799,6 +7799,100 @@ test('B2: the inbox shows a generic note only for a bare placeholder, never in p
   assert.match(src, /TYPE_NOTE\[m\.type\] && m\.text === `\[\$\{m\.type\}\]`/,
     'a location, order or "changed their number" line is content; the note is only for a row with nothing else to show');
 });
+
+console.log('\nper-business settings from .env (one server per business)');
+{
+  const fs = require('fs');
+  const LOCALE_KEYS = ['TZ_OFFSET', 'TZ_LABEL', 'DEFAULT_COUNTRY_CODE', 'QUIET_START', 'QUIET_END'];
+  // Re-requires config (and anything named) under a modified environment, then puts the live modules back.
+  const freshWith = (env, ...mods) => {
+    const ids = ['./src/config', ...mods].map(m => require.resolve(m));
+    const held = ids.map(id => require.cache[id]);
+    const saved = {};
+    // Blank rather than deleted: dotenv never overwrites a key that is present, so a local .env cannot leak in.
+    for (const k of LOCALE_KEYS) { saved[k] = process.env[k]; process.env[k] = ''; }
+    for (const [k, v] of Object.entries(env)) process.env[k] = v;
+    ids.forEach(id => delete require.cache[id]);
+    try { return ids.map(id => require(id)); }
+    finally {
+      for (const k of LOCALE_KEYS) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+      ids.forEach((id, i) => { require.cache[id] = held[i]; });
+    }
+  };
+  const localeOf = env => { const { LOCALE } = freshWith(env)[0]; const { warnings, ...rest } = LOCALE; return { ...rest, warnings }; };
+
+  test('unset, every setting is today\'s India behaviour', () => {
+    assert.deepEqual(localeOf({}), { tzOffsetMs: 19800000, tzLabel: 'IST', countryCode: '91', quietStart: 23, quietEnd: 5, warnings: [] },
+      'an existing deployment upgrades without a single .env change and nothing moves');
+  });
+
+  test('a business elsewhere sets its own clock, night and country', () => {
+    assert.deepEqual(localeOf({ TZ_OFFSET: '+04:00', TZ_LABEL: 'GST', DEFAULT_COUNTRY_CODE: '971', QUIET_START: '22', QUIET_END: '7' }),
+      { tzOffsetMs: 4 * 3600000, tzLabel: 'GST', countryCode: '971', quietStart: 22, quietEnd: 7, warnings: [] });
+    const west = localeOf({ TZ_OFFSET: '-03:30' });
+    assert.equal(west.tzOffsetMs, -3.5 * 3600000);
+    assert.equal(west.tzLabel, 'UTC-03:30', 'with no label of its own, a non-IST offset names itself rather than claiming IST');
+    assert.equal(localeOf({ DEFAULT_COUNTRY_CODE: 'none' }).countryCode, null, 'none switches every country guess off');
+  });
+
+  test('a setting that does not parse falls back to the default and is named at boot', () => {
+    const l = localeOf({ TZ_OFFSET: 'Asia/Dubai', TZ_LABEL: '<b>x</b>', DEFAULT_COUNTRY_CODE: '+0', QUIET_START: '25', QUIET_END: 'x' });
+    assert.deepEqual([l.tzOffsetMs, l.tzLabel, l.countryCode, l.quietStart, l.quietEnd], [19800000, 'IST', '91', 23, 5],
+      'a typo must not silently move the night or the country every number is guessed into');
+    for (const k of LOCALE_KEYS) assert.ok(l.warnings.some(w => w.includes(k)), `${k}: a refused value is said out loud, not swallowed`);
+    assert.equal(localeOf({ TZ_OFFSET: '+15:00' }).tzOffsetMs, 19800000, 'no zone on Earth is UTC+15');
+  });
+
+  test('the day, the night and every stamp follow TZ_OFFSET and the quiet hours', () => {
+    const [, s] = freshWith({ TZ_OFFSET: '+04:00', TZ_LABEL: 'GST', QUIET_START: '22', QUIET_END: '7' }, './src/lib/schedule');
+    const at = Date.UTC(2026, 11, 8, 19, 0);                     // Tue 8 Dec, 11:00 pm at UTC+4
+    assert.equal(s.startOfIstDay(at), Date.UTC(2026, 11, 7, 20, 0), 'today starts at the business\'s midnight');
+    assert.equal(s.deferPastQuietHours(at), Date.UTC(2026, 11, 9, 3, 0), '11 pm is inside 22–07, so the send waits for 7:00 am there');
+    assert.equal(s.deferPastQuietHours(Date.UTC(2026, 11, 8, 12, 0)), Date.UTC(2026, 11, 8, 12, 0), '4 pm local is daytime');
+    assert.equal(s.istDateTime(at), 'Tue 8 Dec, 11:00 pm');
+    assert.equal(s.quietSentence(), 'between 7:00 am and 10:00 pm GST');
+    const live = require('./src/lib/schedule');
+    assert.equal(live.quietSentence(), 'between 5:00 am and 11:00 pm IST', 'the shipped sentence, unchanged');
+    assert.deepEqual({ ...live.QUIET_WINDOW }, { start: 23, end: 5, resumeAt: 5 });
+  });
+
+  test('DEFAULT_COUNTRY_CODE drives the guess, and India\'s own number rules stay India\'s', () => {
+    const { normalize } = require('./src/lib/phone');
+    assert.equal(normalize('9000000001', '91').d, '919000000001', 'India: unchanged');
+    const uae = normalize('050 123 4567', '971');
+    assert.deepEqual([uae.d, uae.guessed], ['971501234567', true], 'a trunk zero is replaced by the business\'s own code, and counted as a guess');
+    assert.deepEqual([normalize('+971 50 123 4567', '971').d, normalize('+971 50 123 4567', '971').guessed], ['971501234567', false]);
+    assert.equal(normalize('9000000001', '971'), null,
+      'ten bare digits are an Indian mobile only in India; elsewhere they are refused rather than dialled as some stranger\'s');
+    assert.equal(normalize('+9000000001', '971').shortPlus, false, 'the missing-91 warning is India\'s alone');
+    assert.equal(normalize('050 123 4567', null), null, 'with guessing off, a national number is refused, never assumed');
+    assert.equal(normalize('447700900123', null).d, '447700900123', 'a full international number still reads as written');
+  });
+
+  test('/locale.js hands the browser the clock the server keeps, and nothing else', async () => {
+    const s = http.createServer(app);
+    await new Promise(r => s.listen(0, '127.0.0.1', r));
+    try {
+      const r = await fetch(`http://127.0.0.1:${s.address().port}/locale.js`);
+      assert.equal(r.status, 200, 'the login screen needs it too, so it sits outside the password gate');
+      assert.match(r.headers.get('content-type'), /javascript/);
+      const body = await r.text();
+      const m = /^window\.WA_LOCALE = (\{.*\});$/m.exec(body);
+      assert.ok(m, body);
+      assert.deepEqual(Object.keys(JSON.parse(m[1])).sort(), ['countryCode', 'quietEnd', 'quietStart', 'tzLabel', 'tzOffsetMs'],
+        'public, so it carries the five display settings and never a token or an id');
+    } finally { s.close(); }
+  });
+
+  test('the browser date block reads the configured offset and agrees with the server under it', () => {
+    const src = fs.readFileSync(require('path').join(__dirname, 'public', 'ui.jsx'), 'utf8');
+    const block = /\/\/ <ist-dates>\n([\s\S]*?)\/\/ <\/ist-dates>/.exec(src)[1];
+    const { stampIST } = new Function('window', `${block}; return { stampIST };`)({ WA_LOCALE: { tzOffsetMs: 4 * 3600000 } });
+    const [, s] = freshWith({ TZ_OFFSET: '+04:00' }, './src/lib/schedule');
+    const at = Date.UTC(2026, 11, 8, 19, 0);
+    assert.equal(stampIST(at), s.istDateTime(at), 'the screen and the server name a moment the same way in any zone');
+  });
+}
 
 console.log('\nC14 — a stored path never reads outside its folder');
 {

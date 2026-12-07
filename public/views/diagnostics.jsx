@@ -266,7 +266,7 @@ function Diagnostics() {
           {/* null is no cap at all, not zero. num(null) would print "0". */}
           <Row label="Cap actually enforced" value={d.warmup.effective === null ? 'none' : num(d.warmup.effective)} />
           <Row label="Sent today" value={`${num(d.warmup.dailyCount)}${d.warmup.effective === null ? ' (uncapped)' : ` / ${num(d.warmup.effective)}`}`} />
-          <Row label="Today (IST)" value={d.warmup.today} />
+          <Row label={`Today (${LOCALE.tzLabel})`} value={d.warmup.today} />
         </CardContent>
       </Card>
 

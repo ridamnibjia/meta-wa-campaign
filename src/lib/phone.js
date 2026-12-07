@@ -1,4 +1,5 @@
 'use strict';
+const { LOCALE } = require('../config');
 
 // Meta requires numbers without a + prefix, e.g. 919000000001 for Indian numbers.
 // Anything already carrying a country code passes through untouched — which is
@@ -15,7 +16,8 @@
 // silent. normalizePhone stays the public, digit-string-or-null contract every
 // other caller in src/ already relies on; neither flag leaves this file except
 // through parseCSV's counts.
-function normalize(raw) {
+// `cc` is the business's DEFAULT_COUNTRY_CODE: India's own shape rules run only for 91, and null guesses nothing.
+function normalize(raw, cc = LOCALE.countryCode) {
   if (!raw) return null;
   let s = String(raw).trim();
   // A user ID is not a number: stripped of letters it dials a stranger (US.1234567890 → 911234567890).
@@ -52,6 +54,7 @@ function normalize(raw) {
   //    missing: the phone's own dialer wants "+" then the local number, and
   //    the country code is the part that gets forgotten.
   const explicitPrefix = /^\+/.test(s) || strippedZeroZero;
+  if (cc !== '91') return normalizeElsewhere(d, explicitPrefix, cc, excelDecimal);
   // Two toll-free rules, independent of each other. This one is raw-digit
   // pattern matching and only trustworthy when the country is UNKNOWN — an
   // explicit + means it is not: +1 860 is Hartford, Connecticut, a real area
@@ -87,6 +90,17 @@ function normalize(raw) {
   return { d, guessed, shortPlus, excelDecimal };
 }
 const normalizePhone = raw => normalize(raw)?.d ?? null;
+
+// Outside India: a trunk zero becomes the business's code (a guess, counted); everything else must already carry its own.
+function normalizeElsewhere(d, explicitPrefix, cc, excelDecimal) {
+  let guessed = false;
+  if (d[0] === '0') {
+    if (!cc) return null;
+    d = cc + d.slice(1); guessed = true;
+  }
+  if (d.length < (explicitPrefix || guessed ? 8 : 11) || d.length > 15) return null;
+  return { d, guessed, shortPlus: false, excelDecimal };
+}
 
 // Only a bare run of digits ending .0 is Excel's decimal; a dotted 06.12.34.56.00 is a separator style.
 const EXCEL_DECIMAL = /^(\+?\d+)\.0+$/;
@@ -339,4 +353,4 @@ function csvField(v) {
   return /[",]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }
 
-module.exports = { normalizePhone, canonicalPhone, isBsuid, personKey, displayId, whoLabel, addressee, parseCSV, csvField };
+module.exports = { normalize, normalizePhone, canonicalPhone, isBsuid, personKey, displayId, whoLabel, addressee, parseCSV, csvField };

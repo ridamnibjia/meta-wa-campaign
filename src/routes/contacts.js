@@ -2,6 +2,7 @@
 const express = require('express');
 const multer  = require('multer');
 const { S, log, todayKey } = require('../state');
+const { LOCALE } = require('../config');
 const { parseCSV, normalizePhone, personKey, displayId, csvField } = require('../lib/phone');
 const contacts = require('../services/contacts');
 const { recipientsForRun, progressForRun } = require('../services/messages');
@@ -75,7 +76,7 @@ router.post('/upload-csv', (req, res, next) => {
     // still hold bare 10-digit numbers with no country code. Said out loud for
     // the same reason as guessedPhone — this list may not even be Indian.
     if (guessedCountry) {
-      log('warn', `CSV — ${guessedCountry} of ${parsed.length} numbers had no country code and were assumed Indian (+91) — check the preview if this list is not Indian`);
+      log('warn', `CSV — ${guessedCountry} of ${parsed.length} numbers had no country code and were assumed to be +${LOCALE.countryCode} — check the preview if some of these people are in another country`);
     }
     // A third, narrower flag: a "+" with only 10 digits is NOT re-guessed — the
     // same shape is a real Singapore, New Zealand or Maldives number — but it

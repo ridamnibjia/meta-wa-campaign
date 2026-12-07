@@ -161,5 +161,45 @@ const MEDIA_LIMITS = {
 // WA_DATA_DIR is, and moves this along with everything else the app writes.
 const UPLOAD_DIR = process.env.WA_UPLOAD_DIR || path.join(DATA_DIR, 'uploads');
 
+// ── The business's own clock, night and country (one server per business, owner decision 2026-12) ──
+// Defaults are India's, so an existing .env changes nothing; a value that does not parse keeps the default and is named at boot.
+// ponytail: a fixed UTC offset, so a zone with daylight saving needs TZ_OFFSET changed twice a year; upgrade is an IANA zone and offsetAt(at).
+const IST_MS = 5.5 * 3600000;
+const offsetText = ms => `${ms < 0 ? '-' : '+'}${String(Math.floor(Math.abs(ms) / 3600000)).padStart(2, '0')}:${String(Math.abs(ms) / 60000 % 60).padStart(2, '0')}`;
+function parseLocale(env = process.env) {
+  const warnings = [];
+  const blank = v => v == null || String(v).trim() === '';
+  const refuse = (key, raw, why) => { warnings.push(`${key}=${JSON.stringify(String(raw))} was ignored — ${why}`); };
+
+  let tzOffsetMs = IST_MS;
+  if (!blank(env.TZ_OFFSET)) {
+    const m = /^([+-])?(\d{1,2})(?::?(\d{2}))?$/.exec(String(env.TZ_OFFSET).trim());
+    const ms = m ? (m[1] === '-' ? -1 : 1) * (Number(m[2]) * 3600000 + Number(m[3] || 0) * 60000) : NaN;
+    if (m && Number(m[3] || 0) < 60 && ms >= -12 * 3600000 && ms <= 14 * 3600000) tzOffsetMs = ms;
+    else refuse('TZ_OFFSET', env.TZ_OFFSET, 'write the offset from UTC, e.g. +05:30 or -03:00; using +05:30');
+  }
+  let tzLabel = tzOffsetMs === IST_MS ? 'IST' : `UTC${offsetText(tzOffsetMs)}`;
+  if (!blank(env.TZ_LABEL)) {
+    if (/^[A-Za-z][A-Za-z0-9+:-]{0,11}$/.test(String(env.TZ_LABEL).trim())) tzLabel = String(env.TZ_LABEL).trim();
+    else refuse('TZ_LABEL', env.TZ_LABEL, `use a short name such as IST or GST; using ${tzLabel}`);
+  }
+  let countryCode = '91';
+  if (!blank(env.DEFAULT_COUNTRY_CODE)) {
+    const raw = String(env.DEFAULT_COUNTRY_CODE).trim().replace(/^\+/, '');
+    if (/^none$/i.test(raw)) countryCode = null;
+    else if (/^[1-9]\d{0,2}$/.test(raw)) countryCode = raw;
+    else refuse('DEFAULT_COUNTRY_CODE', env.DEFAULT_COUNTRY_CODE, 'use 1–3 digits such as 91, or none; using 91');
+  }
+  const hour = (key, fallback) => {
+    if (blank(env[key])) return fallback;
+    const h = Number(String(env[key]).trim());
+    if (Number.isInteger(h) && h >= 0 && h <= 23) return h;
+    refuse(key, env[key], `use a whole hour from 0 to 23; using ${fallback}`);
+    return fallback;
+  };
+  return { tzOffsetMs, tzLabel, countryCode, quietStart: hour('QUIET_START', 23), quietEnd: hour('QUIET_END', 5), warnings };
+}
+const LOCALE = parseLocale();
+
 module.exports = { CFG, PRICES, LIMITS, parsePublicUrl, OPT_OUT_LABEL, QUIET_HOURS, QUIET, FILES, PUBLIC_DIR, MEDIA_DIR, UPLOAD_DIR, ROOT,
-                   DATA_DIR, TIMEOUTS, CLAMAV, MEDIA_LIMITS };
+                   DATA_DIR, TIMEOUTS, CLAMAV, MEDIA_LIMITS, LOCALE, parseLocale };

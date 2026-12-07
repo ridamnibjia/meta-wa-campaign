@@ -15,7 +15,7 @@ Send approved WhatsApp marketing templates to bulk contacts using Meta's officia
 - **Two-way inbox with attachments.** Inbound replies are threaded, and you can reply free-form — text or a file — inside Meta's 24-hour customer-service window. Files come from a reusable library, so one price list is uploaded once and sent to any number of contacts.
 - **Forward every enquiry to a phone.** Settings › Forwarding copies each inbound message — text, photo, PDF, voice note, location — to one person's own WhatsApp, inside their 24-hour window, with a reminder before it pauses. Nothing waiting is lost when it does. Forwards are service messages, never templates: 1,000 delivered a month are free, then they are charged per message.
 - **Campaign history, with a downloadable report.** Every past campaign with its start and end, the message body *as it was sent*, and who was reached, delivered to, read by, or missed and why — plus a one-click spreadsheet of the whole thing: totals per outcome, then every contact with Meta's code, how many times they were tried, and what it means.
-- **A retry ladder that respects the night — and Meta's clock.** A failure about the moment rather than about the number goes back on the queue, entered both from the send response *and* from the late `failed` webhook Meta actually uses. Transient faults retry three hours apart; the per-user marketing cap (`131049`) retries once a day, because Meta asks for 24 hours between attempts and blocks harder when you retry sooner. How many times each retries is yours to set in Settings › Retries (5 and 3 out of the box). Campaigns send only between 05:00 and 23:00 IST, checked against the clock at send time and not only when the deadline is written.
+- **A retry ladder that respects the night — and Meta's clock.** A failure about the moment rather than about the number goes back on the queue, entered both from the send response *and* from the late `failed` webhook Meta actually uses. Transient faults retry three hours apart; the per-user marketing cap (`131049`) retries once a day, because Meta asks for 24 hours between attempts and blocks harder when you retry sooner. How many times each retries is yours to set in Settings › Retries (5 and 3 out of the box). Campaigns send only between 05:00 and 23:00 IST (or the hours and time zone set in `.env`), checked against the clock at send time and not only when the deadline is written.
 - **Storage management.** One page showing what the disk holds, what it is filled with, and what can safely be removed — with a hard line between files you uploaded and customer files under a retention promise.
 - **Cost estimates** before you start and a running spend figure while you send, per Meta's per-message pricing.
 - **Password gate.** The whole API and the socket sit behind one password. Without `APP_PASSWORD` set, the app refuses to serve anything rather than opening up.
@@ -439,7 +439,9 @@ per-user marketing cap.
 
 Campaigns send only between **05:00 and 23:00 IST** — first messages and retries
 alike. A notification at 3am is what gets a business blocked and reported, and
-that feeds the quality rating which gates your messaging limit.
+that feeds the quality rating which gates your messaging limit. Those are the
+defaults for India; a business elsewhere sets its own hours and clock with
+`QUIET_START`, `QUIET_END` and `TZ_OFFSET` in `.env` (see the table in §12).
 
 This is checked twice, because once was not enough:
 
@@ -1270,7 +1272,11 @@ a working default.
 | `PORT` | `3000` | Server port. |
 | `BIND_HOST` | `127.0.0.1` | Interface the server listens on. Auto-detected as `0.0.0.0` on Render (`process.env.RENDER` is set for you there); the Docker image sets it explicitly, since loopback inside a container is unreachable through a published port. Change it only if you know your host needs it — the default is the safe one. |
 | `WA_DATA_DIR` | the app directory | Where `wa.db`, `warmup.json`, `campaign.json` and the other state files live. The Docker image sets this to `/data`, the mounted volume; outside Docker, leave it unset unless you specifically want state kept somewhere other than the checkout. |
-| `WA_QUIET_HOURS` | on | Set to `0` to let campaigns send between 23:00 and 05:00 IST. Deliberately env-only — there is no UI switch, because night notifications are what get a number blocked and reported. |
+| `WA_QUIET_HOURS` | on | Set to `0` to let campaigns send during the quiet hours below. Deliberately env-only — there is no UI switch, because night notifications are what get a number blocked and reported. |
+| `TZ_OFFSET` | `+05:30` | The business's offset from UTC, e.g. `+04:00` or `-03:00`. Drives "today" for the daily cap and warm-up, the quiet hours, and every date and time the app shows. A fixed offset: a zone with daylight saving has to change it twice a year. |
+| `TZ_LABEL` | `IST` (or `UTC±hh:mm` for any other offset) | Short name shown after times, e.g. `GST`. |
+| `QUIET_START` / `QUIET_END` | `23` / `5` | Campaigns send only between `QUIET_END`:00 and `QUIET_START`:00 in the business's time; anything due at night waits for `QUIET_END`:00. Whole hours, 0–23. |
+| `DEFAULT_COUNTRY_CODE` | `91` | The country a number with no country code is assumed to be in, and counted as a guess on the upload screen. With `91`, India's own rules apply (a bare 10-digit mobile, a leading 0, toll-free lines refused). Any other code only replaces a leading 0; `none` guesses nothing and refuses numbers without a country code. |
 | `PUBLIC_URL` | unset | The public `https://` address this app is reached at (e.g. `https://wa.example.com`). Used only to build download links for forwarded files WhatsApp will not carry. Must be `https://` with no credentials, query or fragment; anything else leaves links off and the boot log says so. |
 
 ### Backup (`scripts/backup.sh` only — the app never reads these)

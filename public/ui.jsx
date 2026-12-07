@@ -39,7 +39,8 @@ const idLabel = (key, username) => (isBsuidKey(key) ? (username ? `@${username}`
 // </identity>
 
 // <ist-dates>
-const IST_MS = 5.5 * 3600000;
+// The business's offset from /locale.js (TZ_OFFSET in .env); IST when the page has none.
+const IST_MS = typeof window !== 'undefined' && Number.isFinite(window.WA_LOCALE?.tzOffsetMs) ? window.WA_LOCALE.tzOffsetMs : 5.5 * 3600000;
 const IST_DAY_NAMES   = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const IST_MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const istClockOf = ist => {
@@ -63,6 +64,11 @@ const whenIST = (ms, now = Date.now()) => {
   return stampIST(ms);
 };
 // </ist-dates>
+// The rest of the business's settings for copy: its zone's name, its night and the country a bare number is guessed into.
+const LOCALE = { tzLabel: 'IST', countryCode: '91', quietStart: 23, quietEnd: 5, ...(window.WA_LOCALE || {}) };
+const hourLabel = h => `${h % 12 || 12}:00 ${h < 12 ? 'am' : 'pm'}`;
+const QUIET_SENTENCE = `between ${hourLabel(LOCALE.quietEnd)} and ${hourLabel(LOCALE.quietStart)} ${LOCALE.tzLabel}`;
+const PHONE_HINT = LOCALE.countryCode ? `+${LOCALE.countryCode}…` : '+<country code>…';
 
 // ── Card ───────────────────────────────────────────────────────────────────────
 const Card = ({ className, children, ...p }) => (

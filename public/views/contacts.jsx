@@ -187,7 +187,7 @@ function Contacts() {
           </div>
         </div>
         <div className="mt-2 flex flex-wrap items-center gap-2">
-          <Input className="h-8 w-48 font-mono text-xs" placeholder="+91 98765 43210" value={add}
+          <Input className="h-8 w-48 font-mono text-xs" placeholder={`${PHONE_HINT.replace('…', '')} 98765 43210`} value={add}
                  onChange={e => setAdd(e.target.value)}
                  onKeyDown={e => { if (e.key === 'Enter' && add) { edit({ add: [add] }, 'Added to the disabled list.'); setAdd(''); } }} />
           <Button size="sm" variant="outline" disabled={!add || busy}

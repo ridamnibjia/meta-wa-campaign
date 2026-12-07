@@ -9,7 +9,7 @@ const fs         = require('fs');
 const path       = require('path');
 const { Server } = require('socket.io');
 
-const { CFG, PUBLIC_DIR, FILES, MEDIA_DIR, UPLOAD_DIR } = require('./src/config');
+const { CFG, PUBLIC_DIR, FILES, MEDIA_DIR, UPLOAD_DIR, LOCALE } = require('./src/config');
 const { S, setIO, log }   = require('./src/state');
 const auth   = require('./src/middleware/auth');
 const routes = require('./src/routes');
@@ -73,6 +73,12 @@ app.use(express.urlencoded({ extended: true }));
 
 // The frontend is public: it is a login screen until the API says otherwise.
 if (fs.existsSync(PUBLIC_DIR)) app.use(express.static(PUBLIC_DIR));
+// The business's clock and country for the browser, loaded before ui.jsx; display settings only, never a credential.
+app.get('/locale.js', (req, res) => {
+  const { tzOffsetMs, tzLabel, countryCode, quietStart, quietEnd } = LOCALE;
+  res.type('application/javascript').set('Cache-Control', 'no-cache')
+    .send(`window.WA_LOCALE = ${JSON.stringify({ tzOffsetMs, tzLabel, countryCode, quietStart, quietEnd })};\n`);
+});
 
 // Exempt from the password so the Docker healthcheck keeps working. It reveals
 // nothing an unauthenticated caller could use.
@@ -140,6 +146,7 @@ if (!CFG.phoneNumberId) console.warn('[WARN] PHONE_NUMBER_ID not set in .env');
 if (!CFG.appSecret)     console.warn('[WARN] APP_SECRET not set — /webhook will REJECT every POST from Meta');
 if (!CFG.appPassword)   console.warn('[WARN] APP_PASSWORD not set — the API is LOCKED until you set one in .env');
 if (process.env.PUBLIC_URL && !CFG.publicUrl) console.warn('[WARN] PUBLIC_URL must be a plain https:// address — forwarded zip files will arrive as notes, not download links, until it is');
+for (const w of LOCALE.warnings) console.warn(`[WARN] ${w}`);
 {
   const v = require('./src/services/graph').apiVersionWarning();
   if (v) console.warn(`[WARN] ${v}`);

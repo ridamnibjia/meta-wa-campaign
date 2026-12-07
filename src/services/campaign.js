@@ -14,7 +14,7 @@ const { recordOutbound, funnelForRun, startRun, buildRun, nextPending,
 const { sanitizeParam, renderBody } = require('./templates');
 const { explainError, skipDisposition, haltsCampaign, disableReasonFor,
         RETRY_BACKOFF_MS, RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition } = require('../lib/errors');
-const { deferIfQuiet, nextIstMidnight, istDateTime } = require('../lib/schedule');
+const { deferIfQuiet, nextIstMidnight, istDateTime, quietSentence } = require('../lib/schedule');
 const { graphHeaders, fetchAccountInfo } = require('./graph');
 const { headerComponent } = require('./media');
 
@@ -816,7 +816,7 @@ async function campaignLoop() {
     if (gate > Date.now()) {
       S.phase = 'paused';
       S.nightPauseUntil = gate;
-      S.pauseReason = `Night pause — campaigns send only between 5:00 am and 11:00 pm IST. Sending resumes at ${istDateTime(gate)}.`;
+      S.pauseReason = `Night pause — campaigns send only ${quietSentence()}. Sending resumes at ${istDateTime(gate)}.`;
       log('info', S.pauseReason);
       saveCampaignNow(); broadcast();
       await sleepUntil(gate);

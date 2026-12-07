@@ -3,13 +3,14 @@
 // Date.now() — every answer is a function of the timestamp handed in, which is
 // what lets test.js assert on 3am without waiting until 3am. The one setting it
 // reads is QUIET_HOURS, a constant fixed at boot.
-const { QUIET } = require('../config');
+const { QUIET, LOCALE } = require('../config');
 
 // IST is UTC+05:30 and has no daylight saving, so the whole zone is this one
 // constant. Offsetting a UTC instant by it produces a Date whose *UTC* fields
 // read as IST wall-clock time, which is the only reliable way to ask "what hour
 // is it in India" on a server that may be running in any zone.
-const IST_OFFSET_MS = 5.5 * 3600000;
+// The business's offset from .env (TZ_OFFSET); IST unless set. The IST_ names stay: they are the app's word for "the business's clock".
+const IST_OFFSET_MS = LOCALE.tzOffsetMs;
 
 // A retry that lands at 3am wakes a dealer up. Delivery works fine; what breaks
 // is the quality rating, because night notifications are what people block and
@@ -23,7 +24,8 @@ const IST_OFFSET_MS = 5.5 * 3600000;
 // owner wants the morning's sends to start at 05:00. A night of deferred
 // retries therefore all comes due at 05:00 and goes out at the loop's own pace
 // from there (delaySec apart), which is the stagger that is left.
-const QUIET_WINDOW = Object.freeze({ start: 23, end: 5, resumeAt: 5 });
+// QUIET_START / QUIET_END in .env move it for a business elsewhere; sending resumes when the quiet hours end.
+const QUIET_WINDOW = Object.freeze({ start: LOCALE.quietStart, end: LOCALE.quietEnd, resumeAt: LOCALE.quietEnd });
 function deferPastQuietHours(at, { start = QUIET_WINDOW.start, end = QUIET_WINDOW.end,
                                    resumeAt = QUIET_WINDOW.resumeAt } = {}) {
   const ist  = new Date(at + IST_OFFSET_MS);
@@ -100,6 +102,10 @@ function istDateTime(ms) {
   return `${IST_DAYS[ist.getUTCDay()]} ${ist.getUTCDate()} ${IST_MONTHS[ist.getUTCMonth()]}, ${istClock(ist)}`;
 }
 
+// "between 5:00 am and 11:00 pm IST": the one sentence every screen and pause reason uses for the sending window.
+const hourText = h => `${h % 12 || 12}:00 ${h < 12 ? 'am' : 'pm'}`;
+const quietSentence = () => `between ${hourText(QUIET_WINDOW.end)} and ${hourText(QUIET_WINDOW.start)} ${LOCALE.tzLabel}`;
+
 // The IST calendar month holding `at`, moved by `shift` months: Meta resets the free service count at IST midnight on the 1st.
 function istMonth(at = Date.now(), shift = 0) {
   const ist = new Date(Number(at) + IST_OFFSET_MS);
@@ -114,4 +120,4 @@ function istMonth(at = Date.now(), shift = 0) {
 }
 
 module.exports = { deferPastQuietHours, deferIfQuiet, QUIET_WINDOW, IST_OFFSET_MS, startOfIstDay, nextIstMidnight,
-                   istDateTime, istMonth };
+                   istDateTime, istMonth, quietSentence, hourText };
