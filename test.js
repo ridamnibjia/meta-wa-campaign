@@ -13046,7 +13046,8 @@ test('the repo carries an MIT license, so a self-hoster has a right to run it', 
 test('CI runs the real suite on both supported Node lines, and a high advisory in a production dependency fails the build', () => {
   const wf = fsx.readFileSync(pathx.join(__dirname, '.github', 'workflows', 'test.yml'), 'utf8');
   assert.match(wf, /^on:\s*\[push, *pull_request\]/m, 'a fork PR that never runs the suite is how a regression reaches main unseen');
-  assert.match(wf, /actions\/setup-node@v4/, 'pin the action major version, or a v5 someday changes behaviour under everyone at once');
+  assert.match(wf, /actions\/checkout@v\d+\s/, 'pin the action major version, or the next major changes behaviour under everyone at once');
+  assert.match(wf, /actions\/setup-node@v\d+\s/, 'pin the action major version, or the next major changes behaviour under everyone at once');
   assert.match(wf, /node:\s*\['22',\s*'24'\]/, 'node:sqlite needs 22.5+, and 24 is the line production moves to next');
   assert.match(wf, /run:\s*npm ci/, 'ci must install from the lockfile exactly, not npm install\'s "close enough"');
   assert.match(wf, /run:\s*npm test/, 'the whole point of the workflow');

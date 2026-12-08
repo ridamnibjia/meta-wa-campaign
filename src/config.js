@@ -1,7 +1,7 @@
 'use strict';
 // Every environment-derived value lives here. Nothing in this file imports from
 // the rest of the app, which is what lets every other module depend on it.
-require('dotenv').config();
+require('dotenv').config({ quiet: true }); // dotenv 17+ prints a line on every start unless told not to
 
 const path = require('path');
 
