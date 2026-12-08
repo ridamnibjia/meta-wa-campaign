@@ -13,7 +13,7 @@ const { recordOutbound, funnelForRun, startRun, buildRun, nextPending,
         finishEstimate, runLabelOf, runParams, setRunParams, callbackTag, claimHeldFor,
         testSendsSince, recordCampaignSend, skipDisabledPending } = require('./messages');
 const { paramsFor, extraComponents, renderBody } = require('./templates');
-const { explainError, skipDisposition, haltsCampaign, disableReasonFor, requestNeverSent, retryAfterMs,
+const { explainError, explainFor, usMarketingPause, skipDisposition, haltsCampaign, disableReasonFor, requestNeverSent, retryAfterMs,
         BREAKER_RUN, tripsBreaker, META_ERRORS,
         RETRY_BACKOFF_MS, RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition } = require('../lib/errors');
 const { deferIfQuiet, nextIstMidnight, istDateTime, quietSentence } = require('../lib/schedule');
@@ -285,7 +285,7 @@ async function sendTemplate(contact, { set = paramSet(), tag = null, runId = nul
                : SKIPPABLE.includes(subcode) ? subcode
                : code === 100 && subcode === 33 ? 33
                : code;
-    const hint = explainError(eff) || explainError(code) || explainError(subcode);
+    const hint = explainFor(eff, contact.dialStr) || explainError(code) || explainError(subcode);
     if (SKIPPABLE.includes(eff)) {
       return { ok: false, skip: true, error: msg, errorCode: eff, hint };
     }
@@ -367,6 +367,8 @@ const who = contact => contact.name || `+${contact.dialStr}`;
 // null run — a row that matches nothing, so the retry is simply lost.
 function scheduleRetry(contact, row, result, n, runId = S.currentRunId) {
   if (skipDisposition(result.errorCode) !== 'retry' && !result.isTransient) return false;
+  // Meta's US marketing pause arrives as the per-person cap, and a day-apart retry cannot lift it.
+  if (usMarketingPause(result.errorCode, contact.dialStr)) return false;
   // The counts in force now (Settings › Retries) — the same object the webhook
   // entrance and the finish estimate ask with.
   const { ladder, made, exhausted } = ladderPosition(row, result.errorCode, retryCounts());
@@ -542,6 +544,12 @@ function handleDeliveryFailure({ waId, runId, wamid, code }) {
   // rebuilt. Nothing to put back.
   if (!row || row.wamid !== wamid) return 'stale';
 
+  // The US marketing pause looks like the per-person cap; it is reported once and never retried.
+  if (usMarketingPause(code, waId)) {
+    log('warn', `${displayId(waId)} — not delivered: Meta does not deliver marketing templates to US numbers [${code}]. Not retried.`);
+    return 'usPause';
+  }
+
   const { ladder, made, exhausted } = ladderPosition(row, code, retryCounts());
   if (exhausted) {
     // This code's whole ladder is spent, or the contact has used up the total
@@ -577,6 +585,7 @@ function handleDeliveryFailure({ waId, runId, wamid, code }) {
 function wouldTryAgain(result, row) {
   if (haltsCampaign(result.errorCode, result.subcode) || result.rateLimit || result.transient) return true;
   return (skipDisposition(result.errorCode) === 'retry' || !!result.isTransient)
+    && !usMarketingPause(result.errorCode, row.phone)
     && !ladderPosition(row, result.errorCode, retryCounts()).exhausted;
 }
 

@@ -225,6 +225,35 @@ function socketAuth(socket, next) {
 const safeRecord = entry => { try { audit.record(entry); } catch (e) { log('warn', `audit entry not written: ${e.message}`); } };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+// Wrong passwords one session may give for a protected setting before it is signed out: a stolen session should not get to keep guessing.
+const CONFIRM_WRONG_MAX = 5;
+// The password again before a change that swaps credentials or redirects messages (C9); guesses share the sign-in limit per caller.
+function confirmPassword(req, what) {
+  const supplied = req.body?.password;
+  if (supplied == null || supplied === '') {
+    return { ok: false, status: 403, needsPassword: true, error: `Enter the dashboard password to change ${what}.` };
+  }
+  const ip = ipOf(req);
+  if (rateLimited(ip)) return { ok: false, status: 429, needsPassword: true, error: 'Too many password attempts. Wait 15 minutes and try again — nothing was changed.' };
+  const s = sessions.get(req.sessionToken);
+  const actor = actorOf(s, req);
+  if (checkPassword(supplied)) {
+    clearAttempts(ip);
+    if (s) s.wrongConfirms = 0;
+    return { ok: true };
+  }
+  const wrong = s ? (s.wrongConfirms = (s.wrongConfirms || 0) + 1) : CONFIRM_WRONG_MAX;
+  safeRecord({ actor, action: `Wrong password to change ${what}`, status: 403 });
+  if (wrong >= CONFIRM_WRONG_MAX) {
+    log('warn', `signed a session out from ${ip} after ${CONFIRM_WRONG_MAX} wrong passwords for a protected setting`);
+    safeRecord({ actor, action: 'Signed out after repeated wrong passwords', status: 401 });
+    destroySession(req.sessionToken);
+    return { ok: false, status: 401, authRequired: true, error: 'Wrong password too many times — this browser has been signed out.' };
+  }
+  log('warn', `wrong password from ${ip} for a protected setting — nothing was changed`);
+  return { ok: false, status: 403, needsPassword: true, error: 'Wrong password — nothing was changed.' };
+}
+
 function mount(app) {
   app.post('/api/login', async (req, res) => {
     if (!isConfigured()) {
@@ -287,7 +316,7 @@ function mount(app) {
 }
 
 module.exports = {
-  mount, requireAuth, socketAuth, checkPassword, isConfigured, passwordWeakness,
+  mount, requireAuth, socketAuth, checkPassword, confirmPassword, CONFIRM_WRONG_MAX, isConfigured, passwordWeakness,
   createSession, validSession, getSession, destroySession, revokeOthers, readCookie, SESSION_COOKIE,
   deviceOf, callerKey, UNSAFE, SESSION_IDLE_MS,
   // socket.io's allowRequest reuses this: CORS never applies to a WebSocket upgrade.

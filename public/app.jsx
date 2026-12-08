@@ -476,7 +476,7 @@ function App() {
     // shortPlus (item 6b) rides beside guessedCountry the same way — a number
     // this likely to be wrong is worth a second look even though it was never
     // rewritten.
-    setContacts({ count: r.count, sample: r.sample, file: file.name,
+    setContacts({ count: r.count, sample: r.sample, file: file.name, usNumbers: r.usNumbers || 0,
                   breakdown: { duplicates: r.duplicates || 0, skipped: r.skipped || 0,
                                newCount: r.newCount ?? null, guessedCountry: r.guessedCountry || 0,
                                guessedPhone: r.guessedPhone || null, shortPlus: r.shortPlus || 0,

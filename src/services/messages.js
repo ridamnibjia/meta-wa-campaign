@@ -1,11 +1,11 @@
 'use strict';
 const { db } = require('../lib/db');
 const { S, flags, retryCounts, campaignActive, log } = require('../state');
-const { explainError, skipDisposition, SENDER_LEVEL, disableReasonFor,
+const { explainError, explainFor, skipDisposition, SENDER_LEVEL, disableReasonFor,
         retryPosition, retryReason, retryExplanation, lastTryIfRefused } = require('../lib/errors');
 const { deferIfQuiet, istDateTime, sqlDayShift } = require('../lib/schedule');
 const { noteServiceThresholds } = require('./servicecount');
-const { displayId } = require('../lib/phone');
+const { displayId, isUsNumber } = require('../lib/phone');
 
 // An unknown ID is usually a message this server never sent — traffic from
 // another tool on the same number, or a status from before the SQL store. But
@@ -219,7 +219,7 @@ function applyStatus(status) {
     }
     const code  = status.errors?.[0]?.code ?? null;
     const title = status.errors?.[0]?.title ?? null;
-    const hint  = explainError(code);
+    const hint  = explainFor(code, row.wa_id);
     // markFailed always runs — a later failure webhook can carry a better
     // error code/title than an earlier one — but failLog and the operator log
     // are gated on the transition INTO 'failed'. Meta redelivers, and unlike
@@ -1179,6 +1179,9 @@ function progressForRun(runId) {
 
 const billableForRun  = runId => (runId == null ? 0 : billableQ.get(runId).n || 0);
 const skippedForRun   = runId => (runId == null ? [] : skippedQ.all(runId));
+const untriedPhonesQ  = db.prepare('SELECT phone FROM run_recipients WHERE run_id = ? AND wamid IS NULL AND skipped_reason IS NULL');
+// People this run has yet to try who have US numbers, for the warning at Start.
+const usUntriedCount  = runId => (runId == null ? 0 : untriedPhonesQ.all(runId).filter(r => isUsNumber(r.phone)).length);
 
 // Every contact in the run with the bucket the funnel counted them in, plus the
 // sentence explaining what happened. Composed here rather than in the browser
@@ -1202,7 +1205,7 @@ function recipientsForRun(runId) {
     // A waiting row's sentence counts the tries actually left (retryExplanation);
     // the static META_ERRORS text names a fixed "how many more" that is only
     // true at the first refusal.
-    explanation: r.skipped_reason === 'retry' ? retryExplanation(r, retryCounts()) : explainError(r.code),
+    explanation: r.skipped_reason === 'retry' ? retryExplanation(r, retryCounts()) : explainFor(r.code, r.phone),
     // Where a waiting contact stands — "Try 2 of 4", and why. Computed here, from
     // the ladder the loop will actually walk (lib/errors.js), rather than in the
     // browser, which does not know the ladders and must not grow a copy of them.
@@ -1442,7 +1445,7 @@ function runDetail(runId) {
     // lib/errors.js is the one table that turns a Meta code into "what happened
     // — what to do" and it lives on this side. A second copy in the browser
     // would be a second thing to update when Meta adds a code.
-    skips: skippedForRun(id).map(s => ({ ...s, explanation: explainError(s.error_code) })),
+    skips: skippedForRun(id).map(s => ({ ...s, explanation: explainFor(s.error_code, s.phone) })),
   };
 }
 
@@ -1455,7 +1458,7 @@ module.exports = {
   recordRecipientRetry, recordRecipientStopped, requeueFailedRecipient, recipientFor, runExists,
   discardUnstartedRun, runWalked, closeOutRun, runStopped,
   nextRetryForRun, finishEstimate, runLabelOf, lastRunSummary, sentSince, slotFreesAt, SLOT_FREES_SQL, sendingDays, strandedWork,
-  progressForRun, funnelForRun, bucketOf, skippedForRun, recipientsForRun, billableForRun,
+  progressForRun, funnelForRun, bucketOf, skippedForRun, usUntriedCount, recipientsForRun, billableForRun,
   waIdForWamid, UNPROCESSED_COUNT_SQL, SENT_SINCE_SQL, testSendsSince,
   senderThrottleUntil, SENDER_THROTTLE_SQL, NEXT_UNTRIED_SQL, NEXT_DUE_RETRY_SQL, WAITING_ROWS_SQL,
 };

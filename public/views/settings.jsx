@@ -7,6 +7,8 @@ function SettingsView() {
   const [settings, setSettings] = useState({ delaySec: 2, dailyCap: 0 });
   const [prices,   setPrices]   = useState({ MARKETING: 0, UTILITY: 0, AUTHENTICATION: 0, currency: '₹' });
   const [creds,    setCreds]    = useState({ phoneId: '', token: '', wabaId: '' });
+  // { card, message, retry } while the server wants the password for a guarded change (token, IDs, forwarding number).
+  const [confirm,  setConfirm]  = useState(null);
   // { msg, ok } | null — ok picks the badge's tone, so a network failure does
   // not flash the same green pill a real save does.
   const [saved,    setSaved]    = useState(null);
@@ -71,6 +73,13 @@ function SettingsView() {
   }, [account]);
 
   const flash = (msg, ok = true) => { setSaved({ msg, ok }); setTimeout(() => setSaved(null), 2500); };
+  // A guarded change asks for the password inside its own card, then sends the same change again with it.
+  const postGuarded = async (card, body, retry) => {
+    const r = await api.post('/api/config', body).catch(() => ({ ok: false, error: 'Network error — nothing was saved' }));
+    setConfirm(r.needsPassword ? { card, message: r.error, retry } : c => (c?.card === card ? null : c));
+    return r;
+  };
+  const withPassword = password => (password ? { password } : {});
 
   const savePacing = async () => {
     const r = await api.post('/api/config', { delaySec: settings.delaySec, dailyCap: settings.dailyCap })
@@ -92,26 +101,33 @@ function SettingsView() {
   // half-typed number must not be what stops someone switching forwarding
   // off — and the form too when turning ON, so a number typed and not yet
   // saved is what it switches on with.
-  const saveForwarding = async (patch = {}) => {
+  const saveForwarding = async (patch = {}, password) => {
     const body = patch.forwardEnabled === false ? patch
-      : { forwardTo: fwd.to, forwardRemindMins: fwd.remindMins, ...patch };
-    const r = await api.post('/api/config', body)
-      .catch(() => ({ ok: false, error: 'Network error — nothing was saved' }));
-    flash(r.ok ? 'Forwarding saved' : r.error, r.ok);
+      : { forwardTo: fwd.to, forwardRemindMins: fwd.remindMins, ...patch, ...withPassword(password) };
+    const r = await postGuarded('fwd', body, pw => saveForwarding(patch, pw));
+    if (!r.needsPassword) flash(r.ok ? 'Forwarding saved' : r.error, r.ok);
     loadFwd();
+  };
+  const cancelForwarding = () => {
+    setConfirm(null);
+    setFwd({ to: ss.config?.forwardTo ? `+${ss.config.forwardTo}` : '', remindMins: String(ss.config?.forwardRemindMins ?? 120) });
   };
   const savePrices = async () => {
     const r = await api.post('/api/config', { prices })
       .catch(() => ({ ok: false, error: 'Network error — nothing was saved' }));
     flash(r.ok ? 'Rates saved for this session' : r.error, r.ok);
   };
-  const saveCreds = async () => {
-    const r = await api.post('/api/config', { phoneNumberId: creds.phoneId, accessToken: creds.token, wabaId: creds.wabaId })
-      .catch(() => ({ ok: false, error: 'Network error — nothing was saved' }));
-    // r.ok checked first: a network failure has no `configured` field either,
-    // and reading it directly read that absence as "saved — still
-    // incomplete" about a save that never reached the server at all.
+  const saveCreds = async password => {
+    const body = { phoneNumberId: creds.phoneId, accessToken: creds.token, wabaId: creds.wabaId, ...withPassword(password) };
+    const r = await postGuarded('creds', body, saveCreds);
+    if (r.needsPassword) return;
+    // r.ok first: a network failure has no `configured` field, and reading its absence said "still incomplete" about a save that never arrived.
     flash(r.ok ? (r.configured ? 'Credentials saved' : 'Saved — still incomplete') : r.error, r.ok);
+    if (r.ok) setCreds(c => ({ ...c, token: '' }));
+  };
+  const cancelCreds = () => {
+    setConfirm(null);
+    setCreds({ phoneId: account?.phoneNumberId || '', token: '', wabaId: account?.wabaId || '' });
   };
 
   const eta  = Math.max(1, Math.round((ss.total || 0) * settings.delaySec / 60));
@@ -271,6 +287,7 @@ function SettingsView() {
                      onChange={e => setFwd(p => ({ ...p, remindMins: e.target.value }))} />
             </Field>
           </div>
+          {confirm?.card === 'fwd' && <PasswordConfirm message={confirm.message} onConfirm={confirm.retry} onCancel={cancelForwarding} />}
           <ForwardingStatus st={fwdStatus} />
           <ServiceHistory months={fwdStatus?.service} />
           <p className="text-xs text-muted-foreground">
@@ -405,19 +422,43 @@ function SettingsView() {
         </CardHeader>
         <CardContent className="space-y-3">
           <Field label="Phone Number ID">
-            <Input className="font-mono" value={creds.phoneId} onBlur={saveCreds}
+            <Input className="font-mono" value={creds.phoneId} onBlur={() => saveCreds()}
                    onChange={e => setCreds(c => ({ ...c, phoneId: e.target.value }))} />
           </Field>
           <Field label="Access Token" hint="Leave blank to keep the server's token">
-            <Input className="font-mono" type="password" placeholder="EAAB…" value={creds.token} onBlur={saveCreds}
+            <Input className="font-mono" type="password" placeholder="EAAB…" value={creds.token} onBlur={() => saveCreds()}
                    onChange={e => setCreds(c => ({ ...c, token: e.target.value }))} />
           </Field>
           <Field label="WABA ID">
-            <Input className="font-mono" value={creds.wabaId} placeholder="auto-resolved" onBlur={saveCreds}
+            <Input className="font-mono" value={creds.wabaId} placeholder="auto-resolved" onBlur={() => saveCreds()}
                    onChange={e => setCreds(c => ({ ...c, wabaId: e.target.value }))} />
           </Field>
+          {confirm?.card === 'creds' && <PasswordConfirm message={confirm.message} onConfirm={confirm.retry} onCancel={cancelCreds} />}
         </CardContent>
       </Card>
+    </div>
+  );
+}
+
+// The dashboard password, asked inside the card whose change needs it; cleared after every try.
+function PasswordConfirm({ message, onConfirm, onCancel }) {
+  const [pw, setPw] = useState('');
+  const [busy, setBusy] = useState(false);
+  const go = async () => {
+    if (!pw || busy) return;
+    setBusy(true);
+    try { await onConfirm(pw); } finally { setBusy(false); setPw(''); }
+  };
+  return (
+    <div className="space-y-2 rounded-md border border-warning/50 bg-warning/10 p-3">
+      <p className="text-xs font-medium">{message}</p>
+      <p className="text-[11px] text-muted-foreground">Asked again for changes that move messages or credentials, so a signed-in browser left open cannot make them alone.</p>
+      <div className="flex flex-wrap gap-2">
+        <Input type="password" autoComplete="current-password" placeholder="Dashboard password" className="max-w-xs"
+               value={pw} onChange={e => setPw(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') go(); }} />
+        <Button size="sm" onClick={go} disabled={!pw || busy}>Confirm</Button>
+        <Button size="sm" variant="outline" onClick={onCancel}>Cancel</Button>
+      </div>
     </div>
   );
 }

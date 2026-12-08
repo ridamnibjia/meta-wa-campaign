@@ -7,12 +7,12 @@ const { isDisabled, markMessaged, getRow } = require('../services/contacts');
 const { W, effectiveCap, graduated, capWindow, warmupDay, adoptQuality } = require('../services/warmup');
 const { recordOutbound, progressForRun, skippedForRun, listRuns, runDetail,
         closeOutRun, runStopped, runWalked, discardUnstartedRun,
-        restampRun, runTemplate } = require('../services/messages');
+        restampRun, runTemplate, usUntriedCount } = require('../services/messages');
 const { normalizePhone, displayId } = require('../lib/phone');
 const { validateTemplate, adoptTemplate, renderBody } = require('../services/templates');
 const { fetchAccountInfo } = require('../services/graph');
 const { getAsset } = require('../services/media');
-const { skipDisposition, explainError, retryPosition, retryReason, retryExplanation } = require('../lib/errors');
+const { skipDisposition, explainFor, usMarketingPause, retryPosition, retryReason, retryExplanation } = require('../lib/errors');
 const { istDateTime } = require('../lib/schedule');
 const {
   sendTemplate, missingParams, missingExtras, startLoop, saveCampaignNow, clearCampaignFile,
@@ -236,6 +236,9 @@ router.post('/start', async (req, res) => {
       ? `No daily cap — this number has ${W.enabled ? 'finished its warm-up' : 'warm-up switched off'} and no cap of your own is set, so Meta's messaging tier is the only limit`
       : `Warm-up complete — today's ceiling is your own cap of ${cap}`);
   }
+  // Said before the first send, not discovered in the report: these sends will come back refused.
+  const us = S.config.templateCategory === 'MARKETING' ? usUntriedCount(runId) : 0;
+  if (us) log('warn', `${us} contact${us === 1 ? ' has a US number' : 's have US numbers'} — Meta does not deliver marketing templates to US numbers, so ${us === 1 ? 'it' : 'they'} will come back refused (131049) and will not be retried. Genuine utility messages and your replies still reach them.`);
   startLoop();
   res.json({ ok: true });
 });
@@ -371,7 +374,7 @@ function detailFor(r, active, stop = null) {
     // them — and nothing was billed.
     const n = r.attempts || 0;
     const last = n && r.error_code != null
-      ? ` The last try came back: ${explainError(r.error_code) || `code ${r.error_code}`}` : '';
+      ? ` The last try came back: ${explainFor(r.error_code, r.phone) || `code ${r.error_code}`}` : '';
     return n
       ? `Tried ${n}×, then ${stoppedSentence(stop)} — not tried again.${last}`
       : `Never sent — ${stoppedSentence(stop)} before the campaign reached them. Nothing was billed.`;
@@ -386,7 +389,7 @@ function detailFor(r, active, stop = null) {
       ? `Tried ${r.attempts}×, then the contact was switched off before the next attempt.`
       : 'Switched off before this run was built — nothing was attempted, and nothing was billed.';
   }
-  const meaning = explainError(r.error_code)
+  const meaning = explainFor(r.error_code, r.phone)
     || `Meta returned code ${r.error_code ?? 'none'}, which this app has no description for. Look it up in Meta's error reference before deciding what to do.`;
   // "Try 2 of 4 · next Wed 21 Oct, 1:55 pm · Meta's per-person marketing
   // limit" for a contact the ladder will reach again. The count is on the
@@ -426,11 +429,12 @@ router.get('/campaign/skips', (req, res) => {
     const key = r.skipped_reason === 'disabled' ? 'disabled'
               : r.skipped_reason === 'retry'    ? 'waiting'
               : r.skipped_reason === 'stopped'  ? 'stopped'
+              : usMarketingPause(r.error_code, r.phone) ? 'usPause'
               : skipDisposition(r.error_code);
     (groups[key] ||= []).push({
       phone: r.phone, name: r.name,
       reason: r.skipped_reason, code: r.error_code,
-      explanation: explainError(r.error_code),
+      explanation: explainFor(r.error_code, r.phone),
       detail: detailFor(r, active, stop),
       // A disabled row is usually never sent to — attempt count zero — except
       // one the ladder reached first and the opt-out interrupted, whose count
@@ -456,6 +460,7 @@ router.get('/campaign/skips', (req, res) => {
       waiting:      groups.waiting      || [],
       stopped:      groups.stopped      || [],
       retry:        groups.retry        || [],
+      usPause:      groups.usPause      || [],
       fix:          groups.fix          || [],
       permanent:    groups.permanent    || [],
       disabled:     groups.disabled     || [],
