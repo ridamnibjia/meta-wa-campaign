@@ -486,7 +486,7 @@ function App() {
 
   const ctx = {
     api, session, signOut, dark, setDark, connected,
-    ss, account, contacts, setContacts, templates, setTemplates, picked, setPicked,
+    ss, account, setAccount, contacts, setContacts, templates, setTemplates, picked, setPicked,
     pickedLang, setPickedLang, tmplLockMsg,
     params, setParams, paramsError, tmplErr, logs, setLogs, failLog, setFailLog,
     threads, setThreads, active, vars, extras, flushParams, loadTemplates, loadInbox, uploadCSV,

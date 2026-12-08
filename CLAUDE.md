@@ -1561,6 +1561,11 @@ Caribbean nations); US territories count as US. `ponytail:` the list is fixed,
 so a new Canadian overlay reads as US until added — extra codes on the list are
 harmless (they fall back to the ordinary ladder). The upload and stage routes
 return `usNumbers` and log it; `/start` warns only for a MARKETING template.
+Contacts the old code had already parked on 131049's ladder are closed once at
+boot by `repair.js:closeUsRetries` (marker `us-marketing-pause`), before the
+resume grace timer: `'failed'` with their code, and `attempts - 1`, because a
+waiting row reads `attempts` as tries made and a failed row reads
+`attempts + 1`.
 
 **Credentials and the forwarding number need the password again (C9).**
 `/api/config` asks `auth.confirmPassword` before its first write when the access
@@ -1575,7 +1580,12 @@ the guard before the first write — the daily cap used to be checked after the
 token was written. The screen asks inside the card (`PasswordConfirm`) and
 resends the same body with `password`, which the audit trail redacts by key. A
 blur handler must be `() => saveCreds()`: `onBlur={saveCreds}` would post the
-event as the password.
+event as the password. A successful `/api/config` answers with the Phone Number
+ID and WABA ID now in force (never the token), and Settings writes them into
+the app-wide `account`: that object is fetched once at sign-in and the form
+re-seeds from it on every visit and on Cancel, so without the write-back the
+next blur sent the OLD ID — a silent revert before this guard, a password
+prompt for one after it.
 
 ## Gotchas
 

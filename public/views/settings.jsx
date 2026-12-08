@@ -1,7 +1,7 @@
 // Everything that used to be buried in "Advanced": pacing, pricing, warm-up,
 // contacts and credentials.
 function SettingsView() {
-  const { ss, account } = useApp();
+  const { ss, account, setAccount } = useApp();
   const { warmup: warm, pricing = {} } = ss;
 
   const [settings, setSettings] = useState({ delaySec: 2, dailyCap: 0 });
@@ -123,7 +123,10 @@ function SettingsView() {
     if (r.needsPassword) return;
     // r.ok first: a network failure has no `configured` field, and reading its absence said "still incomplete" about a save that never arrived.
     flash(r.ok ? (r.configured ? 'Credentials saved' : 'Saved — still incomplete') : r.error, r.ok);
-    if (r.ok) setCreds(c => ({ ...c, token: '' }));
+    if (!r.ok) return;
+    setCreds(c => ({ ...c, token: '' }));
+    // account is fetched once at sign-in, and the form re-seeds from it on every visit and on Cancel.
+    setAccount(a => ({ ...(a || {}), phoneNumberId: r.phoneNumberId || '', wabaId: r.wabaId || '' }));
   };
   const cancelCreds = () => {
     setConfirm(null);

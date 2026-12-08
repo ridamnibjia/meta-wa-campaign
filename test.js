@@ -15794,6 +15794,36 @@ console.log('\nUS numbers — Meta does not deliver marketing templates to them'
     });
   });
 
+  test('US contacts the old code left on the 131049 ladder are given up on once at upgrade; everyone else keeps their place', () => {
+    const { closeUsRetries, US_CLOSE_NAME } = require('./src/services/repair');
+    const savedRun = M.S.currentRunId;
+    const run = M.startRun('us-repair');
+    const us = US(141), ca = CA(142), net = US(143), done = US(144);
+    M.buildRun(run, [us, ca, net, done].map(dialStr => ({ dialStr, name: 'Rahul' })));
+    const park = (phone, code, attempts) => M.db.prepare(`UPDATE run_recipients SET skipped_reason = 'retry', error_code = ?,
+      ladder_code = ?, ladder_attempts = ?, attempts = ?, retry_after = ? WHERE run_id = ? AND phone = ?`)
+      .run(code, code, attempts, attempts, Date.now() + 86400000, run, phone);
+    park(us, 131049, 2); park(ca, 131049, 1); park(net, -1, 1);
+    M.recordRecipientSent(run, done, 'w.us.144');
+    M.db.prepare('DELETE FROM repairs WHERE name = ?').run(US_CLOSE_NAME);
+    const mark = logMark();
+    try {
+      assert.equal(closeUsRetries().closed, 1, 'only the US contact on the 131049 ladder');
+      const row = p => M.db.prepare('SELECT * FROM run_recipients WHERE run_id = ? AND phone = ?').get(run, p);
+      assert.deepEqual([row(us).skipped_reason, row(us).retry_after, row(us).error_code], ['failed', null, 131049],
+        'resolved, never sent another marketing template that could not arrive');
+      assert.equal(row(us).attempts, 1, 'two tries were made: a failed row reads attempts + 1, a waiting one reads attempts');
+      assert.equal(row(ca).skipped_reason, 'retry', 'Canada shares +1 but not the pause');
+      assert.equal(row(net).skipped_reason, 'retry', 'a US network blip is still worth its retry');
+      assert.equal(row(done).wamid, 'w.us.144', 'a contact already reached is untouched');
+      const r = M.recipientsForRun(run).find(x => x.phone === us);
+      assert.deepEqual([r.bucket, r.explanation], ['failed', US_PAUSE_EXPLAINED], 'the report no longer promises a retry');
+      assert.ok(logsAfter(mark).some(l => /Closed 1 US contact waiting on the 131049 retry/.test(l.msg)));
+      park(us, 131049, 2);
+      assert.equal(closeUsRetries().skipped, true, 'once per database, marked in repairs');
+    } finally { M.db.prepare('DELETE FROM repairs WHERE name = ?').run(US_CLOSE_NAME); M.S.currentRunId = savedRun; }
+  });
+
   test('the Start warning counts the untried US numbers on the run', () => {
     const saved = M.S.currentRunId;
     try {
@@ -15939,11 +15969,25 @@ console.log('\nthe password again for credentials and the forwarding number (C9)
     });
   });
 
+  testAsync('a saved change answers with the IDs now in force, never the token, so the form re-seeds from them', async () => {
+    await withSettings(async token => {
+      const r = await postConfig({ phoneNumberId: '100000000000002', password: 'correct horse' }, token);
+      assert.equal(r.ok, true, r.error);
+      assert.deepEqual([r.phoneNumberId, r.wabaId], ['100000000000002', '200000000000001'],
+        'the screen keeps the sign-in copy otherwise, and its next blur quietly put the old ID back');
+      assert.equal(JSON.stringify(r).includes('EAA-old'), false, 'the token never travels back to the page');
+    });
+  });
+
   test('Settings asks for the password inside the card, and a blur never sends its event as the password', () => {
     const src = require('node:fs').readFileSync(require('path').join(__dirname, 'public/views/settings.jsx'), 'utf8');
     assert.doesNotMatch(src, /onBlur=\{saveCreds\}/, 'onBlur hands its handler an event, which would be posted as the password');
     assert.match(src, /confirm\?\.card === 'creds' && <PasswordConfirm/);
     assert.match(src, /confirm\?\.card === 'fwd' && <PasswordConfirm/);
+    assert.match(src, /setAccount\(a => \(\{ \.\.\.\(a \|\| \{\}\), phoneNumberId: r\.phoneNumberId/,
+      'a saved ID goes back into the app-wide account, which every later visit and Cancel re-seeds from');
+    const app = require('node:fs').readFileSync(require('path').join(__dirname, 'public/app.jsx'), 'utf8');
+    assert.match(app, /ss, account, setAccount,/, 'and the app hands Settings the setter');
   });
 }
 

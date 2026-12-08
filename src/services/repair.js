@@ -3,7 +3,7 @@
 const { OPT_OUT_LABEL } = require('../config');
 const { db } = require('../lib/db');
 const { log } = require('../state');
-const { normalize, canonicalPhone, isBsuid, displayId } = require('../lib/phone');
+const { normalize, canonicalPhone, isBsuid, displayId, isUsNumber } = require('../lib/phone');
 
 // The old code's guess, whatever DEFAULT_COUNTRY_CODE says today: it always assumed India.
 const oldGuess = x => normalize(x, '91')?.d ?? null;
@@ -179,4 +179,28 @@ function redescribeInbound({ handle = db, now = Date.now() } = {}) {
   } catch (e) { handle.exec('ROLLBACK'); throw e; }
 }
 
-module.exports = { repairMiskeyedIdentities, REPAIR_NAME, redescribeInbound, REDESCRIBE_NAME };
+const US_CLOSE_NAME = 'us-marketing-pause';
+
+// US contacts the old code put on 131049's day-apart ladder are given up on once, as a refusal now is at the moment it lands.
+function closeUsRetries({ handle = db, now = Date.now() } = {}) {
+  const q = sql => handle.prepare(sql);
+  if (q('SELECT 1 AS hit FROM repairs WHERE name = ?').get(US_CLOSE_NAME)) return { skipped: true };
+  const rows = q(`SELECT run_id, phone FROM run_recipients WHERE skipped_reason = 'retry' AND wamid IS NULL
+                   AND COALESCE(ladder_code, error_code) IN (131049, 131066)`).all().filter(r => isUsNumber(r.phone));
+  // attempts counted the retry that will now never be made; 'failed' reads it as retries made, so the tries shown stay true.
+  const close = q(`UPDATE run_recipients SET skipped_reason = 'failed', error_code = COALESCE(error_code, ladder_code),
+                     retry_after = NULL, attempts = MAX(attempts - 1, 0)
+                   WHERE run_id = ? AND phone = ? AND skipped_reason = 'retry' AND wamid IS NULL`);
+  handle.exec('BEGIN');
+  try {
+    for (const r of rows) close.run(r.run_id, r.phone);
+    const summary = `Closed ${rows.length} US contact${rows.length === 1 ? '' : 's'} waiting on the 131049 retry — `
+      + 'Meta does not deliver marketing templates to US numbers, so no retry could reach them';
+    q('INSERT INTO repairs (name, ran_at, summary) VALUES (?, ?, ?)').run(US_CLOSE_NAME, now, summary);
+    handle.exec('COMMIT');
+    if (rows.length) log('warn', summary);
+    return { closed: rows.length, summary };
+  } catch (e) { handle.exec('ROLLBACK'); throw e; }
+}
+
+module.exports = { repairMiskeyedIdentities, REPAIR_NAME, redescribeInbound, REDESCRIBE_NAME, closeUsRetries, US_CLOSE_NAME };

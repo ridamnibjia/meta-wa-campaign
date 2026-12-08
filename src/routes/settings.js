@@ -199,7 +199,8 @@ router.post('/config', (req, res) => {
   }
   saveCampaignNow();
   broadcast();
-  res.json({ ok: true, configured: !!(CFG.phoneNumberId && CFG.accessToken) });
+  // The IDs (never the token) go back so the form re-seeds from what was saved, not the sign-in copy.
+  res.json({ ok: true, configured: !!(CFG.phoneNumberId && CFG.accessToken), phoneNumberId: CFG.phoneNumberId, wabaId: CFG.wabaId });
 });
 
 // Set what goes into each {{n}} for this campaign. Values are validated here and
