@@ -678,7 +678,7 @@ them together makes one function's error handling answer for two jobs. It is
 also the half of the 131049 answer the retry ladder cannot give: the per-user
 marketing cap does not apply inside the service window. Outbound media is its own
 key (`outMedia`) in the transcript, because inbound carries a risk verdict, a
-30-day expiry and a Keep/Discard decision, and not one of those means anything
+7-day expiry and a Keep/Discard decision, and not one of those means anything
 for a file the operator uploaded themselves.
 
 **Preview and Save are the same fetch on different clocks.** `saveInbound(id,
@@ -1277,7 +1277,10 @@ Flow answers (never the flow token), captions, "(Forwarded)" and the ad an
 enquiry came from. The raw envelope was always stored, so the `b2-inbound-bodies`
 repair rebuilt old rows from it once.
 
-**Graph v24 is the floor (`API_VERSION` default `v24.0`).** Messaging limits are
+**Graph v24 is the floor; v27 is the default (`API_VERSION` default `v27.0`).** v25, v26 and v27
+changed nothing in the WhatsApp surface this app calls (checked against Meta's changelogs on
+2026-12-08); their core removals (`pretty`, `debug`, `date_format`, `?ids=`, ETag, `method`,
+`.as()`, `callback`, `asyncbatch`) are used nowhere here — keep it that way. Messaging limits are
 portfolio-wide (250 / 2K / 10K / 100K / unlimited) and the field that says so,
 `whatsapp_business_manager_messaging_limit`, exists only on v24+. Asking an older
 version for it fails the whole account read, so `fetchAccountInfo` asks for the
@@ -1632,7 +1635,10 @@ prompt for one after it.
   needs `Authorization: OAuth`, not `Bearer` — the one documented exception in
   the whole Graph surface.
 - **Template creation needs an `h:…` handle; sending needs a `media_id`.** Same
-  bytes, two identifiers, not interchangeable. Meta deletes media at 30 days.
+  bytes, two identifiers, not interchangeable. Meta deletes media WE upload at 30 days,
+  and media a customer sends (the webhook's id) at 7 — `INBOUND_TTL_MS`. It was 30
+  until 9 Oct 2025; the app said 30 for a year after, so Save failed with Meta's
+  error instead of ours on days 8–30.
 - **`statfs` reports three numbers, not two.** `bavail` is what a non-root
   process may use; `bfree - bavail` is the filesystem's root reserve (ext4 keeps
   5%, about 1 GB on a 20 GB disk). It is neither free nor used by anything, so

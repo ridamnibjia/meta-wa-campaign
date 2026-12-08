@@ -7974,6 +7974,7 @@ test('the shipped API version is one where the portfolio limit field exists', ()
   const src = fsx.readFileSync(pathx.join(__dirname, 'src', 'config.js'), 'utf8');
   const v = /API_VERSION\s*\|\|\s*'v(\d+)\.0'/.exec(src);
   assert.ok(v && Number(v[1]) >= 24, 'the default must be v24.0 or newer — v23 lacks the field and expires 8 Oct 2027');
+  assert.equal(v[1], '27', 'the default is v27.0, the newest version checked against Meta changelogs; bump it here and in README together');
 });
 
 testAsync('business_capability_update and the new quality-webhook field are read for our account only', async () => {
@@ -9218,13 +9219,22 @@ console.log('\ninbound media — save, serve, expire');
     assert.match(r.error, /no inbound media found/i);
   });
 
-  testAsync('media past 30 days reports expired and is refused before any fetch', async () => {
+  test('inbound media expires 7 days after the message, as Meta deletes webhook media ids', () => {
+    assert.equal(INBOUND_TTL_MS, 7 * 24 * 60 * 60 * 1000, 'Meta keeps a webhook media id 7 days since 9 Oct 2025; 30 promised a Save that fails on days 8–30');
+    const { inboundExpired } = require('./src/services/media');
+    const now = Date.now(), day = 24 * 60 * 60 * 1000;
+    assert.equal(inboundExpired({ path: null, message_at: now - 6 * day }, now), false, 'a 6-day-old file can still be saved');
+    assert.equal(inboundExpired({ path: null, message_at: now - 8 * day }, now), true, 'an 8-day-old file is gone at Meta and must say so before any fetch');
+    assert.equal(inboundExpired({ path: 'x', message_at: now - 8 * day }, now), false, 'a file we already saved is not expired');
+  });
+
+  testAsync('media past 7 days reports expired and is refused before any fetch', async () => {
     const bytes = Buffer.from('too-old');
     const id = seedInbound({ bytes, ageMs: INBOUND_TTL_MS + 60_000 });
     await withToken(() => withMeta(() => { throw new Error('expired media must not be fetched'); }, async () => {
       const r = await saveInbound(id);
       assert.equal(r.ok, false);
-      assert.match(r.error, /30|expired|no longer/i);
+      assert.match(r.error, /7 days/, 'the refusal names the real window');
     }));
   });
 

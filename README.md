@@ -902,6 +902,39 @@ themselves at start, and one-time repairs run once and are recorded in the
 it is survivable (the queue is on disk and resumes), but it can cost one
 duplicate message.
 
+### Graph API version
+
+Every call this app makes to Meta names a Graph API version, set by
+`API_VERSION`. **Leave it blank.** The default is the newest version the app is
+tested on, `v27.0` (released 4 Nov 2026), and it moves forward with the app, so
+`git pull` is the whole upgrade. Pin a version only to hold one back while you
+test, and remove the pin afterwards: a pinned version stops moving and Meta
+retires each one about two years after release (v21 on 21 Jan 2027, v22 on
+20 May 2027).
+
+Two versions are involved, and they do not have to match:
+
+| Version | Where it is set | What it decides |
+|---|---|---|
+| The app's calls | `API_VERSION` in `.env` | How the app reads your account and templates, uploads files and sends messages |
+| The webhooks | Meta app → **WhatsApp** → **Configuration** → **Webhook** | The format Meta uses for receipts, replies and notices it sends to the app |
+
+Set the webhook version to the same or newer. The app reads the webhook fields
+that every version from v24 to v27 sends in the same shape.
+
+What v25, v26 and v27 changed for this app: nothing that touches WhatsApp
+messaging. Their removals (`pretty`, `debug`, `date_format`, multi-ID `?ids=`,
+ETag caching, `method`, field aliases, JSONP `callback`, `asyncbatch`) are in no
+call the app makes. Below v24 the app warns at boot, because older versions lack
+the field that reports your portfolio's messaging limit.
+
+To check a new version before it ships here, run `npm test`, then on the server
+set `API_VERSION` to it, restart, and confirm the **Dashboard** account line
+shows your number, quality and messaging limit, and that the **Campaign**
+template picker lists your templates. Meta's changes are listed in its
+[Graph API changelog](https://developers.facebook.com/docs/graph-api/changelog)
+and the [WhatsApp changelog](https://developers.facebook.com/documentation/business-messaging/whatsapp/changelog).
+
 ### Sending outside India
 
 The app works for a business anywhere: its clock, quiet hours, country code and
@@ -1134,7 +1167,8 @@ anything.
 2. Under **Webhook**, click **Edit**
 3. **Callback URL:** `https://your-domain/webhook`
 4. **Verify Token:** the exact string in your `.env` as `WEBHOOK_VERIFY_TOKEN`
-5. **Verify and Save** — the server logs `Webhook verified by Meta`
+5. **Verify and Save** — the server logs `Webhook verified by Meta`.
+   Pick the newest webhook version offered (v24 or newer; see [Graph API version](#graph-api-version))
 6. Click **Manage** and subscribe to these fields:
    - `messages` — delivery receipts, read receipts, inbound replies, opt-out taps
    - `message_template_status_update` — approval / rejection notifications
@@ -1292,7 +1326,7 @@ it pushed out then cascaded past midnight.
 
 **Meta API call (one send):**
 ```
-POST https://graph.facebook.com/v24.0/{PHONE_NUMBER_ID}/messages
+POST https://graph.facebook.com/v27.0/{PHONE_NUMBER_ID}/messages
 Authorization: Bearer {ACCESS_TOKEN}
 Content-Type: application/json
 
@@ -1400,7 +1434,7 @@ a working default.
 | `TEMPLATE_NAME` | — | Pre-selected template name. |
 | `TEMPLATE_LANGUAGE` | `en` | Template language code. |
 | `TEMPLATE_CATEGORY` | `MARKETING` | Drives the cost estimate. |
-| `API_VERSION` | `v24.0` | Meta Graph API version. v24 is the oldest that has the portfolio messaging-limit field; the server warns at boot if you pin an older one. v23 stops working on 8 Oct 2027. |
+| `API_VERSION` | `v27.0` | Meta Graph API version the app calls. Leave it blank to get the default, which is the newest version the app is tested on. v24 is the oldest that works fully (it has the portfolio messaging-limit field); the server warns at boot below that. See [Graph API version](#graph-api-version). |
 | `PORT` | `3000` | Server port. |
 | `BIND_HOST` | `127.0.0.1` | Interface the server listens on. Auto-detected as `0.0.0.0` on Render (`process.env.RENDER` is set for you there); the Docker image sets it explicitly, since loopback inside a container is unreachable through a published port. Change it only if you know your host needs it — the default is the safe one. |
 | `WA_DATA_DIR` | the app directory | Where `wa.db`, `warmup.json`, `campaign.json` and the other state files live. The Docker image sets this to `/data`, the mounted volume; outside Docker, leave it unset unless you specifically want state kept somewhere other than the checkout. |
@@ -1646,8 +1680,8 @@ so turning scanning on later still covers what is already on disk.
 
 | Clock | Window | Who enforces it |
 |---|---|---|
-| Meta's copy | **30 days** from the message | Meta. Nothing you can do about it. |
-| Your saved copy | **90 days** from download (`WA_MEDIA_RETENTION_DAYS`) | This app, swept on boot and daily. |
+| Meta's copy | **7 days** from the message | Meta. Nothing you can do about it — **Save** a file you need within a week. |
+| Your saved copy | **90 days** from download (`WA_MEDIA_RETENTION_DAYS`) | This app, swept on boot and every hour. |
 | A preview you never kept | **24 hours** (`WA_MEDIA_PREVIEW_HOURS`) | The same sweep, on a shorter cutoff. |
 | The chat itself | Indefinite | Never swept — message history is not media. |
 
@@ -1656,7 +1690,7 @@ permanent archive of every file anyone ever sent you.
 
 When a file is swept, only the bytes go: the message and its attachment row
 survive, and the bubble reverts to a **Save** button. If the message is by then
-older than 30 days, that Save honestly reports Meta deleted its copy too.
+older than 7 days, that Save honestly reports Meta deleted its copy too.
 
 #### The honest limit
 
