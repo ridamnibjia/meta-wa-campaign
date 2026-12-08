@@ -1690,6 +1690,20 @@ prompt for one after it.
 - **A timing assertion must out-margin the wait it measures.** `sleepUntil`
   polls once a second, so "Stop answered within 1.5 s" failed one run in
   twenty under load. The budget is 2.5 s, which still proves Stop is not ignored.
+- **The app runs on Express 5, and four things in `server.js` exist for it.**
+  The catch-all is `'/{*splat}'` (a bare `'*'` throws at boot under
+  path-to-regexp 8, and the braces make it match `/` too), and `spaShell`
+  sends `index.html` with `{ root }`: send 1.x refuses a whole absolute path
+  through any dot-folder, so an install under `~/.apps` or a worktree answered
+  every deep link 404 while `/` (served by `express.static`) still worked.
+  `req.body ??= {}`
+  runs after the body parsers, because body-parser 2 leaves `req.body`
+  undefined when nothing was parsed and the routes destructure it — a POST
+  with no body was a 500. `lastStop` sends only a 400–599 status, because
+  `res.status()` now throws outside 100–999 and the throw reached Express's
+  default page with a stack. Express 5 also hands a rejected `async` route to
+  `lastStop` by itself. `req.query` uses the simple parser, so `a[b]=1` is a
+  key, not an object. Tests: "Express 5 — the wiring answers…" in `test.js`.
 - **Frontend scripts share one global scope** and load in the order listed in
   `index.html`. A `const` used by two views belongs in `ui.jsx`, which loads
   first.

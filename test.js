@@ -15991,6 +15991,89 @@ console.log('\nthe password again for credentials and the forwarding number (C9)
   });
 }
 
+console.log('\nExpress 5 — the wiring answers as it did on Express 4');
+{
+  const express = require('express');
+  const { CFG } = require('./src/config');
+  const { lastStop, spaShell } = require('./server');
+  const withApp = async (a, fn) => {
+    const s = http.createServer(a);
+    await new Promise(r => s.listen(0, '127.0.0.1', r));
+    try { return await fn(`http://127.0.0.1:${s.address().port}`); } finally { s.close(); }
+  };
+  const withReal = async fn => {
+    const savedPw = CFG.appPassword;
+    CFG.appPassword = 'test-password';
+    try { return await withApp(app, base => fn(base, { cookie: `wa_session=${createSession()}` })); }
+    finally { CFG.appPassword = savedPw; }
+  };
+
+  testAsync('the dashboard page answers "/" and a deep link; an unknown /api path is JSON, not the page', async () => {
+    await withReal(async (base, cookie) => {
+      for (const p of ['/', '/inbox/919000000001']) {
+        const r = await fetch(base + p);
+        assert.equal(r.status, 200, `${p}: the catch-all must still serve the page — Express 5 refuses a bare '*'`);
+        assert.match(r.headers.get('content-type'), /text\/html/, `${p}: it is the page, not a JSON answer`);
+      }
+      const r = await fetch(`${base}/api/no-such-thing`, { headers: cookie });
+      assert.equal(r.status, 404);
+      assert.match((await r.json()).error, /No such endpoint/, 'a mistyped endpoint is a JSON 404 a client can tell from success');
+    });
+  });
+
+  testAsync('the page is served from an install folder that sits under a dot-folder', async () => {
+    const fs = require('fs'), os = require('os'), pathx = require('path');
+    const dir = pathx.join(fs.mkdtempSync(pathx.join(os.tmpdir(), 'spa-')), '.apps', 'wa', 'public');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(pathx.join(dir, 'index.html'), '<!DOCTYPE html><p>shell</p>');
+    const a = express(); a.get('/{*splat}', spaShell(dir)); a.use(lastStop);
+    try {
+      await withApp(a, async base => {
+        const r = await fetch(`${base}/inbox/919000000001`);
+        assert.equal(r.status, 200, 'Express 5 refuses a whole path through a dot-folder: ~/.apps or a worktree answered every deep link 404');
+        assert.match(await r.text(), /shell/);
+      });
+    } finally { fs.rmSync(pathx.dirname(pathx.dirname(pathx.dirname(dir))), { recursive: true, force: true }); }
+  });
+
+  testAsync('a POST with no body reaches the route as an empty object, as Express 4 gave it', async () => {
+    await withReal(async (base, cookie) => {
+      const r = await fetch(`${base}/api/config`, { method: 'POST', headers: cookie });
+      assert.equal(r.status, 200, 'Express 5 leaves req.body undefined, and every route destructures it — this was a 500');
+      assert.equal((await r.json()).ok, true);
+    });
+  });
+
+  testAsync('a malformed JSON body is a 400 in words, never a stack', async () => {
+    await withReal(async (base, cookie) => {
+      const r = await fetch(`${base}/api/config`, { method: 'POST', headers: { ...cookie, 'content-type': 'application/json' }, body: '{"delaySec":' });
+      assert.equal(r.status, 400);
+      const text = await r.text();
+      assert.doesNotMatch(text, /at .+\.js:\d+|node_modules/, 'no stack trace and no host paths (C7)');
+      assert.equal(typeof JSON.parse(text).error, 'string');
+    });
+  });
+
+  testAsync('an error with a status Express cannot send, or a rejected async route, answers 500 in words', async () => {
+    const a = express();
+    a.get('/odd', (req, res, next) => next(Object.assign(new Error('/srv/app/secret.js boom'), { status: 1 })));
+    a.get('/big', (req, res, next) => next(Object.assign(new Error('/srv/app/secret.js boom'), { status: 700 })));
+    a.get('/gone', (req, res, next) => next(Object.assign(new Error('Not here'), { status: 404, expose: true })));
+    a.get('/async', async () => { throw new Error('/srv/app/secret.js boom'); });
+    a.use(lastStop);
+    await withApp(a, async base => {
+      for (const p of ['/odd', '/big', '/async']) {
+        const r = await fetch(base + p);
+        assert.equal(r.status, 500, `${p}: Express 5's res.status throws on a code it cannot send, which used to reach the default page with a stack`);
+        assert.deepEqual(await r.json(), { error: 'Internal error' }, `${p}: a sentence, never a host path`);
+      }
+      const r = await fetch(`${base}/gone`);
+      assert.equal(r.status, 404, 'a real error status passes through');
+      assert.deepEqual(await r.json(), { error: 'Not here' });
+    });
+  });
+}
+
 // No build step means a syntax error in one view is found by the operator, as a
 // blank app. The vendored Babel is the one the browser runs; a child process,
 // because it wants a window global this process must not grow.
