@@ -917,8 +917,12 @@ it across borders:
   zones still receives messages during someone's night; split such a list by
   region and run each campaign in its own daytime.
 - **Some countries do not receive marketing templates.** Meta does not deliver
-  marketing templates to US numbers, and refuses some countries for some
-  accounts (error `130497`). Those contacts are reported, never retried.
+  marketing templates to US numbers (+1 with a US area code — Canada and the
+  Caribbean share +1 and are not affected), and refuses some countries for some
+  accounts (error `130497`). The upload screen counts the US numbers on a list,
+  Start warns when the template is MARKETING, and a US number's `131049` is
+  reported in its own group and never retried. Genuine utility messages and your
+  replies still reach them.
 
 The dashboard itself is in English.
 
@@ -1346,6 +1350,12 @@ the queue is full. A browser that has signed in before carries a `wa_device`
 cookie and is never queued behind them, so a flood of guesses cannot lock the
 owner out. A tab left open signs itself out after 12 hours without use.
 
+**The password again for credentials:** changing the access token, the Phone
+Number ID, the WABA ID or the forwarding number asks for the dashboard password
+again, inside the card, so a signed-in browser left open cannot redirect the
+business's messages by itself. Wrong answers count toward the same ten per 15
+minutes as sign-in, and five in one session sign that session out.
+
 **Real-time updates:** one authenticated Socket.io connection. The server emits
 `state` after every send, so counters and the progress bar move live in every
 open tab.
@@ -1452,7 +1462,7 @@ pending, so Resume after the fix loses nobody.
 | Code | Meaning | App behavior |
 |---|---|---|
 | `131026` | Not on WhatsApp, or blocked by Meta on quality grounds | `permanent` — contact disabled `failed_hard`, never retried |
-| `131049` | Per-person marketing cap, counted across every business | `retry` — a day apart, three times: Meta asks for ≥24h between attempts, and faster retries extend the block |
+| `131049` | Per-person marketing cap, counted across every business | `retry` — a day apart, three times: Meta asks for ≥24h between attempts, and faster retries extend the block. For a US number it is Meta's US marketing pause instead: reported, never retried |
 | `131048` | Sender-level spam throttle | `retry` — 4h/12h/24h; hammering it feeds the signal that raised it |
 | `131056` | Too many messages to this one person in a short window | `retry` |
 | `131057` | Account in maintenance mode | `retry` |

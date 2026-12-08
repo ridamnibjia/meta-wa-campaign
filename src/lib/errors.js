@@ -1,4 +1,5 @@
 'use strict';
+const { isUsNumber } = require('./phone');
 
 // ── Meta error codes → plain English + what to actually do ─────────────────────
 // Meta returns bare numbers and a terse message. Without this table a failure log
@@ -106,6 +107,15 @@ function explainError(code) {
   const e = META_ERRORS[code];
   return e ? `${e[0]} — ${e[1]}` : null;
 }
+
+// Meta pauses marketing templates to US numbers and reports it as the per-person cap (131049, later 131066); no retry lifts it.
+const US_PAUSE_CODES = new Set([131049, 131066]);
+const usMarketingPause = (code, phone) => US_PAUSE_CODES.has(Number(code)) && isUsNumber(phone);
+const US_PAUSE_EXPLAINED = 'Meta does not deliver marketing templates to US numbers — this is a US number (+1 with a US area code), '
+  + 'and Meta has paused marketing templates to those since 1 April 2025, so it is not retried. Genuine utility messages (order updates, '
+  + 'invoices) and your replies within 24 hours of their last message still reach them; promotions sent as utility are re-categorised by Meta.';
+// explainError, told who the message was for: a US number's 131049 is the US pause, not the per-person cap.
+const explainFor = (code, phone) => (usMarketingPause(code, phone) ? US_PAUSE_EXPLAINED : explainError(code));
 
 // ── The skip report's classifier ───────────────────────────────────────────────
 // After a run, the operator gets two lists: people worth trying again, and
@@ -492,7 +502,7 @@ function retryAfterMs(header, now = Date.now()) {
   return Number.isFinite(at) ? Math.max(0, at - now) : null;
 }
 
-module.exports = { META_ERRORS, explainError, requestNeverSent, BREAKER_RUN, tripsBreaker, retryAfterMs, CONFIRM_WAIT_MS, skipDisposition, SKIP_DISPOSITIONS, haltsCampaign,
+module.exports = { META_ERRORS, explainError, explainFor, usMarketingPause, US_PAUSE_EXPLAINED, requestNeverSent, BREAKER_RUN, tripsBreaker, retryAfterMs, CONFIRM_WAIT_MS, skipDisposition, SKIP_DISPOSITIONS, haltsCampaign,
                    SENDER_LEVEL, isSenderLevel, disableReasonFor,
                    RETRY_BACKOFF_MS, RETRY_LADDERS, backoffFor, MAX_RETRIES_TOTAL, ladderPosition,
                    maxRetriesTotal, retryCountsOf, validRetryCount, parseRetryCount, DEFAULT_RETRY_COUNTS, RETRY_COUNT_MAX,

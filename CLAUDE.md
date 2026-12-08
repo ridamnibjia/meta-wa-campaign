@@ -1542,6 +1542,51 @@ halt, the breaker, a cap) shows Pause beside Resume, because Pause is the one wa
 to unlock the values. Template-change lines from the poll say "noticed <date>":
 the poll knows when it looked, not when Meta acted.
 
+## US numbers and the second password (2026-12) — owner decisions
+
+**A US number's 131049 is the US marketing pause, and it is never retried.**
+Meta stopped delivering MARKETING templates to US numbers (+1 with a US area
+code) on 1 April 2025 and reports the refusal as 131049, the per-person cap's
+code — so the day-apart ladder spent three more days on a refusal no retry
+lifts. `lib/errors.js:usMarketingPause(code, phone)` (131049 or 131066 AND
+`lib/phone.js:isUsNumber`) is asked by both entrances (`scheduleRetry`,
+`handleDeliveryFailure` → `'usPause'`) and by `wouldTryAgain`; `explainFor` is
+`explainError` told who the message was for, and every report row, log hint and
+skip-report line goes through it, so nothing promises a US row a retry. The skip
+report files them as `usPause`, never "worth trying again". The first attempt
+still goes: if Meta lifts the pause, campaigns just work. The contact stays
+enabled — utility messages and replies still reach them. `isUsNumber` is +1 with
+a valid NANP shape and an area code NOT on `NON_US_NANP` (Canada, Bermuda, the
+Caribbean nations); US territories count as US. `ponytail:` the list is fixed,
+so a new Canadian overlay reads as US until added — extra codes on the list are
+harmless (they fall back to the ordinary ladder). The upload and stage routes
+return `usNumbers` and log it; `/start` warns only for a MARKETING template.
+Contacts the old code had already parked on 131049's ladder are closed once at
+boot by `repair.js:closeUsRetries` (marker `us-marketing-pause`), before the
+resume grace timer: `'failed'` with their code, and `attempts - 1`, because a
+waiting row reads `attempts` as tries made and a failed row reads
+`attempts + 1`.
+
+**Credentials and the forwarding number need the password again (C9).**
+`/api/config` asks `auth.confirmPassword` before its first write when the access
+token, Phone Number ID, WABA ID or forwarding number would CHANGE — a value sent
+back unchanged asks nothing, because Settings saves those fields on every blur.
+Clearing the forwarding number or switching forwarding off is not guarded: it
+redirects nothing. No password is 403 `needsPassword`; a wrong one is 403, is
+audited, and counts in the same per-caller `attempts` map as sign-in (so the
+11th try in 15 minutes is 429 even when right); the fifth wrong in one session
+destroys it (401). Every validation in `/api/config` runs before the guard and
+the guard before the first write — the daily cap used to be checked after the
+token was written. The screen asks inside the card (`PasswordConfirm`) and
+resends the same body with `password`, which the audit trail redacts by key. A
+blur handler must be `() => saveCreds()`: `onBlur={saveCreds}` would post the
+event as the password. A successful `/api/config` answers with the Phone Number
+ID and WABA ID now in force (never the token), and Settings writes them into
+the app-wide `account`: that object is fetched once at sign-in and the form
+re-seeds from it on every visit and on Cancel, so without the write-back the
+next blur sent the OLD ID — a silent revert before this guard, a password
+prompt for one after it.
+
 ## Gotchas
 
 - **`node:sqlite` binds anonymous `?` placeholders strictly by position.**

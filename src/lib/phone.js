@@ -121,6 +121,15 @@ function canonicalPhone(x) {
   return d.length >= 7 && d.length <= 15 ? d : null;
 }
 
+// +1 area codes outside the US (Canada, Bermuda, the Caribbean nations): they share +1 but not Meta's US marketing pause.
+// ponytail: a fixed list; a new Canadian overlay missing here reads as US until it is added.
+const NON_US_NANP = new Set(('204 226 236 249 250 257 263 273 289 306 343 354 365 367 368 382 403 416 418 428 431 437 438 450 '
+  + '468 474 506 514 519 548 579 581 584 587 600 604 613 622 633 639 644 647 655 672 677 683 688 705 709 742 753 778 '
+  + '780 782 807 819 825 867 873 879 902 905 942 '
+  + '242 246 264 268 284 345 441 473 649 658 664 721 758 767 784 809 829 849 868 869 876').split(' '));
+// A complete key that is a US number: +1, a valid area code and exchange, and an area code not on the list above.
+const isUsNumber = k => typeof k === 'string' && /^1[2-9]\d{2}[2-9]\d{6}$/.test(k) && !NON_US_NANP.has(k.slice(1, 4));
+
 // Who a machine-supplied identity is: a canonical phone, or a BSUID kept verbatim.
 const personKey = x => (isBsuid(x) ? x : canonicalPhone(x));
 
@@ -353,4 +362,4 @@ function csvField(v) {
   return /[",]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }
 
-module.exports = { normalize, normalizePhone, canonicalPhone, isBsuid, personKey, displayId, whoLabel, addressee, parseCSV, csvField };
+module.exports = { normalize, normalizePhone, canonicalPhone, isBsuid, isUsNumber, personKey, displayId, whoLabel, addressee, parseCSV, csvField };

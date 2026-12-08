@@ -3509,7 +3509,7 @@ console.log('\nidentity — who a person is (B1, BSUIDs, B5, B10, B12, B13, B17)
       await withRoutes(async api => {
         for (const [typed, k] of [['+65 9123 4567', SG], ['+45 1234 5678', DK], ['+1 860 555 1234', US], ['+91 90000 00123', IN]]) {
           S.config.forwardTo = '';
-          const a = await call(`${api}/config`, 'POST', { forwardTo: typed });
+          const a = await call(`${api}/config`, 'POST', { forwardTo: typed, password: CFG.appPassword });
           assert.equal(a.body.ok, true, `${typed}: ${a.body.error}`);
           assert.equal(S.config.forwardTo, k, `${typed}: typed with its country code, stored as Meta's wa_id`);
           const b = await call(`${api}/config`, 'POST', { forwardTo: k });
@@ -15513,8 +15513,9 @@ console.log('\nforwarding');
       const a = express(); a.use(express.json()); a.use('/api', require('./src/routes/settings'));
       const srv = http.createServer(a); await new Promise(r => srv.listen(0, r)); return srv;
     })();
+    // A new forwarding number asks for the password (C9), so every body carries it: each refusal below is the value's own.
     const post = async body => (await fetch(`http://127.0.0.1:${s.address().port}/api/config`, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).json();
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...body, password: CFG.appPassword }) })).json();
     try {
       off();
       for (const [body, why] of [
@@ -15713,6 +15714,280 @@ console.log('\ntemplate changes from Meta — recorded once, shown until dismiss
     const internal = new Set(['NODE_ENV', 'RENDER', 'WA_DB_PATH', 'WA_MEDIA_DIR', 'WA_UPLOAD_DIR', 'FRONTEND_URL']);
     const missing = [...used].filter(k => !listed.has(k) && !internal.has(k));
     assert.deepEqual(missing, [], 'a new business sets up from this file: a setting missing here is one nobody knows to set');
+  });
+}
+
+console.log('\nUS numbers — Meta does not deliver marketing templates to them');
+{
+  const M = require('./server');
+  const { isUsNumber, usMarketingPause, explainFor, explainError, US_PAUSE_EXPLAINED } = M;
+  // 555-01xx is the range reserved for fiction, so none of these is anyone's phone.
+  const US = n => `1202555${String(n).padStart(4, '0')}`;
+  const CA = n => `1416555${String(n).padStart(4, '0')}`;
+
+  test('a US number is +1 with a US area code; Canada, the Caribbean and everything else is not', () => {
+    for (const k of [US(101), '13105550102', '17875550103', '16715550104']) {
+      assert.equal(isUsNumber(k), true, `${k} — the states and the US territories are US numbers`);
+    }
+    for (const k of [CA(101), '16045550102', '12575550103', '18765550104', '12425550105', '18095550106',
+                     '919000000001', '12025550', '11025550101', 'US.abc123', null, 12025550101]) {
+      assert.equal(isUsNumber(k), false, `${k} — sharing +1 is not being in the US, and only a complete key qualifies`);
+    }
+  });
+
+  test('131049 on a US number is the US pause, never the per-person cap; every other case explains as before', () => {
+    assert.equal(usMarketingPause(131049, US(1)), true);
+    assert.equal(usMarketingPause('131049', US(1)), true, 'a code read back from SQLite as text is the same code');
+    assert.equal(usMarketingPause(131066, US(1)), true, '131049\'s replacement from March 2027 is the same refusal');
+    assert.equal(usMarketingPause(131049, CA(1)), false, 'Canada shares +1 but not the pause');
+    assert.equal(usMarketingPause(131026, US(1)), false, 'not on WhatsApp is still not on WhatsApp');
+    assert.equal(explainFor(131049, US(1)), US_PAUSE_EXPLAINED);
+    assert.doesNotMatch(US_PAUSE_EXPLAINED, /retries them|once a day/, 'a US row must not promise the retry it will never get');
+    assert.equal(explainFor(131049, '919000000001'), explainError(131049), 'everyone else keeps the per-person cap sentence');
+    assert.equal(explainFor(131026, US(1)), explainError(131026));
+  });
+
+  testAsync('a US number refused with 131049 after the accept is reported once and never put back on the queue', async () => {
+    const saved = { run: M.S.currentRunId, phase: M.S.phase };
+    try {
+      M.S.phase = 'idle';
+      const run = M.startRun('us-webhook');
+      const us = { dialStr: US(111), name: 'Sarah' }, ca = { dialStr: CA(112), name: 'Marco' };
+      M.buildRun(run, [us, ca]);
+      for (const [c, w] of [[us, 'w.us.111'], [ca, 'w.ca.112']]) {
+        M.recordRecipientSent(run, c.dialStr, w);
+        M.db.prepare("INSERT INTO messages (wamid, wa_id, dir, type, body, at, status, run_id) VALUES (?,?,'out','template','hi',1000,'accepted',?)")
+          .run(w, c.dialStr, run);
+      }
+      const mark = logMark();
+      // applyStatus hands back a transition only on the move INTO failed, exactly as ingest.js receives it.
+      const fail = w => { const t = M.applyStatus({ id: w, status: 'failed', errors: [{ code: 131049, title: 't' }] }); return t && M.handleDeliveryFailure(t); };
+      assert.equal(fail('w.us.111'), 'usPause', 'no day-apart retry lifts a pause on the whole country');
+      assert.equal(fail('w.ca.112'), 'retrying', 'Canada shares +1 but not the pause — its ladder still runs');
+      const row = M.db.prepare('SELECT wamid, retry_after FROM run_recipients WHERE run_id = ? AND phone = ?').get(run, us.dialStr);
+      assert.equal(row.wamid, 'w.us.111', 'still stamped, so nothing walks it again');
+      assert.equal(row.retry_after, null);
+      const f = M.funnelForRun(run);
+      assert.deepEqual([f.failed, f.retrying], [1, 1], 'the US contact is given up on; the Canadian one is still owed a try');
+      assert.equal(M.recipientsForRun(run).find(r => r.phone === us.dialStr).explanation, US_PAUSE_EXPLAINED,
+        'the report says why, in words that do not promise a retry');
+      assert.ok(logsAfter(mark).some(l => l.msg.includes(US_PAUSE_EXPLAINED)), 'and so does the log, at the failure itself');
+      assert.equal(fail('w.us.111'), undefined, 'a redelivery changes nothing');
+    } finally { Object.assign(M.S, { currentRunId: saved.run, phase: saved.phase }); }
+  });
+
+  testAsync('a US number refused with 131049 at send time is not put on the ladder, and has its own group in the skip report', async () => {
+    await withLoop(async () => graphErr({ code: 131049, message: 'per-user marketing limit' }), async h => {
+      const us = US(121), ca = CA(122);
+      const run = h.stage([{ dialStr: us, name: 'Sarah' }, { dialStr: ca, name: 'Marco' }], 'us-send');
+      h.start();
+      assert.ok(await h.until(() => h.row(run, ca)?.skipped_reason === 'retry' && h.row(run, us)?.skipped_reason != null),
+        'both contacts were tried');
+      const r = h.row(run, us);
+      assert.notEqual(r.skipped_reason, 'retry', 'never put on the 131049 ladder');
+      assert.equal(r.retry_after, null);
+      assert.equal(r.error_code, 131049, 'the report can still say what Meta answered');
+      const skips = await callRoute('get', '/campaign/skips');
+      assert.deepEqual(skips.groups.usPause.map(x => x.phone), [us], 'its own group, not "worth trying again another day"');
+      assert.deepEqual(skips.groups.retry, [], 'nothing US-paused is filed as worth another day');
+      assert.deepEqual(skips.groups.waiting.map(x => x.phone), [ca]);
+    });
+  });
+
+  test('US contacts the old code left on the 131049 ladder are given up on once at upgrade; everyone else keeps their place', () => {
+    const { closeUsRetries, US_CLOSE_NAME } = require('./src/services/repair');
+    const savedRun = M.S.currentRunId;
+    const run = M.startRun('us-repair');
+    const us = US(141), ca = CA(142), net = US(143), done = US(144);
+    M.buildRun(run, [us, ca, net, done].map(dialStr => ({ dialStr, name: 'Rahul' })));
+    const park = (phone, code, attempts) => M.db.prepare(`UPDATE run_recipients SET skipped_reason = 'retry', error_code = ?,
+      ladder_code = ?, ladder_attempts = ?, attempts = ?, retry_after = ? WHERE run_id = ? AND phone = ?`)
+      .run(code, code, attempts, attempts, Date.now() + 86400000, run, phone);
+    park(us, 131049, 2); park(ca, 131049, 1); park(net, -1, 1);
+    M.recordRecipientSent(run, done, 'w.us.144');
+    M.db.prepare('DELETE FROM repairs WHERE name = ?').run(US_CLOSE_NAME);
+    const mark = logMark();
+    try {
+      assert.equal(closeUsRetries().closed, 1, 'only the US contact on the 131049 ladder');
+      const row = p => M.db.prepare('SELECT * FROM run_recipients WHERE run_id = ? AND phone = ?').get(run, p);
+      assert.deepEqual([row(us).skipped_reason, row(us).retry_after, row(us).error_code], ['failed', null, 131049],
+        'resolved, never sent another marketing template that could not arrive');
+      assert.equal(row(us).attempts, 1, 'two tries were made: a failed row reads attempts + 1, a waiting one reads attempts');
+      assert.equal(row(ca).skipped_reason, 'retry', 'Canada shares +1 but not the pause');
+      assert.equal(row(net).skipped_reason, 'retry', 'a US network blip is still worth its retry');
+      assert.equal(row(done).wamid, 'w.us.144', 'a contact already reached is untouched');
+      const r = M.recipientsForRun(run).find(x => x.phone === us);
+      assert.deepEqual([r.bucket, r.explanation], ['failed', US_PAUSE_EXPLAINED], 'the report no longer promises a retry');
+      assert.ok(logsAfter(mark).some(l => /Closed 1 US contact waiting on the 131049 retry/.test(l.msg)));
+      park(us, 131049, 2);
+      assert.equal(closeUsRetries().skipped, true, 'once per database, marked in repairs');
+    } finally { M.db.prepare('DELETE FROM repairs WHERE name = ?').run(US_CLOSE_NAME); M.S.currentRunId = savedRun; }
+  });
+
+  test('the Start warning counts the untried US numbers on the run', () => {
+    const saved = M.S.currentRunId;
+    try {
+      const run = M.startRun('us-count');
+      M.buildRun(run, [{ dialStr: US(131), name: 'A' }, { dialStr: US(132), name: 'B' }, { dialStr: CA(133), name: 'C' }, { dialStr: '919000077133', name: 'D' }]);
+      assert.equal(M.usUntriedCount(run), 2);
+      M.recordRecipientSent(run, US(131), 'w.us.131');
+      assert.equal(M.usUntriedCount(run), 1, 'only people the run has yet to try');
+      assert.equal(M.usUntriedCount(null), 0);
+    } finally { M.S.currentRunId = saved; }
+    const src = require('node:fs').readFileSync(require('path').join(__dirname, 'src/routes/campaign.js'), 'utf8');
+    assert.match(src, /templateCategory === 'MARKETING' \? usUntriedCount\(runId\)/, '/start warns only when the template is marketing');
+  });
+
+  testAsync('an upload says how many numbers are in the US, on the response and in the log', async () => {
+    const saved = { phase: M.S.phase, run: M.S.currentRunId };
+    const a = express();
+    a.use(express.json());
+    a.use('/api', require('./src/routes/contacts'));
+    const server = http.createServer(a);
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    try {
+      M.S.phase = 'idle';
+      const form = new FormData();
+      form.append('csv', new Blob([Buffer.from(`name,phone\nSarah,+1 202 555 0141\nMarco,+1 416 555 0142\nAsha,+91 90000 77141\n`)], { type: 'text/csv' }), 'list.csv');
+      const mark = logMark();
+      const res = await (await fetch(`http://127.0.0.1:${server.address().port}/api/upload-csv`, { method: 'POST', body: form })).json();
+      assert.equal(res.ok, true, res.error);
+      assert.equal(res.usNumbers, 1, 'the Canadian number is not counted');
+      assert.ok(logsAfter(mark).some(l => l.level === 'warn' && /1 number is in the US/.test(l.msg)), 'said at upload, not found in the report');
+      const ui = require('node:fs').readFileSync(require('path').join(__dirname, 'public/views/campaign.jsx'), 'utf8');
+      assert.match(ui, /contacts\.usNumbers > 0 &&/, 'the preview shows it beside the other upload warnings');
+    } finally { server.close(); Object.assign(M.S, { phase: saved.phase, currentRunId: saved.run }); }
+  });
+}
+
+console.log('\nthe password again for credentials and the forwarding number (C9)');
+{
+  const M = require('./server');
+  const auth = require('./src/middleware/auth');
+  const { CFG: cfg } = require('./src/config');
+  // POST /api/config the way Express calls it, with the session requireAuth would have attached.
+  const postConfig = (body, token, ip = '203.0.113.7') => new Promise((resolve, reject) => {
+    const router = require('./src/routes/settings');
+    const layer = router.stack.find(l => l.route?.path === '/config' && l.route.methods.post);
+    let code = 200;
+    const res = { status(c) { code = c; return this; }, json(o) { resolve({ ...o, status: code }); return this; } };
+    Promise.resolve(layer.route.stack[0].handle({ body, sessionToken: token, ip, headers: {}, get: () => 'test-agent', socket: {} }, res, reject))
+      .catch(reject);
+  });
+  const withSettings = async fn => {
+    const saved = { pw: cfg.appPassword, tok: cfg.accessToken, pid: cfg.phoneNumberId, waba: cfg.wabaId,
+                    to: M.S.config.forwardTo, on: M.S.config.forwardEnabled, cap: M.S.config.dailyCap, phase: M.S.phase };
+    Object.assign(cfg, { appPassword: 'correct horse', accessToken: 'EAA-old', phoneNumberId: '100000000000001', wabaId: '200000000000001' });
+    Object.assign(M.S.config, { forwardTo: '919000077151', forwardEnabled: false });
+    M.S.phase = 'idle';
+    auth._reset();
+    try { await fn(auth.createSession({ ip: '203.0.113.7', device: 'test' })); }
+    finally {
+      Object.assign(cfg, { appPassword: saved.pw, accessToken: saved.tok, phoneNumberId: saved.pid, wabaId: saved.waba });
+      Object.assign(M.S.config, { forwardTo: saved.to, forwardEnabled: saved.on, dailyCap: saved.cap });
+      M.S.phase = saved.phase;
+      auth._reset();
+    }
+  };
+
+  testAsync('a new access token needs the password again; without it, or with a wrong one, nothing is written', async () => {
+    await withSettings(async token => {
+      let r = await postConfig({ accessToken: 'EAA-new' }, token);
+      assert.equal(r.status, 403);
+      assert.equal(r.needsPassword, true, 'the screen asks for it in place, rather than signing anyone out');
+      assert.match(r.error, /password to change the access token/);
+      assert.equal(cfg.accessToken, 'EAA-old', 'a stolen session cannot swap the token on its own');
+      r = await postConfig({ accessToken: 'EAA-new', password: 'wrong horse' }, token);
+      assert.deepEqual([r.status, r.needsPassword, cfg.accessToken], [403, true, 'EAA-old']);
+      assert.match(r.error, /Wrong password — nothing was changed/);
+      assert.ok(require('./src/services/audit').list({ limit: 5 }).some(a => a.action === 'Wrong password to change the access token'),
+        'the attempt is on the activity list');
+      r = await postConfig({ accessToken: 'EAA-new', password: 'correct horse' }, token);
+      assert.equal(r.ok, true, r.error);
+      assert.equal(cfg.accessToken, 'EAA-new');
+      r = await postConfig({ accessToken: 'EAA-new', phoneNumberId: cfg.phoneNumberId }, token);
+      assert.equal(r.ok, true, 'saving values that did not change asks for nothing — the fields save on every blur');
+      assert.equal(require('./src/services/audit').redact({ password: 'correct horse' }).password, '[redacted]',
+        'the password the request carries never reaches the activity list');
+    });
+  });
+
+  testAsync('the Phone Number ID, the WABA ID and a new forwarding number are guarded too; switching forwarding off is not', async () => {
+    await withSettings(async token => {
+      for (const [body, what] of [[{ phoneNumberId: '100000000000002' }, /Phone Number ID/], [{ wabaId: '200000000000002' }, /WABA ID/],
+                                  [{ forwardTo: '+91 90000 77152' }, /forwarding number/]]) {
+        const r = await postConfig(body, token);
+        assert.equal(r.status, 403, JSON.stringify(body));
+        assert.match(r.error, what);
+      }
+      assert.deepEqual([cfg.phoneNumberId, cfg.wabaId, M.S.config.forwardTo], ['100000000000001', '200000000000001', '919000077151'],
+        'a stolen session cannot point the business\'s messages at another phone');
+      let r = await postConfig({ forwardTo: '+91 90000 77152', password: 'correct horse' }, token);
+      assert.equal(r.ok, true, r.error);
+      assert.equal(M.S.config.forwardTo, '919000077152');
+      r = await postConfig({ forwardTo: '+919000077152', forwardRemindMins: 60 }, token);
+      assert.equal(r.ok, true, 'the number already saved, sent back with the form, is not a change');
+      r = await postConfig({ forwardEnabled: false }, token);
+      assert.equal(r.ok, true, 'switching forwarding off redirects nothing');
+      r = await postConfig({ forwardTo: '' }, token);
+      assert.equal(r.ok, true, 'neither does clearing the number');
+    });
+  });
+
+  testAsync('a refused value elsewhere in the same request writes no credential', async () => {
+    await withSettings(async token => {
+      const r = await postConfig({ accessToken: 'EAA-new', password: 'correct horse', dailyCap: 'abc' }, token);
+      assert.equal(r.ok, false);
+      assert.match(r.error, /Daily cap/);
+      assert.equal(cfg.accessToken, 'EAA-old', 'a refused request mutates nothing — the cap used to be checked after the token was written');
+    });
+  });
+
+  testAsync('five wrong passwords sign that session out', async () => {
+    await withSettings(async token => {
+      for (let i = 1; i < auth.CONFIRM_WRONG_MAX; i++) {
+        assert.equal((await postConfig({ accessToken: 'EAA-new', password: `guess ${i}` }, token)).status, 403);
+      }
+      const r = await postConfig({ accessToken: 'EAA-new', password: 'guess 5' }, token);
+      assert.deepEqual([r.status, r.authRequired], [401, true], 'a session that keeps guessing is not the owner\'s');
+      assert.equal(auth.validSession(token), false);
+      assert.equal(cfg.accessToken, 'EAA-old');
+    });
+  });
+
+  testAsync('wrong passwords here count against the same per-address limit as sign-in', async () => {
+    await withSettings(async () => {
+      const ip = '203.0.113.99';
+      // Ten wrong tries across sessions, as a guesser who signs in again after each sign-out would make them.
+      for (const n of [4, 4, 2]) {
+        const t = auth.createSession({ ip, device: 'test' });
+        for (let i = 0; i < n; i++) await postConfig({ accessToken: 'EAA-new', password: 'nope' }, t, ip);
+      }
+      const r = await postConfig({ accessToken: 'EAA-new', password: 'correct horse' }, auth.createSession({ ip, device: 'test' }), ip);
+      assert.equal(r.status, 429, 'past the limit even the right password waits, exactly as at sign-in');
+      assert.equal(cfg.accessToken, 'EAA-old');
+    });
+  });
+
+  testAsync('a saved change answers with the IDs now in force, never the token, so the form re-seeds from them', async () => {
+    await withSettings(async token => {
+      const r = await postConfig({ phoneNumberId: '100000000000002', password: 'correct horse' }, token);
+      assert.equal(r.ok, true, r.error);
+      assert.deepEqual([r.phoneNumberId, r.wabaId], ['100000000000002', '200000000000001'],
+        'the screen keeps the sign-in copy otherwise, and its next blur quietly put the old ID back');
+      assert.equal(JSON.stringify(r).includes('EAA-old'), false, 'the token never travels back to the page');
+    });
+  });
+
+  test('Settings asks for the password inside the card, and a blur never sends its event as the password', () => {
+    const src = require('node:fs').readFileSync(require('path').join(__dirname, 'public/views/settings.jsx'), 'utf8');
+    assert.doesNotMatch(src, /onBlur=\{saveCreds\}/, 'onBlur hands its handler an event, which would be posted as the password');
+    assert.match(src, /confirm\?\.card === 'creds' && <PasswordConfirm/);
+    assert.match(src, /confirm\?\.card === 'fwd' && <PasswordConfirm/);
+    assert.match(src, /setAccount\(a => \(\{ \.\.\.\(a \|\| \{\}\), phoneNumberId: r\.phoneNumberId/,
+      'a saved ID goes back into the app-wide account, which every later visit and Cancel re-seeds from');
+    const app = require('node:fs').readFileSync(require('path').join(__dirname, 'public/app.jsx'), 'utf8');
+    assert.match(app, /ss, account, setAccount,/, 'and the app hands Settings the setter');
   });
 }
 

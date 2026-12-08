@@ -15,6 +15,7 @@ const { replayUnprocessed } = require('../services/ingest');
 const { templateLocked } = require('../services/templates');
 const { normalizePhone, canonicalPhone, isBsuid } = require('../lib/phone');
 const forward = require('../services/forward');
+const { confirmPassword } = require('../middleware/auth');
 const { parseRemindMins, REMIND_MAX_MINS } = forward;
 
 const router = express.Router();
@@ -110,36 +111,33 @@ router.post('/config', (req, res) => {
   if (hasDelay && !(Number.isInteger(delayN) && delayN >= 1 && delayN <= 3600)) {
     return res.json({ ok: false, error: 'Delay between sends must be a whole number of seconds from 1 to 3600 (one hour).' });
   }
+  // Checked here, before the first write below, so a refused cap cannot follow a credential that already landed.
+  const hasCap = dailyCap !== undefined && dailyCap !== null && String(dailyCap).trim() !== '';
+  const capN = hasCap ? Number(String(dailyCap).trim()) : null;
+  if (hasCap && !(Number.isInteger(capN) && capN >= 0)) {
+    return res.json({ ok: false, error: 'Daily cap must be a whole number. Use 0 for no cap of your own.' });
+  }
+  // A change that swaps credentials or redirects messages needs the password again, so a stolen session cannot make it (C9).
+  const guarded = [
+    accessToken && accessToken !== CFG.accessToken && 'the access token',
+    phoneNumberId && phoneNumberId !== CFG.phoneNumberId && 'the Phone Number ID',
+    wabaId && wabaId !== CFG.wabaId && 'the WABA ID',
+    fwd.forwardTo && fwd.forwardTo !== S.config.forwardTo && 'the forwarding number',
+  ].filter(Boolean);
+  if (guarded.length) {
+    const c = confirmPassword(req, guarded.join(' and '));
+    if (!c.ok) return res.status(c.status).json({ ok: false, error: c.error, needsPassword: !!c.needsPassword, authRequired: !!c.authRequired });
+  }
   if (phoneNumberId)    CFG.phoneNumberId    = phoneNumberId;
   if (accessToken)      CFG.accessToken      = accessToken;
   if (wabaId)           CFG.wabaId           = wabaId;
   if (templateName)     { CFG.templateName     = templateName;     S.config.templateName     = templateName; }
   if (templateLanguage) { CFG.templateLanguage = templateLanguage; S.config.templateLanguage = templateLanguage; }
   if (templateCategory) { CFG.templateCategory = templateCategory; S.config.templateCategory = templateCategory; }
-  // parseInt is not a validator. Both of these used to coerce anything
-  // unparseable into a working setting, and both failed towards MORE sending:
-  //   · delaySec "abc" → Math.max(1, NaN) → NaN → sleep(NaN) fires immediately,
-  //     so a typo removed the delay between sends entirely;
-  //   · dailyCap "abc" → NaN || 0 → 0, and 0 is the operator's own "no cap",
-  //     so a typo silently uncapped the account.
-  // A number that does not parse is a mistake, and the honest answer to a
-  // mistake is to refuse it rather than to guess a value that spends money.
-  const asInt = v => {
-    const n = Number(String(v).trim());
-    return Number.isInteger(n) ? n : null;
-  };
-
+  // parseInt is not a validator: "abc" became no delay or no cap, both towards MORE sending, so both are refused above.
   if (hasDelay) S.config.delaySec = delayN;
-  // 0 is a legitimate value and means "no cap of mine" — the warm-up ladder and
-  // Meta's own messaging tier are then the only ceilings. `if (dailyCap)` could
-  // not express it, so an operator who typed 0 silently kept their old cap.
-  if (dailyCap !== undefined && dailyCap !== null && String(dailyCap).trim() !== '') {
-    const n = asInt(dailyCap);
-    if (n === null || n < 0) {
-      return res.json({ ok: false, error: 'Daily cap must be a whole number. Use 0 for no cap of your own.' });
-    }
-    S.config.dailyCap = n;
-  }
+  // 0 is a legitimate value and means "no cap of mine"; `if (dailyCap)` could not express it.
+  if (hasCap) S.config.dailyCap = capN;
 
   // After every refusal above, so a request refused for its delay or its cap
   // has not already changed the retries.
@@ -201,7 +199,8 @@ router.post('/config', (req, res) => {
   }
   saveCampaignNow();
   broadcast();
-  res.json({ ok: true, configured: !!(CFG.phoneNumberId && CFG.accessToken) });
+  // The IDs (never the token) go back so the form re-seeds from what was saved, not the sign-in copy.
+  res.json({ ok: true, configured: !!(CFG.phoneNumberId && CFG.accessToken), phoneNumberId: CFG.phoneNumberId, wabaId: CFG.wabaId });
 });
 
 // Set what goes into each {{n}} for this campaign. Values are validated here and

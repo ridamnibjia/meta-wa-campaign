@@ -207,6 +207,9 @@ if (require.main === module) {
       log('error', S.pauseReason);
     }
   }
+  // Before the resume grace timer lets a send through, like the identity repair above.
+  try { require('./src/services/repair').closeUsRetries(); }
+  catch (e) { log('error', `Closing US retries failed and changed nothing — it runs again at the next start: ${e.message}`); }
   try { require('./src/services/repair').redescribeInbound(); }
   catch (e) { log('error', `Rebuilding inbound message text failed and changed nothing — it runs again at the next start: ${e.message}`); }
   startRetention();

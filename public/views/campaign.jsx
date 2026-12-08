@@ -252,6 +252,8 @@ const SKIP_GROUPS = [
     // for transactional messages the customer is expecting; promotional copy
     // under it is category misuse and costs the quality rating.
     blurb: 'These used up every attempt and still failed for a reason nothing on your side controls — usually the per-person marketing cap, which resets on a scale of days. Put them in a later campaign; there is nothing to fix here.' },
+  { key: 'usPause',   title: 'US numbers — Meta does not deliver marketing templates to them',
+    blurb: 'Meta has paused marketing templates to US phone numbers (+1 with a US area code) since 1 April 2025. These were tried once and not retried, because no retry lifts the pause. They stay switched on: a genuine utility message (an order update, an invoice), or your reply within 24 hours of their message, still reaches them. Promotions sent as utility are re-categorised by Meta.' },
   { key: 'fix',       title: 'Fix something first',
     blurb: 'These failed because of a setting on your side. Retrying unchanged repeats the failure; correcting the cause makes the whole list sendable.' },
   // Two populations, not one: most of these are a property of the NUMBER
@@ -536,7 +538,7 @@ function Campaign() {
       .catch(() => ({ ok: false, error: 'Network error — is the server running?' }));
     setStaging(false);
     if (!r.ok) return alert('Could not stage the list: ' + r.error);
-    setContacts({ count: r.count, sample: r.sample, file: 'contact list on this server' });
+    setContacts({ count: r.count, sample: r.sample, file: 'contact list on this server', usNumbers: r.usNumbers || 0 });
     setFailLog([]);
   };
 
@@ -877,6 +879,14 @@ function Campaign() {
                   + but {contacts.breakdown.shortPlus === 1 ? 'has' : 'have'} only 10 digits — dialled exactly as written.
                   If {contacts.breakdown.shortPlus === 1 ? 'it is an Indian mobile, write it' : 'they are Indian mobiles, write them'} as
                   +91 followed by the 10 digits.
+                </p>
+              )}
+              {/* Meta's US marketing pause, said at upload rather than found in the report afterwards. */}
+              {contacts.usNumbers > 0 && (
+                <p className="text-[11px] font-medium text-warning">
+                  {num(contacts.usNumbers)} number{contacts.usNumbers === 1 ? ' is' : 's are'} in the US. Meta does not deliver
+                  marketing templates to US numbers — with a MARKETING template {contacts.usNumbers === 1 ? 'it' : 'they'} will
+                  be refused and not retried. Genuine utility messages and your replies still reach {contacts.usNumbers === 1 ? 'it' : 'them'}.
                 </p>
               )}
               {/* B10: Excel's number formats — ".0" dropped and counted, scientific notation refused with the fix. */}

@@ -3,7 +3,7 @@ const express = require('express');
 const multer  = require('multer');
 const { S, log, todayKey } = require('../state');
 const { LOCALE } = require('../config');
-const { parseCSV, normalizePhone, personKey, displayId, csvField } = require('../lib/phone');
+const { parseCSV, normalizePhone, personKey, displayId, csvField, isUsNumber } = require('../lib/phone');
 const contacts = require('../services/contacts');
 const { recipientsForRun, progressForRun } = require('../services/messages');
 const { saveCampaignNow, stageRun, campaignBlocker } = require('../services/campaign');
@@ -11,6 +11,11 @@ const { broadcast } = require('../services/status');
 const { rateFor, billableCount, estimateCost } = require('../lib/pricing');
 
 const router = express.Router();
+
+// US numbers on a staged list: Meta does not deliver marketing templates to them, and it is better said at upload than found in the report.
+const usCount = list => list.filter(c => isUsNumber(c.dialStr)).length;
+const usSentence = n => `CSV — ${n} number${n === 1 ? ' is' : 's are'} in the US. Meta does not deliver MARKETING templates to US numbers: `
+  + `with a marketing template ${n === 1 ? 'it' : 'they'} will come back refused (131049) and will not be retried. Genuine utility messages and your replies still reach them.`;
 // memoryStorage with no ceiling is an unbounded allocation on a 2 GB VM that
 // also holds the message store. 25 MB is roughly a 400k-row contact export —
 // far past any list this app is built for, and small enough that a mistyped
@@ -103,6 +108,8 @@ router.post('/upload-csv', (req, res, next) => {
     // the worst outcome available — but a file that lost rows to a broken export
     // and a file that simply lists a dealer twice are indistinguishable from the
     // count alone, and only one of them is fine.
+    const usNumbers = usCount(parsed);
+    if (usNumbers) log('warn', usSentence(usNumbers));
     if (duplicates.length) {
       log('warn', `CSV — ${duplicates.length} row(s) repeated a number already in the file and were merged, so ${parsed.length} contacts will be messaged once each (rows ${duplicates.slice(0, 10).map(d => d.row).join(', ')}${duplicates.length > 10 ? '…' : ''})`);
     }
@@ -118,7 +125,7 @@ router.post('/upload-csv', (req, res, next) => {
       // Contract C3 (B5 → B7): both guesses, on the response itself, not just
       // in the server log — the frontend preview has no other way to ask.
       // shortPlus rides beside them (item 6b) for the same reason.
-      guessedCountry, guessedPhone, shortPlus, excelDecimal, sciNotation,
+      guessedCountry, guessedPhone, shortPlus, excelDecimal, sciNotation, usNumbers,
       billable, estimate: estimateCost(billable, rate), rate,
     });
   } catch (e) { res.json({ ok: false, error: e.message }); }
@@ -140,11 +147,13 @@ router.post('/stage-contacts', (req, res) => {
     stageRun(parsed, `${S.config.templateName || 'campaign'} (server list)`);
     saveCampaignNow();
     log('info', `Campaign staged from the server's contact list — ${parsed.length} contacts`);
+    const usNumbers = usCount(parsed);
+    if (usNumbers) log('warn', usSentence(usNumbers));
     broadcast();
     const rate     = rateFor(S.config.templateCategory);
     const billable = billableCount(parsed, contacts.isDisabled);
     res.json({
-      ok: true, count: parsed.length, sample: parsed.slice(0, 5),
+      ok: true, count: parsed.length, sample: parsed.slice(0, 5), usNumbers,
       billable, estimate: estimateCost(billable, rate), rate,
     });
   } catch (e) { res.json({ ok: false, error: e.message }); }
