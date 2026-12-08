@@ -70,6 +70,8 @@ app.use(require('./src/routes/webhook'));
 app.use(require('./src/routes/download'));
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true }));
+// Express 5 leaves req.body undefined when no parser ran; every route reads it as an object, as Express 4 gave it.
+app.use((req, res, next) => { req.body ??= {}; next(); });
 
 // The frontend is public: it is a login screen until the API says otherwise.
 if (fs.existsSync(PUBLIC_DIR)) app.use(express.static(PUBLIC_DIR));
@@ -103,20 +105,25 @@ app.use('/api', (req, res) => res.status(404).json({
 }));
 
 // Catch-all: serve the SPA shell for any non-API path.
-app.get('*', (req, res) => {
-  const f = path.join(PUBLIC_DIR, 'index.html');
-  if (fs.existsSync(f)) return res.sendFile(f);
+// root confines send's dot-file rule to 'index.html': Express 5 refuses a whole path through a dot-folder (~/.apps, a worktree).
+const spaShell = dir => (req, res) => {
+  if (fs.existsSync(path.join(dir, 'index.html'))) return res.sendFile('index.html', { root: dir });
   res.json({ message: 'WA Campaign API — no frontend bundled' });
-});
+};
+// '/{*splat}' is Express 5's spelling of '*', and also matches '/' itself.
+app.get('/{*splat}', spaShell(PUBLIC_DIR));
 
 // Last stop for any error: a status and a sentence, never a stack trace with host paths (C7).
-app.use((err, req, res, _next) => {
-  const status = Number(err?.status || err?.statusCode) || 500;
+function lastStop(err, req, res, _next) {
+  const given = Number(err?.status || err?.statusCode);
+  // Express 5's res.status throws on a code outside 100–999, so anything but a real error code answers 500.
+  const status = given >= 400 && given <= 599 ? given : 500;
   if (status >= 500) log('error', `${req.method} ${req.path} failed: ${err?.message || err}`);
   if (res.headersSent) return;
   if (req.path === '/webhook') return res.sendStatus(status);
   res.status(status).json({ error: status === 413 ? 'Request body too large' : status >= 500 ? 'Internal error' : (err?.expose && err.message) || 'Bad request' });
-});
+}
+app.use(lastStop);
 
 // ── Socket ─────────────────────────────────────────────────────────────────────
 const io = new Server(server, {
@@ -289,5 +296,5 @@ module.exports = {
   SCHEMA:        require('./src/lib/db').SCHEMA,
   db:            require('./src/lib/db').db,
   migrateJsonToSql,
-  app, server, io,
+  app, server, io, lastStop, spaShell,
 };
