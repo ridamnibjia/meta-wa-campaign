@@ -84,7 +84,7 @@ function Attachment({ media, onSaved, previewHours }) {
   if (media.expired) {
     return (
       <p className="mb-1 rounded border border-dashed border-border px-2 py-1.5 text-xs text-muted-foreground">
-        Meta no longer has this file — inbound media is deleted 30 days after the message.
+        Meta no longer has this file — it deletes files customers send 7 days after the message. Save files you need within a week.
       </p>
     );
   }

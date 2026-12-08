@@ -510,7 +510,7 @@ const entryOf = (r, now, onDisk) => ({
   // undelivered COUNT on the thread banner and Campaign history carry the
   // codes; a bubble that is not in the conversation carries nothing.
   // Outbound media the operator sent. A separate key from `media` above, which
-  // is inbound: that one carries a risk verdict, a 30-day expiry and a
+  // is inbound: that one carries a risk verdict, a 7-day expiry and a
   // Keep/Discard decision, and not one of those means anything for a file the
   // operator uploaded themselves.
   outMedia: r.asset_id ? {

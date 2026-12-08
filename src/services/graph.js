@@ -38,14 +38,14 @@ function tierToCap(tier) {
   return m ? Number(m[1]) * (m[2] ? 1000 : 1) : null;
 }
 
-// The major number of API_VERSION ("v24.0" → 24), or null when it is not a version at all.
+// The major number of API_VERSION ("v27.0" → 27), or null when it is not a version at all.
 const apiMajor = (v = CFG.apiVersion) => { const m = /^v(\d+)\.\d+$/.exec(String(v || '')); return m ? Number(m[1]) : null; };
 
 // A sentence when the pinned version predates the portfolio limit field; null when it is fine.
 function apiVersionWarning(v = CFG.apiVersion) {
   const major = apiMajor(v);
-  if (major == null) return `API_VERSION "${v}" is not a Graph version like v24.0 — set it in .env or remove it to use the default`;
-  if (major < 24) return `API_VERSION ${v} reads the deprecated per-number messaging limit and stops working when Meta retires it (v23: 8 Oct 2027) — set API_VERSION=v24.0 or newer`;
+  if (major == null) return `API_VERSION "${v}" is not a Graph version like v27.0 — set it in .env or remove it to use the default`;
+  if (major < 24) return `API_VERSION ${v} reads the deprecated per-number messaging limit and stops working when Meta retires it (v23: 8 Oct 2027) — remove API_VERSION to use the default, or set v24.0 or newer`;
   return null;
 }
 

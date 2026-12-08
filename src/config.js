@@ -31,7 +31,7 @@ const CFG = {
   // are unavailable and the composer says so rather than failing at submit.
   appId:              process.env.APP_ID               || '',
   appPassword:        process.env.APP_PASSWORD         || '',
-  apiVersion:         process.env.API_VERSION          || 'v24.0',   // v24+: portfolio messaging limit; v23 expires 8 Oct 2027
+  apiVersion:         process.env.API_VERSION          || 'v27.0',   // newest Graph version (4 Nov 2026); v24 is the floor for the portfolio messaging limit
   templateName:       process.env.TEMPLATE_NAME        || '',
   templateLanguage:   process.env.TEMPLATE_LANGUAGE    || 'en',
   templateCategory:   process.env.TEMPLATE_CATEGORY    || 'MARKETING',

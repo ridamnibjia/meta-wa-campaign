@@ -562,10 +562,10 @@ async function headerComponent(assetId, { force = false } = {}) {
 // ── Inbound: media a customer sent us ──────────────────────────────────────────
 // The webhook records the descriptor and not the bytes, deliberately: the CDN
 // url in a download response expires in minutes, but the media id stays
-// resolvable for 30 days. The row is the receipt that makes a later,
+// resolvable for 7 days (30 before 9 Oct 2025). The row is the receipt that makes a later,
 // operator-triggered fetch possible at all — without it the envelope is gone
 // the moment the webhook returns.
-const INBOUND_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const INBOUND_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 // message_type rides along with message_at because a download is named for the
 // message it came with (lib/filerisk downloadName): WhatsApp gives only a
@@ -702,7 +702,7 @@ function sha256Hex(digest) {
   return null;
 }
 
-// Computed, never stored. Meta deletes the file 30 days after the message, so
+// Computed, never stored. Meta deletes the file 7 days after the message, so
 // the deadline is a property of the message we already have the timestamp for —
 // there is nothing to migrate and nothing to age out.
 const inboundExpired = (row, now = Date.now()) =>
@@ -784,7 +784,7 @@ async function saveInboundNow(mediaId, { provisional = false } = {}) {
       error: `This file matched a malware signature (${row.scan_signature}) and will not be downloaded again.` };
   }
   if (inboundExpired(row)) {
-    return { ok: false, error: 'Meta no longer has this file — it deletes inbound media 30 days after the message.' };
+    return { ok: false, error: 'Meta no longer has this file — it deletes files customers send 7 days after the message.' };
   }
   if (!CFG.accessToken) return { ok: false, error: 'Access Token not configured' };
 

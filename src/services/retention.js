@@ -1,7 +1,7 @@
 'use strict';
 // Two clocks run over inbound media and only one of them is ours.
 //
-//   Meta's:  it deletes the file 30 days after the message. Computed from
+//   Meta's:  it deletes the file 7 days after the message. Computed from
 //            messages.at in services/media.js, never stored.
 //   Ours:    a saved copy is unlinked 90 days after WE downloaded it.
 //
