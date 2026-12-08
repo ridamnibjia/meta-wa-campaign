@@ -8,7 +8,7 @@ jobs:
         node: ['22', '24']   # both supported lines; 23 is end-of-life
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with: { node-version: '${{ matrix.node }}' }
       - run: npm ci
       - run: npm test
