@@ -6,7 +6,7 @@ const { PDFDocument } = require('@cantoo/pdf-lib');   // the fork that is kept u
 const A4 = [595.28, 841.89];
 const MARGIN = 24;
 const LONG_SIDE = 2000;                  // pixels: the small print of a bilty stays readable when the page is zoomed
-const MOST_PIXELS = 120_000_000;         // opened at most; a phone's largest photos are under this
+const MOST_PIXELS = 50_000_000;          // opened at most: a phone's 48 megapixel photo; more holds hundreds of MB of this server while it is read
 const MOST_SHEETS = 10;                  // pages taken from one TIFF, as scanners write them
 // Not SVG: it is a program for drawing a picture, not a photo or a scan.
 const PICTURES = new Set(['jpeg', 'png', 'gif', 'webp', 'heif', 'avif', 'tiff']);

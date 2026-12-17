@@ -102,6 +102,11 @@ test('pdf: a large photo is made smaller, and clear parts of a PNG are white', a
   const { data } = await sharp(on.jpeg).extract({ left: 5, top: 5, width: 1, height: 1 }).raw().toBuffer({ resolveWithObject: true });
   assert.ok(data[0] > 250, 'white, not black');
 });
+test('pdf: a picture of more than 50 million pixels is left out; a phone\'s largest photo goes in', async () => {
+  const of = (width, height) => sharp({ create: { width, height, channels: 3, background: '#808080' } }).jpeg().toBuffer();
+  const r = await joinPdf(await pdfOf(1), [await of(10_200, 5000), await of(8064, 6048)]);
+  assert.deepEqual([r.added, await pagesOf(r.pdf)], [1, 2], '51 million is left out, 48.8 million (a 48 megapixel phone) goes in');
+});
 test('pdf: a proof that cannot be read is left out, and the others still go in', async () => {
   const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><rect width="9" height="9"/></svg>');
   const r = await joinPdf(await pdfOf(1), [Buffer.from('not a picture'), Buffer.from('%PDF-1.4\nnot the rest of a PDF'), await lockedPdf({ password: 'secret' }), cutShort(await pdfOf(3)), cutShort(await lockedPdf()), (await jpeg()).subarray(0, 60), svg, await jpeg()]);
@@ -224,6 +229,8 @@ const { processEnvelope } = require('../../src/services/ingest');
 const inbox = require('../../src/services/inbox');
 // WhatsApp's first word of a message is waited for; a test that sends none would wait it out.
 Object.assign(WAIT, { firstWordMs: 60, allMs: 400, stepMs: 4 });
+// And this server is taken to have been up long: a test that wants a fresh start sets WAIT.up itself.
+WAIT.up = 0;
 
 // Meta's report of a message, through the app's own webhook intake. heard: false: stored but never applied, as after a restart.
 const report = (id, st, over = {}, { heard = true } = {}) => {
@@ -469,6 +476,21 @@ test('lost answer: Meta\'s report of it settles it, also after a restart', async
     assert.match(thread(a.phones[0])[0].text, /Your order has been dispatched/, 'the chat shows what the customer got');
   });
 });
+test('lost answer: after a restart Meta has ten minutes from the start to report it, as a report it could not bring comes then', () => withMeta({ to: { throws: lost() } }, async g => {
+  const a = await ask();
+  await send(a);
+  past(a.key, 60 * MINUTE);
+  g.to = 'taken';
+  WAIT.up = Date.now();
+  try {
+    assert.equal((await send(a)).state, 'waiting', 'this server was down for the hour and has just come up');
+    await moveOn();
+    assert.equal(g.sent().length, 1, 'nor by the look every minute');
+    WAIT.up = Date.now() - 11 * MINUTE;
+    assert.equal((await send(a)).state, 'sent');
+    assert.equal(g.sent().length, 2);
+  } finally { WAIT.up = 0; }
+}));
 test('a server that stopped in the middle: what never went to Meta goes at once', () => withMeta({}, async g => {
   const a = await ask();
   db.prepare("INSERT INTO order_dispatch (key, state, facts, numbers, created_at, at) VALUES (?, 'making', '{}', '[]', 1, ?)").run(a.key, Date.now());
@@ -517,6 +539,50 @@ test('refused hours later: the next number gets it, with no one asking', () => w
     words: `${masked(a.phones[0])} and ${masked(a.phones[1])}: Meta error 131026, "Message undeliverable" (most likely not on WhatsApp).` });
   await moveOn();
   assert.equal(g.sent().length, 2, 'and there it ends');
+}));
+test('refused later while Meta cannot be reached: the next look tries the next number again, and the other app is not told of a failure', () => withMeta({ to: 'silent' }, async g => {
+  const a = await ask({ phones: [number(), number()] });
+  await send(a);
+  g.tell('failed', NOT_ON_WHATSAPP);
+  g.to = { throws: noDns() };
+  await moveOn();
+  assert.equal(status([a.key])[a.key].state, 'waiting', 'a minute may put it right');
+  g.to = 'silent';
+  await moveOn();
+  assert.deepEqual(g.sent().map(m => m.to), [a.phones[0], a.phones[1], a.phones[1]], 'the call that never left, then the one that did');
+  const now = status([a.key])[a.key];
+  assert.deepEqual([now.state, now.to, now.words], ['sent', a.phones[1], `${masked(a.phones[0])}: Meta error 131026, "Message undeliverable" (most likely not on WhatsApp).`]);
+}));
+test('an answer lost on the way to the next number: the look every minute sends it again after ten minutes with no report', () => withMeta({ to: 'silent' }, async g => {
+  const a = await ask({ phones: [number(), number()] });
+  await send(a);
+  g.tell('failed', NOT_ON_WHATSAPP);
+  g.to = { throws: lost() };
+  await moveOn();
+  assert.equal(g.sent().length, 2);
+  g.to = 'silent';
+  await moveOn();
+  assert.equal(g.sent().length, 2, 'Meta may have it: not again within ten minutes');
+  past(a.key, 11 * MINUTE);
+  await moveOn();
+  assert.deepEqual(g.sent().map(m => m.to), [a.phones[0], a.phones[1], a.phones[1]], 'the same number again: it was never refused');
+  const now = status([a.key])[a.key];
+  assert.deepEqual([now.state, now.to], ['sent', a.phones[1]]);
+}));
+test('an answer lost on the way to the next number, and Meta reports it while nobody is listening: settled, not sent again', () => withMeta({ to: 'silent' }, async g => {
+  const a = await ask({ phones: [number(), number()] });
+  await send(a);
+  g.tell('failed', NOT_ON_WHATSAPP);
+  g.to = { throws: lost() };
+  await moveOn();
+  report(`wamid.LATE${++ids}`, 'delivered', { biz_opaque_callback_data: g.sent()[1].biz_opaque_callback_data }, { heard: false });
+  past(a.key, 11 * MINUTE);
+  g.to = 'silent';
+  await moveOn();
+  assert.equal(g.sent().length, 2);
+  const row = db.prepare('SELECT state, to_phone FROM order_dispatch WHERE key = ?').get(a.key);
+  assert.deepEqual([row.state, row.to_phone], ['sent', a.phones[1]], 'settled by the look itself, before anyone asks');
+  assert.equal(status([a.key])[a.key].delivered, true);
 }));
 test('refused later for the account: not the next number, and the same message may go once it is put right', () => withMeta({ to: 'silent' }, async g => {
   const a = await ask({ phones: [number(), number()] });
