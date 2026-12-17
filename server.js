@@ -94,6 +94,7 @@ app.get('/health', (req, res) => res.json({
   unprocessedWebhooks: unprocessedWebhookCount(),
 }));
 
+require('./integrations').mount(app);   // add-ons: each is called with a key of its own, so they too sit outside the gate
 auth.mount(app);      // /api/login, /api/logout, /api/session — outside the gate
 routes.mount(app);    // everything under /api, behind requireAuth
 

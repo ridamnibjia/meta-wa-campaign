@@ -48,7 +48,7 @@ Object.assign(process.env, {
   ACCESS_TOKEN: 'test-token', PHONE_NUMBER_ID: 'test-phone',
   WABA_ID: '', BUSINESS_ID: '', APP_ID: '', APP_SECRET: '', APP_PASSWORD: '',
   WEBHOOK_VERIFY_TOKEN: '', CLAMAV_ADDRESS: '', FRONTEND_URL: '',
-  BIND_HOST: '', RENDER: '',
+  BIND_HOST: '', RENDER: '', ORDER_DISPATCH_KEY: '',
 });
 
 // Dozens of tests below (and server.js's own singleton, required next) spin up
