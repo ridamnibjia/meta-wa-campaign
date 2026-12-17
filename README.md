@@ -747,6 +747,12 @@ meta-wa-campaign/
 │   ├── wa-backup.service
 │   └── wa-backup.timer  systemd units — 21:30 UTC / 03:00 IST
 │
+├── integrations/        Add-ons: what one business connects to this app. Each is
+│   │                    a folder with its own packages, tests and README, and is
+│   │                    loaded only where its key is set in .env
+│   └── order-dispatch/  One message per dispatched order, with the invoice and
+│                        its proof of dispatch in one PDF, for an order system
+│
 ├── test.js              Self-check — `node test.js`, ~5s, no framework and no
 │                        fixtures. Runs against an in-memory database and temp
 │                        directories, so it never touches the repo's own state.

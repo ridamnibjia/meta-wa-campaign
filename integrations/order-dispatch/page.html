@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Dispatch messages</title>
+<style>
+  :root { --bg: hsl(0 0% 100%); --text: hsl(240 10% 3.9%); --quiet: hsl(240 3.8% 42%); --line: hsl(240 5.9% 90%); --soft: hsl(240 4.8% 95.9%);
+          --green: hsl(142 71% 26%); --amber: hsl(32 92% 32%); --red: hsl(0 72% 42%); color-scheme: light; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: hsl(240 10% 3.9%); --text: hsl(0 0% 98%); --quiet: hsl(240 5% 68%); --line: hsl(240 3.7% 20%); --soft: hsl(240 3.7% 13%);
+            --green: hsl(142 60% 55%); --amber: hsl(38 92% 60%); --red: hsl(0 80% 70%); color-scheme: dark; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; }
+  main { max-width: 900px; margin: 0 auto; padding: 24px 16px 64px; }
+  h1 { font-size: 20px; line-height: 1.3; margin: 0; }
+  p { margin: 0; }
+  a { color: var(--green); }
+  header, .tools, .links, summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+  header { justify-content: space-between; }
+  .about { color: var(--quiet); margin: 4px 0 20px; max-width: 70ch; }
+  .tools { margin-bottom: 12px; }
+  input[type=search] { flex: 1 1 260px; height: 36px; padding: 0 12px; font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; }
+  label { display: inline-flex; align-items: center; gap: 8px; min-height: 36px; }
+  button { height: 36px; padding: 0 16px; font: inherit; font-weight: 500; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; cursor: pointer; }
+  button:hover { background: var(--soft); }
+  :focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+  ul { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
+  li { border-bottom: 1px solid var(--line); }
+  summary { padding: 12px 4px; cursor: pointer; }
+  summary:hover { background: var(--soft); }
+  summary::before { content: ''; flex: none; width: 7px; height: 7px; border: solid var(--quiet); border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); }
+  details[open] > summary::before { transform: rotate(45deg); }
+  .who { flex: 1 1 240px; min-width: 0; overflow-wrap: anywhere; }
+  .who b { display: block; font-weight: 600; }
+  .quiet { color: var(--quiet); }
+  .when { flex: 0 0 120px; color: var(--quiet); font-variant-numeric: tabular-nums; }
+  .how { flex: 0 0 200px; font-weight: 600; }
+  .how span { display: block; font-weight: 400; color: var(--quiet); font-variant-numeric: tabular-nums; }
+  .green { color: var(--green); } .amber { color: var(--amber); } .red { color: var(--red); }
+  .why { flex: 1 0 100%; padding-left: 23px; overflow-wrap: anywhere; }
+  .more { padding: 4px 4px 16px 27px; }
+  .more .tried { margin-bottom: 12px; overflow-wrap: anywhere; }
+  .more pre { margin: 0 0 12px; padding: 12px; background: var(--soft); border-radius: 6px; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .note { padding: 24px 4px; color: var(--quiet); }
+  .end { padding: 16px 0; }
+</style>
+<script src="/locale.js"></script>
+</head>
+<body>
+<main>
+  <header><h1>Dispatch messages</h1><a href="/">Dashboard</a></header>
+  <p class="about">The message each customer got when their order was dispatched, with its invoice. The newest change comes first.</p>
+  <form class="tools" role="search">
+    <input type="search" id="q" placeholder="Customer, invoice no or number" aria-label="Find by customer, invoice no or number" autocomplete="off">
+    <label><input type="checkbox" id="unsent"> Not sent only</label>
+  </form>
+  <ul id="list" aria-live="polite"></ul>
+  <p class="note" id="note">Loading...</p>
+  <p class="end"><button type="button" id="older" hidden>Show older messages</button></p>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+// Every word below is set as text, never as HTML: names and errors come from outside.
+const el = (tag, set = {}, ...inside) => { const e = Object.assign(document.createElement(tag), set); e.append(...inside.filter(x => x !== null)); return e; };
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+// 17 Dec, 4:32 pm on the business's clock, wherever this is read.
+const timeOf = ms => {
+  const t = new Date(ms + (window.WA_LOCALE?.tzOffsetMs ?? 0)), h = t.getUTCHours();
+  return `${t.getUTCDate()} ${MONTHS[t.getUTCMonth()]}, ${h % 12 || 12}:${String(t.getUTCMinutes()).padStart(2, '0')} ${h < 12 ? 'am' : 'pm'}`;
+};
+const SENT = { read: 'Read', delivered: 'Delivered', sent: 'Sent' };
+const standing = m => m.state === 'failed' ? ['Not sent', 'red'] : m.state === 'waiting' ? ['Being sent', 'amber'] : [SENT[m.status] || 'Given to WhatsApp', 'green'];
+
+function rowOf(m) {
+  const [how, colour] = standing(m), details = el('details');
+  details.append(el('summary', {},
+    el('span', { className: 'when' }, timeOf(m.at)),
+    el('span', { className: 'who' }, el('b', {}, m.customer || 'No name'), el('span', { className: 'quiet' }, m.invoiceNo ? `Invoice ${m.invoiceNo}` : '')),
+    el('span', { className: 'how ' + colour }, how, m.to && m.state !== 'failed' ? el('span', {}, '+' + m.to) : null),
+    m.words ? el('span', { className: 'why ' + (m.state === 'failed' ? 'red' : 'quiet') }, m.words) : null));
+  const links = el('p', { className: 'links' },
+    m.pdf ? el('a', { href: `/api/order-dispatch/pdf?key=${encodeURIComponent(m.key)}`, target: '_blank', rel: 'noreferrer' }, `Open ${m.filename}`) : null,
+    m.to && m.state === 'sent' ? el('a', { href: `/#/inbox/${m.to}` }, 'Open the chat') : null);
+  const tried = [...new Set(m.tried.map(t => `+${t.to}: ${t.error}`))];   // the same refusal again is said once
+  details.append(el('div', { className: 'more' },
+    tried.length ? el('div', { className: 'tried quiet' }, ...tried.map(t => el('p', {}, t))) : null,
+    m.text ? el('pre', {}, m.text) : null, links));
+  return el('li', {}, details);
+}
+
+let asked = 0, older = null;
+async function load(more) {
+  const turn = ++asked;
+  const q = new URLSearchParams({ q: $('q').value, unsent: $('unsent').checked ? '1' : '', before: more ? older : '' });
+  let res, body;
+  try { res = await fetch('/api/order-dispatch/messages?' + q); body = await res.json(); } catch { res = null; }
+  if (turn !== asked) return;                 // a newer search is on its way
+  if (!more) $('list').replaceChildren();
+  $('note').hidden = false;
+  if (res?.status === 401) return $('note').replaceChildren('Sign in to the ', el('a', { href: '/' }, 'dashboard'), ' first, then open this page again.');
+  if (!res?.ok) return $('note').replaceChildren('The messages could not be loaded. Check the connection and reload the page.');
+  $('list').append(...body.messages.map(rowOf));
+  older = body.older;
+  $('older').hidden = older === null;
+  $('note').hidden = $('list').childElementCount > 0;
+  $('note').textContent = $('q').value.trim() || $('unsent').checked ? 'No message matches.' : 'No dispatch message has been sent yet.';
+}
+let typing;
+$('q').addEventListener('input', () => { clearTimeout(typing); typing = setTimeout(() => load(), 250); });
+$('unsent').addEventListener('change', () => load());
+$('older').addEventListener('click', () => load(true));
+document.querySelector('form').addEventListener('submit', e => { e.preventDefault(); load(); });
+load();
+</script>
+</body>
+</html>

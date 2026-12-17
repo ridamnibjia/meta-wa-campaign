@@ -14,3 +14,7 @@ jobs:
       - run: npm test
       # Blocking: a high advisory in a production dependency reaches the public URL.
       - run: npm audit --omit=dev --audit-level=high
+      # The add-ons have packages and tests of their own.
+      - run: npm ci --prefix integrations/order-dispatch
+      - run: npm test --prefix integrations/order-dispatch
+      - run: npm audit --omit=dev --audit-level=high --prefix integrations/order-dispatch

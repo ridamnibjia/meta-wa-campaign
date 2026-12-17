@@ -1,0 +1,133 @@
+# Order dispatch
+
+An add-on for a business whose own order system should tell the customer on WhatsApp when the goods have left. The order
+system hands over the facts of a dispatch, the invoice and the proof; this add-on makes one PDF of them, sends it to the
+customer with an approved template, and files the message in the customer's chat like any other.
+
+Everything about this connection is in this folder. The app itself does not know of it: without `ORDER_DISPATCH_KEY` in
+`.env` nothing here is loaded, no table is made and no route exists.
+
+| File | What it does |
+|---|---|
+| `index.js` | The requests below, and the page `/order-dispatch` |
+| `send.js` | One message: made, sent, tried on the next number, followed until delivered. Its table, `order_dispatch` |
+| `message.js` | Which template a dispatch gets, and the words of its variables |
+| `templates.js` | The templates' texts |
+| `submit.js` | Shows how the templates stand at Meta, and submits those it does not have |
+| `pdf.js` | One PDF of the invoice and the proof |
+| `history.js`, `page.html` | The list of messages at `/order-dispatch`, behind the dashboard password |
+| `test.js` | The tests: `npm test --prefix integrations/order-dispatch`. They reach no network and need no `.env` |
+
+## What it promises
+
+- **One message a key.** The order system names each message with a key. Asked twice, at the same moment or after an
+  answer that got lost, the customer gets one message.
+- **The next number.** When WhatsApp refuses a number (not on WhatsApp, say), the customer's next number gets the same
+  message. WhatsApp often says so only after it took the message, so this also happens minutes or hours later, by itself.
+  At night it waits for the morning. A number WhatsApp refused before is tried last.
+- **Meta's own error.** Every refusal is answered with Meta's code and exact words, and the last four digits of the number.
+- **Nothing claimed that is not there.** The message says that the bilty or the proof is attached only when it is in the PDF.
+  A proof that could not be opened is left out, and the answer says so. A PDF that is locked only against changes is joined
+  like any other; one that asks for a password cannot be.
+
+## Switch it on
+
+1. Install its packages, beside the app's own: `npm ci --omit=dev --prefix integrations/order-dispatch`. It needs `sharp`,
+   which comes ready-made for Linux (x64 and ARM), macOS and Windows; nothing is compiled.
+2. Add to the app's `.env`:
+
+   ```
+   ORDER_DISPATCH_KEY=       # 32 characters or more, the same in the order system: openssl rand -hex 32
+   ORDER_DISPATCH_BUSINESS=  # the name the messages end with
+   ORDER_DISPATCH_CONTACT=   # the sentence that says how to reach the business: For any query, call us on ...
+   ```
+
+   The last two are read only by `submit.js`.
+3. Submit the templates: `node integrations/order-dispatch/submit.js --submit`. Without `--submit` it only shows how they
+   stand. Meta reviews them, usually within a day.
+4. Restart the app. Its log says `Add-on order-dispatch is on.`
+
+The app's Docker image does not hold the packages of add-ons. To use this one in a container, add
+`RUN npm ci --omit=dev --prefix integrations/order-dispatch` to the Dockerfile after `COPY`.
+
+## The templates
+
+| Template | Sent when |
+|---|---|
+| `dispatched_with_invoice_and_bilty` | By a carrier, with the bilty in the PDF |
+| `dispatched_with_invoice` | By a carrier, with no bilty; also by courier, and in place of the first until Meta has approved that one. The LR line then says the bilty or the receipt is attached |
+| `dispatched_by_vehicle` | By bus or by the business's own vehicle |
+| `collected_at_counter` | Collected by the customer |
+
+The words that reach a customer are always Meta's approved copy, read back from Meta before each message. To change the words of
+a message, add a template here under a new name and put it first in `messagesFor` (`message.js`): the old one carries on until Meta
+has approved the new one.
+
+## How a message stands here
+
+A row of `order_dispatch` is one key. Its state:
+
+- `making`: the PDF, the template or the upload is in hand; nothing is with Meta. After a restart it simply starts again.
+- `asked`: Meta was asked to send it and has not answered, so it may have the message. It is not sent again until Meta's own
+  report says it has it (every report carries the tag the message was sent with), or ten minutes pass without one.
+- `sent`: Meta took it. How it went on is in the app's table `messages`, by its id. When Meta reports a refusal, the message goes
+  to the next number: in the same request if the report comes at once, else within a minute of it.
+- `failed`: nobody got it, and the same key may be sent again.
+
+A refusal moves on to the next number only when it is about the number. A fault of the account, of Meta or of the message itself
+would meet the next number too, so it is answered as it is.
+
+An opt-out in the app stops campaigns, not these messages: they are about the customer's own order. A contact switched off by hand
+gets none.
+
+## The requests
+
+All three need `Authorization: Bearer <ORDER_DISPATCH_KEY>`. Without it they answer 401 `{"error": "Wrong or missing key."}`.
+An error in a request answers 400 or 413 with `{"error"}` in words for a developer.
+
+### `POST /api/order-dispatch/send`
+
+`multipart/form-data`:
+
+- `dispatch`: JSON
+
+  | Field | |
+  |---|---|
+  | `key` | The order system's name for the message: up to 100 letters, digits, `:` `_` `.` `-` |
+  | `phones` | The customer's numbers in the order to try them, at most 10. Without a country code the app's own is taken |
+  | `way` | `carrier`, `bus`, `vehicle` (the business's own) or `counter` |
+  | `mode` | By what the carrier takes it, as it should read when no carrier is named: `Transport`, `Travels`. `Courier` makes the proof a courier receipt |
+  | `customer`, `invoiceNo` | |
+  | `amount` | A number, in rupees |
+  | `dispatchedAt` | ISO time |
+  | `transporter`, `biltyNo`, `vehicleNo`, `driver`, `driverPhone`, `collectedBy` | May be left out |
+
+- `invoice`: one file, a PDF or a picture
+- `proof`: up to 3 files, each a PDF or a picture (JPEG, PNG, GIF, WebP, AVIF, TIFF), at most 10 MB each. A file the
+  other system has but cannot read is sent empty: it is left out like any that cannot be opened, and `words` says so
+
+It answers 200 with how the message stands:
+
+```
+{"state": "sent", "to": "91...", "delivered": false, "words": ""}
+{"state": "failed", "again": false, "numbers": true, "words": "xxxxxx1234: Meta error 131026, \"Message undeliverable\" (most likely not on WhatsApp)."}
+{"state": "waiting", "words": "..."}
+```
+
+- `sent`: WhatsApp has it. `words` names the numbers that were refused before, and a proof that was left out; else it is empty.
+- `failed`: nobody got it. `again`: the same request may work later (a fault of Meta, of the account, or a template waiting for
+  approval). `numbers`: every number was refused, so the customer needs another one. The same key may be sent again.
+- `waiting`: it is being sent, or Meta's answer was lost. Ask again later with the same key; it is never sent twice.
+
+The answer comes within about 15 seconds: WhatsApp's first word of the message is waited for, 8 seconds a number and 13 in all. An
+order system that stops waiting loses nothing, as it may ask again.
+
+### `POST /api/order-dispatch/status`
+
+`{"keys": ["..."]}`, at most 100. Answers `{"messages": {"<key>": <as above>}}`; a key that is not known is left out. Ask for the
+messages that are `sent` and not `delivered`: one of them may have been refused since, and gone to the next number.
+
+### `GET /api/order-dispatch/ping`
+
+`{"phone", "name", "status", "templates": {"<name>": "APPROVED" | "PENDING" | ... | null}}`: the number it sends from, and how each
+template stands at Meta (null: not submitted).

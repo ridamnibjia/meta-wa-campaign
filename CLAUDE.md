@@ -1722,6 +1722,26 @@ prompt for one after it.
   must stay on 7 — 8 defaults JSX to the automatic runtime, which emits an ESM
   `import` that Babel standalone cannot execute as a classic script.
 
+## Add-ons
+
+What one business connects to this app lives in `integrations/<name>/`, never in
+`src/`: the app is shared, and only the add-on differs from one install to the
+next. The README in each folder is its whole documentation, settings included.
+
+- **An add-on is loaded only where its key is set in `.env`** (`integrations/index.js`).
+  Without the key nothing of it runs: no table, no route, no timer, no package.
+- **It may use `src/`; `src/` never knows of it.** `server.js` has the one line that
+  loads add-ons, before `auth.mount(app)`, because each opens its requests with a
+  key of its own. What it adds for people goes behind the dashboard password.
+- **Its packages are its own** (`package.json` and lock in the folder), so the app
+  stays at four dependencies. `order-dispatch` uses `sharp`, which comes ready-made
+  for each system as an optional package: nothing is compiled or fetched by a script,
+  which is what broke the deploys named under "Not `better-sqlite3`".
+- **A fault in an add-on never stops the app.** One that does not start is logged
+  with what to run, and the app serves without it.
+- Its tests are its own too: `npm test --prefix integrations/<name>`. `test.js` sets
+  every add-on's key to `''`, so a key in a developer's `.env` changes nothing there.
+
 ## Conventions
 
 - Comments explain **why**, not what. If a line looks removable and is not, the
