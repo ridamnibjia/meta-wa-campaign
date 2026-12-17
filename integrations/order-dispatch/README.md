@@ -69,9 +69,12 @@ A row of `order_dispatch` is one key. Its state:
 
 - `making`: the PDF, the template or the upload is in hand; nothing is with Meta. After a restart it simply starts again.
 - `asked`: Meta was asked to send it and has not answered, so it may have the message. It is not sent again until Meta's own
-  report says it has it (every report carries the tag the message was sent with), or ten minutes pass without one.
+  report says it has it (every report carries the tag the message was sent with), or ten minutes pass without one. After a
+  restart the ten minutes count from the start, as Meta brings a report it could not deliver only once the app is up again.
+  The look every minute then sends it again by itself.
 - `sent`: Meta took it. How it went on is in the app's table `messages`, by its id. When Meta reports a refusal, the message goes
-  to the next number: in the same request if the report comes at once, else within a minute of it.
+  to the next number: in the same request if the report comes at once, else within a minute of it. When Meta cannot be reached
+  at that moment, the next minute tries again.
 - `failed`: nobody got it, and the same key may be sent again.
 
 A refusal moves on to the next number only when it is about the number. A fault of the account, of Meta or of the message itself
@@ -103,7 +106,7 @@ An error in a request answers 400 or 413 with `{"error"}` in words for a develop
   | `transporter`, `biltyNo`, `vehicleNo`, `driver`, `driverPhone`, `collectedBy` | May be left out |
 
 - `invoice`: one file, a PDF or a picture
-- `proof`: up to 3 files, each a PDF or a picture (JPEG, PNG, GIF, WebP, AVIF, TIFF), at most 10 MB each. A file the
+- `proof`: up to 3 files, each a PDF or a picture (JPEG, PNG, GIF, WebP, AVIF, TIFF), at most 10 MB and 50 million pixels each. A file the
   other system has but cannot read is sent empty: it is left out like any that cannot be opened, and `words` says so
 
 It answers 200 with how the message stands:

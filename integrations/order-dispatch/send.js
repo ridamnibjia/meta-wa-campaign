@@ -47,11 +47,13 @@ const reportsQ = db.prepare('SELECT body FROM webhook_events WHERE id > ? AND in
 const refusedQ = db.prepare(`
   SELECT o.key FROM order_dispatch o JOIN messages m ON m.wamid = o.wamid
    WHERE o.at > ? AND o.state = 'sent' AND m.status = 'failed' ORDER BY o.at`);
+const askedQ   = db.prepare("SELECT key FROM order_dispatch WHERE at > ? AND state = 'asked' ORDER BY at");
 
 const LOST_MS = 10 * 60 * 1000;            // longer than any call to Meta, and than its report of a message it took
 const KEPT_MS = 29 * 24 * 60 * 60 * 1000;  // Meta keeps an uploaded file for 30 days: until then a refusal goes to the next number
 // How long WhatsApp's first word of a message is waited for, and for all the numbers of one request together; an object so test.js can shorten it.
-const WAIT = { firstWordMs: 8000, allMs: 13_000, stepMs: 200 };
+// up: when this server started. Meta brings a report it could not deliver while the server was down only after it is up again.
+const WAIT = { firstWordMs: 8000, allMs: 13_000, stepMs: 200, up: Date.now() };
 
 // Refusals that are about the number, so another number of the customer may do; every other fault would meet the next number too.
 const ABOUT_THE_NUMBER = new Set([131026, 131021, 131049, 131050, 131062, 131065, 131066, 130472, 130497]);
@@ -71,6 +73,8 @@ function save(row, change = {}) {
   saveQ.run(Object.fromEntries(COLUMNS.map(c => [c, (LISTS.has(c) ? JSON.stringify(row[c] ?? null) : row[c]) ?? null])));
 }
 const tagOf = row => `order-dispatch:${row.key}:${row.asks}`;
+// A message whose answer was lost and of which Meta has said nothing in ten minutes, this server up all that time: Meta never had it.
+const unanswered = row => Date.now() - Math.max(row.at, WAIT.up) >= LOST_MS;
 
 // ── Words ────────────────────────────────────────────────────────────────────────────────────────────────────────
 // The other app's people read these: a number is named by its last four digits, and Meta's error is given as Meta wrote it.
@@ -241,8 +245,14 @@ async function ask(row, to, until) {
 }
 
 // The message to each of the customer's numbers in turn, until Meta has it. refused: what WhatsApp said later of the number it is with.
-async function walk(row, until, refused = null) {
+// was: how the row stood, when the look every minute walks it: Meta could not be reached, so it is put back as it was, for the next look.
+async function walk(row, until, refused = null, was = null) {
   for (;;) {
+    if (refused?.code === UNREACHED && was) {
+      save(row, was);
+      log('warn', `order dispatch ${row.key}: Meta could not be reached, so the next look tries again`);
+      return standing(row);
+    }
     if (refused && !ABOUT_THE_NUMBER.has(refused.code)) { const { error, again } = faultOf(refused); return fail(row, error, again); }
     if (refused) row.tried.push({ run: row.runs, to: row.to_phone, code: refused.code, error: refused.error });
     const to = next(row);
@@ -271,7 +281,7 @@ async function send({ key, phones, facts, invoice, proof }) {
   const old = load(key);
   if (old) {
     settle(old);
-    if (old.state === 'sent' || (old.state === 'asked' && Date.now() - old.at < LOST_MS)) return standing(old);
+    if (old.state === 'sent' || (old.state === 'asked' && !unanswered(old))) return standing(old);
   }
   busy.add(key);
   const until = Date.now() + WAIT.allMs;
@@ -295,17 +305,19 @@ async function send({ key, phones, facts, invoice, proof }) {
 // {key: how it stands}, for the keys that are known here.
 const status = keys => Object.fromEntries(keys.map(load).filter(Boolean).map(row => [row.key, standing(settle(row))]));
 
-// Run every minute (index.js): each message WhatsApp refused after it had taken it goes to the customer's next number; at night that waits for the morning.
+// Run every minute (index.js), for what nobody asks about: a message WhatsApp refused after it had taken it goes to the customer's
+// next number, and one whose answer was lost is settled by Meta's report, or sent again when ten minutes bring none. At night both
+// wait for the morning.
 async function moveOn(now = Date.now()) {
   if (deferIfQuiet(now) > now) return;
-  for (const { key } of refusedQ.all(now - KEPT_MS)) {
+  for (const { key } of [...askedQ.all(now - KEPT_MS), ...refusedQ.all(now - KEPT_MS)]) {
     if (busy.has(key)) continue;
     // Looked at again: another look may have passed it on since this list was read.
-    const row = load(key), refused = row.state === 'sent' ? refusedSince(row) : null;
-    if (!refused) continue;
+    const row = settle(load(key)), refused = row.state === 'sent' ? refusedSince(row) : null;
+    if (!refused && !(row.state === 'asked' && unanswered(row))) continue;
     busy.add(key);
     try {
-      await walk(row, Infinity, refused);
+      await walk(row, Infinity, refused, { ...row, tried: [...row.tried] });
     } catch (e) {
       log('error', `order dispatch ${key} stopped on an error: ${e.message}`);
     } finally {
