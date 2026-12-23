@@ -18,13 +18,16 @@
 //                             that an operator can cancel early on a whim is
 //                             not a retention window. It goes when the sweep
 //                             says, and the only lever is running that sweep.
+//                             Kept for good (WA_MEDIA_RETENTION_DAYS=forever)
+//                             no sweep ever takes it, so there it is deletable.
 const fs   = require('fs');
 const path = require('path');
 const { FILES, MEDIA_DIR, UPLOAD_DIR, MEDIA_LIMITS } = require('../config');
 const { istDate } = require('../lib/schedule');
 const { db }  = require('../lib/db');
 const { log } = require('../state');
-const { getAsset, deleteAsset, assetPath, discardInbound, inboundPath } = require('./media');
+const { getAsset, deleteAsset, assetPath, discardInbound, inboundPath, keptForGood } = require('./media');
+const { unsaved } = require('./autosave');
 const { knownExt, classify } = require('../lib/filerisk');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -125,13 +128,14 @@ function overview({ now = Date.now() } = {}) {
     breakdown: {
       database: { label: 'Database (with WAL)', bytes: dbBytes, files: 1, deletable: false },
       uploads:  { label: 'Files you uploaded',  bytes: a.bytes, files: a.files || 0, deletable: true },
-      kept:     { label: 'Customer files you saved', bytes: i.keptBytes, files: i.keptFiles || 0, deletable: false },
+      kept:     { label: 'Customer files kept', bytes: i.keptBytes, files: i.keptFiles || 0, deletable: keptForGood() },
       previews: { label: 'Customer files previewed only', bytes: i.previewBytes, files: i.previewFiles || 0, deletable: true },
     },
     retention: {
-      days:  MEDIA_LIMITS.retentionDays,
+      days:  keptForGood() ? null : MEDIA_LIMITS.retentionDays,
       hours: MEDIA_LIMITS.previewHours,
       due:   { files: due.files || 0, bytes: due.bytes || 0 },
+      unsaved: unsaved(now),
     },
   };
 }
@@ -200,7 +204,7 @@ function listStored({ now = Date.now() } = {}) {
     const kept = !r.provisional;
     // Only meaningful for a kept file; a preview is on the hours clock and its
     // expiry is not something an operator plans around.
-    const expiresAt = kept && r.downloaded_at
+    const expiresAt = kept && r.downloaded_at && !keptForGood()
       ? r.downloaded_at + MEDIA_LIMITS.retentionDays * DAY_MS : null;
     return {
       store: 'inbound', id: r.media_id,
@@ -212,12 +216,12 @@ function listStored({ now = Date.now() } = {}) {
       onDisk: fs.existsSync(inboundPath(r)),
       // A kept customer file is not deletable from here on purpose. The UI
       // promised a retention window; letting it be cancelled early on a whim
-      // would make that promise meaningless. Previews were never committed to.
-      deletable: !kept,
+      // would make that promise meaningless. Previews were never committed to,
+      // and a file kept for good has no window: this page is its only end.
+      deletable: !kept || keptForGood(),
       renameable: false,   // it is the customer's name for their own file
-      why: kept
-        ? `Saved on purpose — removed automatically ${expiresAt ? `on ${istDate(expiresAt)}` : `after ${MEDIA_LIMITS.retentionDays} days`}`
-        : null,
+      why: !kept ? null : keptForGood() ? 'Kept for good'
+        : `Saved on purpose — removed automatically ${expiresAt ? `on ${istDate(expiresAt)}` : `after ${MEDIA_LIMITS.retentionDays} days`}`,
     };
   });
 
@@ -291,10 +295,9 @@ function removeMany(items) {
       if (r.ok) { removed++; freed += r.freed || 0; }
       results.push({ store, id, ok: r.ok, error: r.error || null, freed: r.freed || 0, tombstoned: !!r.tombstoned });
     } else if (store === 'inbound') {
-      // discardInbound refuses a kept file outright, which is exactly the
-      // behaviour wanted here — the check does not need repeating, and
-      // repeating it is how the two would drift apart.
-      const r = discardInbound(String(id));
+      // discardInbound decides which kept file may go, so the check does not
+      // need repeating here, and repeating it is how the two would drift apart.
+      const r = discardInbound(String(id), { byHand: true, kept: true });
       if (r.ok && !r.already) { removed++; freed += r.freed || 0; }
       results.push({ store, id, ok: r.ok, error: r.error || null, freed: r.freed || 0 });
     } else {

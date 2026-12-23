@@ -53,7 +53,8 @@ node "$(dirname "$0")/vacuum-into.js" "$APP/wa.db" "$WORK/wa.db"
 # backup exists for the failure a snapshot cannot fix: a database that is intact
 # but wrong. Restoring uploads means restoring from the snapshot, and README says
 # so. media/ is inbound customer files, which expire at 90 days by design —
-# restoring them past their own retention would undo that promise.
+# restoring them past their own retention would undo that promise. Where they are
+# kept for good there is no such promise, and the last part below copies them.
 for f in warmup.json campaign.json; do
   [ -f "$APP/$f" ] && cp -p "$APP/$f" "$WORK/$f"
 done
@@ -75,7 +76,13 @@ mv "$WORK" "$DEST/$STAMP"
 # `set -e` means a failed VACUUM never reaches this line, so the sweep can never
 # be the thing that leaves the directory empty. The 12-hour rule for .partial-*
 # stays separate — a half-written backup is not worth a week.
-find "$DEST" -mindepth 1 -maxdepth 1 -mtime "+$DAYS" -exec rm -rf {} + 2>/dev/null || true
+# media/ is not one of the dated backups but the one copy of its files, so it stays.
+find "$DEST" -mindepth 1 -maxdepth 1 ! -name media -mtime "+$DAYS" -exec rm -rf {} + 2>/dev/null || true
 find "$DEST" -mindepth 1 -maxdepth 1 -name '.partial-*' -type d -mmin +720 -exec rm -rf {} + 2>/dev/null || true
 
 echo "backup complete: $DEST/$STAMP ($(du -sh "$DEST/$STAMP" | cut -f1)), keeping $DAYS days"
+
+# ── What customers sent, where it is kept for good ─────────────────────────────
+# WA_MEDIA_RETENTION_DAYS=forever: each file once, beside the dated backups and not into every one of them. Last on purpose, as a disk with no
+# room left for these must not cost the database its backup. A failure here still ends the script as failed, and the timer shows it.
+node "$(dirname "$0")/copy-media.js" "$APP" "$DEST/$STAMP/wa.db" "$DEST/media"

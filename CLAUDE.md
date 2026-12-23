@@ -74,7 +74,7 @@ webhook cannot be re-fetched from Meta's push-only API, which would make the
 | `webhook_events` | Raw envelopes, written before the 200 OK. `processed_at IS NULL` means it needs replay. |
 | `threads` | One per `wa_id`. `last_inbound_at` drives the 24-hour window. |
 | `messages` | Both directions. `wamid` primary key is the dedupe. |
-| `media` | Inbound descriptors, and bytes once an operator asks. `provisional` = previewed, not yet kept. |
+| `media` | Inbound descriptors, and bytes once an operator asks (or at once, `WA_MEDIA_AUTOSAVE`). `provisional` = previewed, not yet kept. `deleted_at` = deleted here on purpose. |
 | `media_assets` | Operator uploads — template headers and inbox sends, deduped on sha256. Never swept. |
 | `templates` | What we submitted. Meta stays the source of truth for `status`. |
 | `contacts` | The customer list and the one `enabled` switch. |
@@ -652,7 +652,8 @@ that unlinks inbound bytes, and it holds both guards — the sibling check and t
 get wrong.
 
 **Two media stores, two lifetimes, never mixed.** `media` holds what customers
-sent us, lives in `MEDIA_DIR`, and is swept at 90 days. `media_assets` holds what
+sent us, lives in `MEDIA_DIR`, and is swept at 90 days (or never, with
+`WA_MEDIA_RETENTION_DAYS=forever`). `media_assets` holds what
 the operator uploaded, lives in `UPLOAD_DIR`, and is **never** swept. An outbound
 message links through `messages.asset_id` to `media_assets` — never through the
 `media` table, which would put the operator's price list under the retention
@@ -668,7 +669,9 @@ all — the UI promised a retention window, and a promise that can be cancelled
 early on a whim is not a retention window. It goes when the sweep says. The only
 lever offered is running that sweep early, which removes solely what is already
 past its cutoff. A **previewed** file is deletable because nothing ever committed
-to it. Bulk selection is a convenience, never a way past a refusal: `removeMany`
+to it. Kept for good (`keptForGood()`) no sweep ever takes a saved file, so there,
+and only there, the Storage page deletes it (`discardInbound` with `kept: true`);
+the chat's Discard never does. Bulk selection is a convenience, never a way past a refusal: `removeMany`
 puts every item through the same per-item guard a single delete uses and reports
 per-item outcomes. Nothing in `storage.js` unlinks anything itself — it delegates
 to `deleteAsset` and `discardInbound`, which hold the containment and sibling
@@ -710,6 +713,19 @@ all is that an operator cannot decide whether to keep a file without seeing it,
 and cannot see it while it is still on Meta's servers behind a token the browser
 does not have. `ALTER TABLE` defaults it to `0` so every row that predates it
 reads as kept. `discardInbound` refuses a kept file outright.
+
+**The auto-save (`services/autosave.js`, `WA_MEDIA_AUTOSAVE=on`) is a Save nobody
+clicked, and off by default.** What is still to be saved is a query, never a
+queue: a `media` row with no `path`, no `deleted_at`, no malware verdict, and a
+message under 7 days old. So a crash loses nothing and switching it on catches up
+by itself. `deleted_at` is what keeps it from fetching back what somebody deleted
+or the sweep took; every path that removes a *kept* file must set it, and a
+preview that merely lapsed must not. While it is on nothing is provisional,
+whoever asked first — else a forward would fetch a file and delete it a second
+later. One file at a time, and a look ends at the first failure: a full disk, a
+scanner that is down or Meta not answering would meet the next file too. Failures
+and their waits live in memory only, and one reason is one log line however long
+it lasts.
 
 **`Number(x) || fallback` cannot express zero.** `src/config.js` has a `num()`
 helper for this. `WA_MEDIA_MIN_FREE_BYTES=0` is a legitimate setting.

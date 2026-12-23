@@ -13,6 +13,8 @@ const { db } = require('../lib/db');
 const { S, todayKey } = require('../state');
 const { W, WARMUP_PLAN, warmupStep, warmupCap, effectiveCap, graduated, dailyCount } = require('./warmup');
 const { scannerConfigured } = require('../lib/clamav');
+const { keptForGood } = require('./media');
+const { unsaved } = require('./autosave');
 
 const one = sql => db.prepare(sql);
 
@@ -183,7 +185,8 @@ function snapshot({ now = Date.now() } = {}) {
       // an operator who can see both numbers can tell it apart in one glance.
       minFreeBytes: MEDIA_LIMITS.minFreeBytes,
       belowFloor:   free !== null && free < MEDIA_LIMITS.minFreeBytes,
-      retentionDays: MEDIA_LIMITS.retentionDays,
+      retentionDays: keptForGood() ? null : MEDIA_LIMITS.retentionDays,   // null: kept for good
+      unsaved:     unsaved(now),
       savedMedia:  { files: disk.n || 0, bytes: disk.bytes || 0 },
       dueForSweep: due,
     },

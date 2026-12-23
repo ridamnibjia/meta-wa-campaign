@@ -9,7 +9,7 @@ const fs         = require('fs');
 const path       = require('path');
 const { Server } = require('socket.io');
 
-const { CFG, PUBLIC_DIR, FILES, MEDIA_DIR, UPLOAD_DIR, LOCALE } = require('./src/config');
+const { CFG, PUBLIC_DIR, FILES, MEDIA_DIR, UPLOAD_DIR, KEEPING, LOCALE } = require('./src/config');
 const { S, setIO, log }   = require('./src/state');
 const auth   = require('./src/middleware/auth');
 const routes = require('./src/routes');
@@ -154,7 +154,7 @@ if (!CFG.phoneNumberId) console.warn('[WARN] PHONE_NUMBER_ID not set in .env');
 if (!CFG.appSecret)     console.warn('[WARN] APP_SECRET not set — /webhook will REJECT every POST from Meta');
 if (!CFG.appPassword)   console.warn('[WARN] APP_PASSWORD not set — the API is LOCKED until you set one in .env');
 if (process.env.PUBLIC_URL && !CFG.publicUrl) console.warn('[WARN] PUBLIC_URL must be a plain https:// address — forwarded zip files will arrive as notes, not download links, until it is');
-for (const w of LOCALE.warnings) console.warn(`[WARN] ${w}`);
+for (const w of [...LOCALE.warnings, ...KEEPING.warnings]) console.warn(`[WARN] ${w}`);
 {
   const v = require('./src/services/graph').apiVersionWarning();
   if (v) console.warn(`[WARN] ${v}`);
@@ -220,6 +220,7 @@ if (require.main === module) {
   catch (e) { log('error', `Closing US retries failed and changed nothing — it runs again at the next start: ${e.message}`); }
   try { require('./src/services/repair').redescribeInbound(); }
   catch (e) { log('error', `Rebuilding inbound message text failed and changed nothing — it runs again at the next start: ${e.message}`); }
+  require('./src/services/autosave').start();
   startRetention();
   // Forwarding to the mirror number: a minute timer for the pre-close
   // reminder and for retrying a drain a fault stopped, plus one pass now so a

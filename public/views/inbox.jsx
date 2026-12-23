@@ -102,7 +102,7 @@ const MediaLinks = ({ src, size }) => (
   </p>
 );
 
-function Attachment({ media, onSaved, previewHours }) {
+function Attachment({ media, onSaved, previewHours, autosave }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   // PDF previews on request, not on render: a thread with forty invoices in it
@@ -119,7 +119,9 @@ function Attachment({ media, onSaved, previewHours }) {
   if (media.expired) {
     return (
       <p className="mb-1 rounded border border-dashed border-border px-2 py-1.5 text-xs text-muted-foreground">
-        Meta no longer has this file — it deletes files customers send 7 days after the message. Save files you need within a week.
+        {media.deletedAt
+          ? `This file was deleted from this server on ${dayIST(media.deletedAt)}, and Meta no longer has it either.`
+          : `Meta no longer has this file — it deletes files customers send 7 days after the message.${autosave ? '' : ' Save files you need within a week.'}`}
       </p>
     );
   }
@@ -144,24 +146,28 @@ function Attachment({ media, onSaved, previewHours }) {
     // to be looked at and removed again; Save commits to the retention window.
     // Neither can render anything before the file has been scanned and
     // classified, which is why there is no third "just show it" button.
+    // Where every file is saved by itself there is nothing to decide, and Save
+    // only does now what would happen anyway.
+    const words = media.deletedAt ? `Deleted from this server on ${dayIST(media.deletedAt)}. Save fetches it again, for as long as Meta has it.`
+      : autosave ? media.unsaved || 'It is being saved by itself.'
+      : 'Nothing is fetched from WhatsApp until you ask. Preview brings a copy here to look at; Save keeps it.';
     return (
       <div className="mb-1">
         <div className="flex items-center gap-2 rounded border border-border bg-background/60 px-2 py-1.5">
           <span className="text-base leading-none">{icon}</span>
           <span className="min-w-0 flex-1 truncate text-xs">{label}</span>
           {media.size ? <span className="text-[10px] text-muted-foreground">{fileSize(media.size)}</span> : null}
-          <Button size="sm" variant="outline" disabled={saving} onClick={fetchToPreview}>
-            {saving ? 'Fetching…' : 'Preview'}
-          </Button>
+          {!autosave && (
+            <Button size="sm" variant="outline" disabled={saving} onClick={fetchToPreview}>
+              {saving ? 'Fetching…' : 'Preview'}
+            </Button>
+          )}
           <Button size="sm" variant="outline" disabled={saving}
                   onClick={act(() => api.post(src), 'Could not save this file')}>
-            Save
+            {saving && autosave ? 'Saving…' : 'Save'}
           </Button>
         </div>
-        <p className="mt-1 text-[10px] text-muted-foreground">
-          Nothing is fetched from WhatsApp until you ask. Preview brings a copy here to look at;
-          Save keeps it.
-        </p>
+        <p className="mt-1 text-[10px] text-muted-foreground">{words}</p>
         {error && <p className="mt-1 text-[11px] font-medium text-destructive">{error}</p>}
       </div>
     );
@@ -295,7 +301,7 @@ function Attachment({ media, onSaved, previewHours }) {
 // One popover on the thread header, not one per bubble. Everything an operator
 // needs to know about where these files live and how long they last is the same
 // for every attachment in the thread, so repeating it forty times is noise.
-function MediaInfo({ previewHours }) {
+function MediaInfo({ previewHours, keptDays, autosave }) {
   const [open, setOpen] = useState(false);
   return (
     <div className="relative shrink-0">
@@ -313,18 +319,27 @@ function MediaInfo({ previewHours }) {
           <div className="absolute right-0 z-20 mt-2 w-72 rounded-lg border border-border bg-card p-3 text-left shadow-lg">
             <p className="mb-2 text-xs font-semibold">Attachments in this thread</p>
             <dl className="space-y-2 text-[11px] leading-snug text-muted-foreground">
-              <div>
-                <dt className="font-medium text-foreground">Preview</dt>
-                <dd>
-                  Brings a copy here so you can look at it before deciding. It is virus-scanned and
-                  checked on the way in, exactly as a save is, and removed again after
-                  {previewHours ? ` ${previewHours} hours` : ' a while'} unless you press Keep.
-                </dd>
-              </div>
-              <div>
-                <dt className="font-medium text-foreground">Save to server</dt>
-                <dd>Pulls the file from WhatsApp onto this app's storage so it outlives Meta's copy. Nothing is fetched until you click it.</dd>
-              </div>
+              {autosave ? (
+                <div>
+                  <dt className="font-medium text-foreground">Saved by itself</dt>
+                  <dd>Every file a customer sends is brought to this server as it arrives, so it outlives Meta's copy. It is virus-scanned and checked on the way in.</dd>
+                </div>
+              ) : (
+                <>
+                  <div>
+                    <dt className="font-medium text-foreground">Preview</dt>
+                    <dd>
+                      Brings a copy here so you can look at it before deciding. It is virus-scanned and
+                      checked on the way in, exactly as a save is, and removed again after
+                      {previewHours ? ` ${previewHours} hours` : ' a while'} unless you press Keep.
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="font-medium text-foreground">Save to server</dt>
+                    <dd>Pulls the file from WhatsApp onto this app's storage so it outlives Meta's copy. Nothing is fetched until you click it.</dd>
+                  </div>
+                </>
+              )}
               <div>
                 <dt className="font-medium text-foreground">Download</dt>
                 <dd>Copies the file to your own computer. Anything we flag asks you to confirm first. It only appears once the file is here — before that, the bytes are still on WhatsApp's servers behind a token your browser does not have.</dd>
@@ -332,9 +347,10 @@ function MediaInfo({ previewHours }) {
               <div>
                 <dt className="font-medium text-foreground">How long things are kept</dt>
                 <dd>
-                  Chats: indefinitely · Files you keep: 90 days ·
-                  Previews you do not keep: {previewHours || '—'} hours ·
-                  Meta's own copy: 30 days from the message.
+                  Chats: indefinitely ·
+                  {autosave ? ' Files' : ' Files you keep'}: {keptDays ? `${keptDays} days` : 'for good, unless somebody deletes one on the Storage page'} ·
+                  {!autosave && ` Previews you do not keep: ${previewHours || '—'} hours ·`}
+                  {' '}Meta's own copy: 7 days from the message.
                 </dd>
               </div>
             </dl>
@@ -556,6 +572,9 @@ function Thread({ waId, onBack }) {
   // a redundant fetch right on top of the one `load()` above already made.
   useEffect(() => { seen.current = lastAt; }, [waId]);
   useEffect(() => { if (lastAt && lastAt !== seen.current) { seen.current = lastAt; refreshNewest(); } }, [lastAt, refreshNewest]);
+  // A file that is saved by itself shows the moment it is here: the server pushes the inbox once it has it.
+  const fileToCome = data?.messages.some(m => m.media?.unsaved != null);
+  useEffect(() => { if (fileToCome) refreshNewest(true); }, [threads, fileToCome, refreshNewest]);
   // Delivered and read are never pushed (one push for each would be a flood), so an open chat looks for them, without marking anything read.
   useEffect(() => {
     const id = setInterval(() => { if (!document.hidden) refreshNewest(true); }, 30000);
@@ -652,7 +671,7 @@ function Thread({ waId, onBack }) {
         <Badge variant={data.windowOpen ? 'success' : 'outline'}>
           {data.windowOpen ? `Reply window ${countdown(msLeft)}` : data.windowClosesAt == null ? 'Has not written in' : 'Window closed'}
         </Badge>
-        <MediaInfo previewHours={data.previewHours} />
+        <MediaInfo previewHours={data.previewHours} keptDays={data.keptDays} autosave={data.autosave} />
       </div>
 
       {markError && (
@@ -700,7 +719,7 @@ function Thread({ waId, onBack }) {
           <div className={cn('flex', m.dir === 'out' ? 'justify-end' : 'justify-start')}>
             <div className={cn('max-w-[75%] rounded-lg px-3 py-2 text-sm shadow-sm',
               m.dir === 'out' ? 'bg-primary text-primary-foreground' : 'bg-card text-card-foreground border border-border')}>
-              {m.media && <Attachment media={m.media} onSaved={load} previewHours={data.previewHours} />}
+              {m.media && <Attachment media={m.media} onSaved={load} previewHours={data.previewHours} autosave={data.autosave} />}
               {/* The operator's own file. No risk verdict and no expiry to show:
                   those belong to inbound bytes, and this one came from here. */}
               {m.outMedia && (

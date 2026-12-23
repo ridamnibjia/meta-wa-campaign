@@ -5,7 +5,8 @@ const { log, emit } = require('../state');
 const { personKey, isBsuid, canonicalPhone, displayId, addressee } = require('../lib/phone');
 const { graphSend } = require('./graph');
 const { explainError, explainFor } = require('../lib/errors');
-const { INBOUND_TTL_MS, getAsset, ensureMediaId, holdAsset, inboundOnDisk } = require('./media');
+const { INBOUND_TTL_MS, getAsset, ensureMediaId, holdAsset, inboundOnDisk, keptForGood } = require('./media');
+const { whyUnsaved } = require('./autosave');
 const { recordOutbound } = require('./messages');
 const { effectiveRisk } = require('../lib/filerisk');
 
@@ -153,8 +154,8 @@ function recordInbound(m, profileName, from, username = null) {
     insertInbound.run(m.id, waId, m.type || 'text', text, JSON.stringify(m), at);
     if (m.type === 'system') upsertSystemThread.run(waId, name, at);
     else upsertInboundThread.run(waId, name, at, at, username || null);
-    // Recorded, not downloaded. Bytes are fetched on operator request in P3;
-    // this row is what makes that possible after the envelope is gone.
+    // Recorded, not downloaded. Bytes are fetched on operator request, or right
+    // after this by services/autosave.js; this row is what makes both possible.
     const desc = MEDIA_TYPES.includes(m.type) ? m[m.type] : null;
     if (desc?.id) {
       insertMedia.run(desc.id, m.id, desc.mime_type ?? null, desc.filename ?? null,
@@ -482,7 +483,7 @@ const PAGE_SIZE = 30;
 const PAGE_SQL = `
   SELECT m.wamid, m.dir, m.type, m.body, m.at, m.rowid AS rid, m.status, m.status_at, m.delivered_at,
          md.media_id, md.mime_type, md.filename, md.file_size, md.path,
-         md.risk, md.risk_reason, md.scan_status, md.scan_signature, md.provisional,
+         md.risk, md.risk_reason, md.scan_status, md.scan_signature, md.provisional, md.deleted_at,
          ma.id AS asset_id, ma.filename AS asset_filename,
          ma.mime_type AS asset_mime, ma.file_size AS asset_size, ma.kind AS asset_kind
     FROM messages m
@@ -540,7 +541,7 @@ const readAtOf = r => (r.status === 'read' ? r.status_at ?? null : null);
 // wamid → id and body → text: public/views/inbox.jsx renders those two keys and
 // this is the only place that knows the column names differ.
 //
-// `expired` is computed here rather than stored. Meta deletes inbound media 30
+// `expired` is computed here rather than stored. Meta deletes inbound media 7
 // days after the message, so the deadline is a property of a timestamp we
 // already have — the UI needs it to render "gone" instead of a Save button that
 // can only fail.
@@ -571,6 +572,9 @@ const entryOf = (r, now, onDisk) => ({
     // can offer Keep and Discard instead of pretending the decision is made.
     provisional: onDisk && !!r.provisional,
     expired:  !onDisk && (now - r.at) > INBOUND_TTL_MS,
+    // When it was deleted here, and for a file that is to be saved by itself why it is not here yet (services/autosave.js).
+    deletedAt: onDisk ? null : r.deleted_at ?? null,
+    unsaved:   onDisk ? null : whyUnsaved(r, now),
     // A verdict is only meaningful once there are bytes to have a verdict
     // about. Reporting a tier for an unsaved row would put a red warning on a
     // file nothing has looked at.
@@ -661,6 +665,8 @@ function thread(waId, { now = Date.now(), before = null, limit = PAGE_SIZE } = {
     // Once per thread, not once per attachment: the UI states this number in
     // two places and neither should be a literal that drifts from config.
     previewHours: MEDIA_LIMITS.previewHours,
+    keptDays:     keptForGood() ? null : MEDIA_LIMITS.retentionDays,   // null: for good
+    autosave:     MEDIA_LIMITS.autosave,
   };
 }
 

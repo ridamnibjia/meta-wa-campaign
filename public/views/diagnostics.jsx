@@ -288,7 +288,11 @@ function Diagnostics() {
                value={`${num(d.storage.savedMedia.files)} files · ${bytes(d.storage.mediaDir.bytes)}`} />
           <Row label="Template header uploads"
                value={`${num(d.storage.uploadDir.files)} files · ${bytes(d.storage.uploadDir.bytes)}`} />
-          <Row label={`Next sweep removes (kept ${d.storage.retentionDays} days)`}
+          {d.storage.unsaved && (
+            <Row label="Files customers sent, not saved yet" tone={d.storage.unsaved.why ? 'bad' : undefined}
+                 value={`${num(d.storage.unsaved.files)} files${d.storage.unsaved.why ? ` · ${d.storage.unsaved.why}` : ''}`} />
+          )}
+          <Row label={`Next sweep removes (kept ${d.storage.retentionDays ? `${d.storage.retentionDays} days` : 'for good'})`}
                value={`${num(d.storage.dueForSweep.files)} files · ${bytes(d.storage.dueForSweep.bytes)}`} />
           <Row label="Free space" value={bytes(d.storage.freeBytes)} tone={d.storage.belowFloor ? 'bad' : undefined} />
           <Row label="Media save floor" value={bytes(d.storage.minFreeBytes)} />

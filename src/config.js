@@ -120,8 +120,8 @@ const FILES = {
 
 const PUBLIC_DIR = path.join(ROOT, 'public');
 
-// Inbound media bytes land here when an operator saves them. Nothing writes to
-// it until an operator clicks Save, so it is not created until then.
+// Inbound media bytes land here when an operator saves them, or by themselves
+// (WA_MEDIA_AUTOSAVE). It is created with the first file.
 // WA_MEDIA_DIR is the test escape hatch, exactly like WA_UPLOAD_DIR.
 const MEDIA_DIR = process.env.WA_MEDIA_DIR || path.join(DATA_DIR, 'media');
 
@@ -144,10 +144,21 @@ const CLAMAV = {
 // stops a save filling the boot disk out from under SQLite, which handles a
 // full filesystem by refusing writes: an unbounded media save would take the
 // message store down with it, which is far worse than a refused Save.
+// autosave: each file is saved as it arrives (services/autosave.js) instead of when somebody asks. retentionDays is Infinity for "forever": no
+// cutoff computed from it ever reaches a file, and scripts/backup.sh takes the files along. A value that does not parse is named at boot.
+function parseKeeping(env = process.env) {
+  const auto = String(env.WA_MEDIA_AUTOSAVE ?? '').trim(), days = String(env.WA_MEDIA_RETENTION_DAYS ?? '').trim();
+  const forever = /^forever$/i.test(days), warnings = [];
+  if (auto && !/^(on|off)$/i.test(auto)) warnings.push(`WA_MEDIA_AUTOSAVE=${JSON.stringify(auto)} was ignored — write on or off. Files customers send are fetched only when somebody asks`);
+  if (days && !forever && num(days, null) === null) warnings.push(`WA_MEDIA_RETENTION_DAYS=${JSON.stringify(days)} was ignored — write a number of days, or forever. Saved files are deleted after 90 days`);
+  return { autosave: /^on$/i.test(auto), retentionDays: forever ? Infinity : num(days, 90), warnings };
+}
+const KEEPING = parseKeeping();
 const MEDIA_LIMITS = {
   maxBytes:      num(process.env.WA_MEDIA_MAX_BYTES,      100 * 1024 * 1024),
   minFreeBytes:  num(process.env.WA_MEDIA_MIN_FREE_BYTES, 2 * 1024 * 1024 * 1024),
-  retentionDays: num(process.env.WA_MEDIA_RETENTION_DAYS, 90),
+  autosave:      KEEPING.autosave,
+  retentionDays: KEEPING.retentionDays,
   // How long a previewed-but-not-kept file stays on disk. Long enough that an
   // operator can look at something, get pulled away, and still find it after
   // lunch; short enough that browsing a thread does not quietly build a
@@ -203,4 +214,4 @@ function parseLocale(env = process.env) {
 const LOCALE = parseLocale();
 
 module.exports = { CFG, PRICES, LIMITS, parsePublicUrl, OPT_OUT_LABEL, QUIET_HOURS, QUIET, FILES, PUBLIC_DIR, MEDIA_DIR, UPLOAD_DIR, ROOT,
-                   DATA_DIR, TIMEOUTS, CLAMAV, MEDIA_LIMITS, LOCALE, parseLocale };
+                   DATA_DIR, TIMEOUTS, CLAMAV, MEDIA_LIMITS, KEEPING, parseKeeping, LOCALE, parseLocale };

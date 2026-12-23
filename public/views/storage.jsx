@@ -3,7 +3,8 @@
 // The page is built around one asymmetry, and the UI has to make it obvious
 // rather than surprising: files WE uploaded are ours to delete and rename;
 // files a customer sent and an operator chose to SAVE are on a retention
-// promise and cannot be deleted here at all. A row that cannot be selected
+// promise and cannot be deleted here at all, unless they are kept for good: then
+// this page is the one place to delete them. A row that cannot be selected
 // always says why, next to the checkbox that is missing.
 
 const STORE_LABEL = { upload: 'Uploaded by you', inbound: 'From a customer' };
@@ -77,6 +78,11 @@ function StorageRow({ row, checked, onToggle, onRename, onForce }) {
           {!row.onDisk && !row.deletedAt ? ' · file missing from disk' : ''}
         </p>
       </div>
+      {/* A file the server flagged is opened from its chat, which says why and asks first. */}
+      {row.store === 'inbound' && (row.risk === 'safe' || row.risk === 'ok') && (
+        <a href={`/api/media/inbound/${encodeURIComponent(row.id)}`} target="_blank" rel="noreferrer"
+           className="shrink-0 text-primary underline-offset-4 hover:underline">Open</a>
+      )}
       <span className="shrink-0 tabular-nums text-muted-foreground">{bytesOf(row.size)}</span>
       {row.renameable && (
         <Button variant="ghost" size="sm" onClick={() => onRename(row)} title="Rename">✎</Button>
@@ -122,7 +128,8 @@ function Storage() {
     .filter(r => !needle
       || (r.filename || '').toLowerCase().includes(needle)
       || (r.from || '').toLowerCase().includes(needle))
-    .sort((a, b) => b.size - a.size);          // biggest first: that is the question being asked
+    // Biggest first: that is the question being asked. Among what customers sent it is more often "where is that file", so there the newest is first.
+    .sort((a, b) => (filter === 'inbound' ? b.messageAt - a.messageAt : b.size - a.size));
 
   const pages = Math.max(1, Math.ceil(matched.length / STORAGE_PAGE_SIZE));
   const at    = Math.min(page, pages - 1);
@@ -214,15 +221,25 @@ function Storage() {
     load();
   };
 
+  // days: null where files are kept for good. unsaved: null unless every file is saved by itself. With both, no file ever goes by itself.
+  const { days, hours, due, unsaved } = d.retention;
+  const sweeps = days || !unsaved;
+
   return (
     <div className="space-y-4">
       <div>
         <h1 className="text-xl font-bold tracking-tight">Storage</h1>
         <p className="text-xs text-muted-foreground">
           Everything this server keeps on disk. Files you uploaded are yours to remove or rename;
-          customer files you saved are on a retention window and go automatically.
+          {days ? ' customer files you saved are on a retention window and go automatically.' : ' customer files are kept until you delete them here.'}
         </p>
       </div>
+
+      {unsaved?.why && (
+        <Alert variant="warning" title={`${unsaved.files} file${unsaved.files === 1 ? '' : 's'} customers sent ${unsaved.files === 1 ? 'is' : 'are'} not saved yet`}>
+          {unsaved.why}. This server keeps trying by itself. WhatsApp deletes {unsaved.files === 1 ? 'it' : 'the first of them'} on {stampIST(unsaved.until)}.
+        </Alert>
+      )}
 
       {d.volume.belowFloor && (
         <Alert variant="destructive" title="Below the free-space floor">
@@ -284,14 +301,16 @@ function Storage() {
           <div>
             <p className="text-xs font-semibold">Retention</p>
             <p className="text-[11px] text-muted-foreground">
-              Customer files you saved go after {d.retention.days} days; files you only previewed
-              go after {d.retention.hours} hours. {d.retention.due.files} file(s) are already past
-              that — about {bytesOf(d.retention.due.bytes)}.
+              {unsaved ? 'Every file customers send is saved by itself and kept' : 'Customer files you saved are kept'} {days ? `${days} days` : 'for good'}
+              {unsaved ? '.' : `; files you only previewed go after ${hours} hours.`}
+              {sweeps && ` ${due.files} file(s) are already past that — about ${bytesOf(due.bytes)}.`}
             </p>
           </div>
-          <Button size="sm" variant="outline" disabled={busy || !d.retention.due.files} onClick={sweep}>
-            Run sweep now
-          </Button>
+          {sweeps && (
+            <Button size="sm" variant="outline" disabled={busy || !due.files} onClick={sweep}>
+              Run sweep now
+            </Button>
+          )}
         </div>
       </Card>
 
