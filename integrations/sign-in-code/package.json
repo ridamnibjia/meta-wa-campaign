@@ -1,0 +1,10 @@
+{
+  "name": "sign-in-code-addon",
+  "version": "1.0.0",
+  "private": true,
+  "description": "The sign-in-code add-on: one-time codes on WhatsApp. It has no packages of its own",
+  "license": "MIT",
+  "scripts": {
+    "test": "node test.js"
+  }
+}

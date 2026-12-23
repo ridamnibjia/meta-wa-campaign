@@ -18,3 +18,4 @@ jobs:
       - run: npm ci --prefix integrations/order-dispatch
       - run: npm test --prefix integrations/order-dispatch
       - run: npm audit --omit=dev --audit-level=high --prefix integrations/order-dispatch
+      - run: npm test --prefix integrations/sign-in-code

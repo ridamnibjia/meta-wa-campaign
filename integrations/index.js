@@ -2,7 +2,8 @@
 // Add-ons: what one business connects to this app, each a folder of its own, loaded only where its key is set in .env (CLAUDE.md, Add-ons).
 const { log } = require('../src/state');
 
-const ADD_ONS = { 'order-dispatch': 'ORDER_DISPATCH_KEY' };   // the folder, and the key the other system calls it with
+// The folder, and the key the other system calls it with.
+const ADD_ONS = { 'order-dispatch': 'ORDER_DISPATCH_KEY', 'sign-in-code': 'SIGN_IN_CODE_KEY' };
 const KEY_LENGTH = 32;
 
 function mount(app, addOns = ADD_ONS) {
