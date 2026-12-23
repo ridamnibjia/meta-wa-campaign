@@ -13,6 +13,7 @@ Send approved WhatsApp marketing templates to bulk contacts using Meta's officia
 - **Warm-up ladder.** A brand-new number climbs `20 → 50 → 100 → 250 → 500 → 1000` per sending day, holds its rung if quality drops to YELLOW or RED, and graduates off the ladder entirely once it has walked the whole thing at good quality.
 - **One-tap opt-out.** A "Stop promotions" button on every template; taps arrive by webhook and disable that contact for campaigns — while leaving them replyable in the inbox.
 - **Two-way inbox with attachments.** Inbound replies are threaded, and you can reply free-form — text or a file — inside Meta's 24-hour customer-service window. Files come from a reusable library, so one price list is uploaded once and sent to any number of contacts.
+- **See who got it.** The inbox also lists everyone you have messaged, replied or not, with how far the last message got: sent, delivered, read, or refused and why. Open the chat for the time of each step.
 - **Forward every enquiry to a phone.** Settings › Forwarding copies each inbound message — text, photo, PDF, voice note, location — to one person's own WhatsApp, inside their 24-hour window, with a reminder before it pauses. Nothing waiting is lost when it does. Forwards are service messages, never templates: 1,000 delivered a month are free, then they are charged per message.
 - **Campaign history, with a downloadable report.** Every past campaign with its start and end, the message body *as it was sent*, and who was reached, delivered to, read by, or missed and why — plus a one-click spreadsheet of the whole thing: totals per outcome, then every contact with Meta's code, how many times they were tried, and what it means.
 - **A retry ladder that respects the night — and Meta's clock.** A failure about the moment rather than about the number goes back on the queue, entered both from the send response *and* from the late `failed` webhook Meta actually uses. Transient faults retry three hours apart; the per-user marketing cap (`131049`) retries once a day, because Meta asks for 24 hours between attempts and blocks harder when you retry sooner. How many times each retries is yours to set in Settings › Retries (5 and 3 out of the box). Campaigns send only between 05:00 and 23:00 IST (or the hours and time zone set in `.env`), checked against the clock at send time and not only when the deadline is written.
@@ -533,13 +534,36 @@ nothing points at, because that would promise an attempt nobody will make. The
 Dashboard says so: a banner names how many contacts from earlier campaigns were
 never reached, and which campaigns they were on. Put them in a later CSV.
 
+### Who got a message, and when
+
+The Inbox opens on **Replied**: the people who wrote in, which is what needs an
+answer. **Everyone** lists every person a message was sent to, also those who never
+replied, the newest first and 50 at a time. Each row says how far the last message to
+that person got:
+
+| It says | Meaning |
+|---|---|
+| **Sent** | WhatsApp has it. Their phone has not received it yet: it may be off or without internet |
+| **Delivered** | It is on their phone |
+| **Read** | They have opened it. Someone who has switched read receipts off in WhatsApp stays at Delivered |
+| **Not delivered** | Meta refused it, with Meta's reason in the row |
+
+Open a person, and each message says when it was sent, delivered and read. A message
+Meta refused is not part of the conversation, because that person never saw it. A line
+above the conversation says how many there were, and opens to each: when it was tried,
+what Meta said and what to do about it.
+
+An open chat and this list look for news every half minute. Which of the three lists
+you looked at last is remembered in that browser.
+
 ### Search
 
 The Inbox search box runs `LIKE '%…%'` over message bodies and thread names,
 across every conversation or inside the open one. Measured at 40ms over 200k
 rows, so there is no FTS index to drift out of step with the messages table.
 `%` and `_` are escaped, so searching `50%` finds the discount rather than
-everything.
+everything. It finds people who never replied too, by name or number: the ten with
+the newest messages, and it says so when more match.
 
 ### Inbox attachments
 
@@ -1241,7 +1265,9 @@ GET    /api/contacts/directory/download  export the disabled list as JSON
 GET    /api/contacts/directory/export.csv  the whole directory as Name,Mobile Phone
 GET    /api/campaign/skips               who was not messaged, grouped by what to do
 GET    /api/inbox/search?q=              search messages, threads and numbers
+GET    /api/inbox/everyone?before=       everyone a message went to, a page at a time, and how far it got
 GET    /api/inbox/:waId?before=          one page of transcript, newest first
+GET    /api/inbox/:waId?peek=1           the newest page, without marking it read
 GET    /api/diagnostics                  system state
 POST   /api/diagnostics/replay           reprocess stored webhooks
 

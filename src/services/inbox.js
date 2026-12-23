@@ -4,7 +4,7 @@ const { db } = require('../lib/db');
 const { log, emit } = require('../state');
 const { personKey, isBsuid, canonicalPhone, displayId, addressee } = require('../lib/phone');
 const { graphSend } = require('./graph');
-const { explainError } = require('../lib/errors');
+const { explainError, explainFor } = require('../lib/errors');
 const { INBOUND_TTL_MS, getAsset, ensureMediaId, holdAsset, inboundOnDisk } = require('./media');
 const { recordOutbound } = require('./messages');
 const { effectiveRisk } = require('../lib/filerisk');
@@ -429,14 +429,31 @@ const VISIBLE = `NOT (m.dir = 'out' AND m.status IS 'failed')`;
 // ponytail: two correlated subqueries for the preview instead of a join with a
 // window function — 0ms at this scale on the (wa_id, at DESC) index, and it
 // reads like what it does. Revisit if a deployment ever measures otherwise.
-const listThreads = db.prepare(`
-  SELECT t.wa_id, t.name, t.username, t.unread, t.last_at, t.last_inbound_at,
+const PREVIEW = `
          (SELECT m.body FROM messages m WHERE m.wa_id = t.wa_id AND ${VISIBLE} ORDER BY m.at DESC, m.rowid DESC LIMIT 1) AS preview,
-         (SELECT m.dir  FROM messages m WHERE m.wa_id = t.wa_id AND ${VISIBLE} ORDER BY m.at DESC, m.rowid DESC LIMIT 1) AS last_dir
+         (SELECT m.dir  FROM messages m WHERE m.wa_id = t.wa_id AND ${VISIBLE} ORDER BY m.at DESC, m.rowid DESC LIMIT 1) AS last_dir`;
+const listThreads = db.prepare(`
+  SELECT t.wa_id, t.name, t.username, t.unread, t.last_at, t.last_inbound_at,${PREVIEW}
     FROM threads t
    WHERE (? = 1 OR ${REPLIED})
    ORDER BY t.last_at DESC
 `);
+
+// Everyone there is a message with, one page: by the newest message of any kind, as threads.last_at leaves out a refused one and is 0 for who got nothing else.
+const EVERYONE_SQL = `
+  WITH everybody AS MATERIALIZED (
+         SELECT wa_id, name, username, unread, last_inbound_at, (SELECT max(m.at) FROM messages m WHERE m.wa_id = threads.wa_id) AS last_at FROM threads),
+       t AS MATERIALIZED (
+         SELECT *, count(*) OVER () AS from_here FROM everybody
+          WHERE last_at IS NOT NULL AND (:at IS NULL OR last_at < :at OR (last_at = :at AND wa_id > :id))
+          ORDER BY last_at DESC, wa_id LIMIT :n)
+  SELECT t.*,${PREVIEW}, o.at AS out_at, o.status, o.status_at, o.delivered_at, o.error_code, o.error_title
+    FROM t LEFT JOIN messages o ON o.rowid =
+         (SELECT m.rowid FROM messages m WHERE m.wa_id = t.wa_id AND m.dir = 'out' ORDER BY m.at DESC, m.rowid DESC LIMIT 1)
+   ORDER BY t.last_at DESC, t.wa_id
+`;
+const listEveryone = db.prepare(EVERYONE_SQL);
+const PEOPLE_PAGE = 50;
 
 const getThread = db.prepare('SELECT wa_id, name, username, last_inbound_at FROM threads WHERE wa_id = ?');
 
@@ -463,7 +480,7 @@ const unreadCount = () => sumUnreadQ.get().n;
 const PAGE_SIZE = 30;
 
 const PAGE_SQL = `
-  SELECT m.wamid, m.dir, m.type, m.body, m.at, m.rowid AS rid, m.status,
+  SELECT m.wamid, m.dir, m.type, m.body, m.at, m.rowid AS rid, m.status, m.status_at, m.delivered_at,
          md.media_id, md.mime_type, md.filename, md.file_size, md.path,
          md.risk, md.risk_reason, md.scan_status, md.scan_signature, md.provisional,
          ma.id AS asset_id, ma.filename AS asset_filename,
@@ -487,12 +504,21 @@ const countMessages = db.prepare(`SELECT count(*) AS n FROM messages m WHERE m.w
 const countUndelivered = db.prepare(
   `SELECT count(*) AS n FROM messages m WHERE m.wa_id = ? AND m.dir = 'out' AND m.status = 'failed'`);
 
+// What was refused, for the thread to show apart from the conversation: the newest, as a retry ladder can leave many.
+const refusedQ = db.prepare(`
+  SELECT m.wamid, m.body, m.at, m.status_at, m.error_code, m.error_title FROM messages m
+   WHERE m.wa_id = ? AND m.dir = 'out' AND m.status = 'failed' ORDER BY m.at DESC, m.rowid DESC LIMIT 20`);
+const whyRefused = (r, waId) => ({ code: r.error_code, title: r.error_title, hint: explainFor(r.error_code, waId) });
+
 // "1712345678901:4821" — opaque to the client, which only ever echoes it back.
 const encodeCursor = r => `${r.at}:${r.rid}`;
 const decodeCursor = c => {
   const m = /^(\d+):(\d+)$/.exec(String(c || ''));
   return m ? { at: Number(m[1]), rid: Number(m[2]) } : null;
 };
+
+// status_at is the time of the last step only, so it is when a message was read once it was.
+const readAtOf = r => (r.status === 'read' ? r.status_at ?? null : null);
 
 // wamid → id and body → text: public/views/inbox.jsx renders those two keys and
 // this is the only place that knows the column names differ.
@@ -504,11 +530,8 @@ const decodeCursor = c => {
 const toEntry = (r, now = Date.now()) => entryOf(r, now, r.media_id ? inboundOnDisk(r) : false);
 const entryOf = (r, now, onDisk) => ({
   id: r.wamid, dir: r.dir, type: r.type, text: r.body ?? '', at: r.at, status: r.status,
-  // No `error` key on purpose. error_code is only ever written by markFailed,
-  // which also sets status='failed' — and VISIBLE excludes those rows from the
-  // transcript entirely, so an error payload here could never render. The
-  // undelivered COUNT on the thread banner and Campaign history carry the
-  // codes; a bubble that is not in the conversation carries nothing.
+  deliveredAt: r.delivered_at ?? null, readAt: readAtOf(r),
+  // No `error` key on purpose: a refused message is not in the transcript (VISIBLE), so thread() lists it, with its code, under `refused`.
   // Outbound media the operator sent. A separate key from `media` above, which
   // is inbound: that one carries a risk verdict, a 7-day expiry and a
   // Keep/Discard decision, and not one of those means anything for a file the
@@ -549,19 +572,40 @@ const entryOf = (r, now, onDisk) => ({
 // thread, so the default view is "people who actually replied"; last_inbound_at
 // already separates the two, and `all` shows everything.
 function summary({ all = false, now = Date.now() } = {}) {
-  const rows = listThreads.all(all ? 1 : 0);
-  const threads = rows.map(t => ({
-    waId:   t.wa_id,
-    name:   nameOf(t),
-    username: t.username || null,
-    unread: t.unread,
-    lastAt: t.last_at,
-    windowOpen: isWindowOpen({ lastInboundAt: t.last_inbound_at }, now),
-    windowClosesAt: t.last_inbound_at ? t.last_inbound_at + WINDOW_MS : null,
-    preview: (t.preview || '').slice(0, 90),
-    lastDir: t.last_dir,
-  }));
+  const threads = listThreads.all(all ? 1 : 0).map(t => rowOf(t, now));
   return { threads, unread: threads.reduce((n, t) => n + t.unread, 0) };
+}
+
+const rowOf = (t, now) => ({
+  waId:   t.wa_id,
+  name:   nameOf(t),
+  username: t.username || null,
+  unread: t.unread,
+  lastAt: t.last_at,
+  windowOpen: isWindowOpen({ lastInboundAt: t.last_inbound_at }, now),
+  windowClosesAt: t.last_inbound_at ? t.last_inbound_at + WINDOW_MS : null,
+  preview: (t.preview || '').slice(0, 90),
+  lastDir: t.last_dir,
+});
+
+// A page of everyone, also who never replied, each with how our last message to them stands (out, null when there is none). Never part of a push: it grows with every campaign.
+function everyone({ before = null, limit = PEOPLE_PAGE, now = Date.now() } = {}) {
+  const [, at, id] = /^(\d+):(.+)$/.exec(String(before || '')) || [];
+  const n = Math.min(Math.max(Number(limit) || PEOPLE_PAGE, 1), 200);
+  const rows = listEveryone.all({ at: at ? Number(at) : null, id: id ?? '', n });
+  const left = rows.length ? rows[0].from_here - rows.length : 0, last = rows.at(-1);
+  return {
+    people: rows.map(r => ({
+      ...rowOf(r, now),
+      out: r.out_at == null ? null : {
+        // 'accepted' and no status yet are Meta having taken it: sent, to a reader.
+        status: ['delivered', 'read', 'failed'].includes(r.status) ? r.status : 'sent',
+        at: r.out_at, deliveredAt: r.delivered_at, readAt: readAtOf(r),
+        refused: r.status === 'failed' ? { at: r.status_at, ...whyRefused(r, r.wa_id) } : null,
+      },
+    })),
+    left, nextBefore: left ? `${last.last_at}:${last.wa_id}` : null,
+  };
 }
 
 // `before` is the cursor from a previous page; omit it for the newest page.
@@ -588,10 +632,9 @@ function thread(waId, { now = Date.now(), before = null, limit = PAGE_SIZE } = {
     username: t.username || null,
     messages: page.slice().reverse().map(r => toEntry(r, now)),
     total: countMessages.get(waId).n,
-    // Not in the transcript, and not hidden either: the thread states the count
-    // so an operator is never left wondering whether a campaign reached this
-    // contact. Campaign history is where the codes and the reasons live.
+    // Not in the transcript, and not hidden either: the thread states the count, and lists the newest of them with Meta's reason.
     undelivered: countUndelivered.get(waId).n,
+    refused: cur ? [] : refusedQ.all(waId).map(r => ({ id: r.wamid, text: r.body ?? '', at: r.at, refusedAt: r.status_at, ...whyRefused(r, waId) })),
     hasMore,
     // The cursor for the NEXT page back — the oldest row on this one.
     nextBefore: hasMore && page.length ? encodeCursor(page[page.length - 1]) : null,
@@ -634,6 +677,7 @@ const searchPeople = db.prepare(`
       OR (? <> '' AND wa_id LIKE '%' || ? || '%')
    ORDER BY last_at DESC LIMIT ?
 `);
+const PEOPLE_SHOWN = 10;
 // A number is matched on its digits, as stored: "+65 9123-4567" finds 6591234567 (B17).
 const digitsOf = term => (/^[\d\s+().-]+$/.test(term) ? term.replace(/\D/g, '') : '');
 
@@ -650,6 +694,10 @@ function search(q, { waId = null, limit = 50 } = {}) {
   const n    = Math.min(Math.max(Number(limit) || 50, 1), 200);
   const rows = waId ? searchThread.all(waId, like, n) : searchAll.all(like, n);
 
+  // Only for a global search: inside one thread you already know who it is. One more than is shown, to know whether there are more.
+  const people = waId ? [] : searchPeople.all(like, like, `%${likeEscape(term.replace(/^@/, ''))}%`,
+    digitsOf(term).length >= 2 ? digitsOf(term) : '', digitsOf(term), PEOPLE_SHOWN + 1);
+
   return {
     query: term,
     scope: waId || null,
@@ -658,13 +706,12 @@ function search(q, { waId = null, limit = 50 } = {}) {
       id: r.wamid, waId: r.wa_id, name: nameOf(r), username: r.username || null,
       dir: r.dir, type: r.type, text: r.body ?? '', at: r.at,
     })),
-    // Only for a global search: inside one thread you already know who it is.
-    people: waId ? [] : searchPeople.all(like, like, `%${likeEscape(term.replace(/^@/, ''))}%`,
-      digitsOf(term).length >= 2 ? digitsOf(term) : '', digitsOf(term), 10).map(t => ({
+    people: people.slice(0, PEOPLE_SHOWN).map(t => ({
       waId: t.wa_id, name: nameOf(t), username: t.username || null, lastAt: t.last_at,
     })),
+    morePeople: people.length > PEOPLE_SHOWN,
   };
 }
 
-module.exports = { WINDOW_MS, PAGE_SIZE, PAGE_SQL, CAPTION_LIMIT, isWindowOpen, recordInbound, rekeyThread, markRead, markUnread,
-                   sendReply, sendMedia, summary, unreadCount, thread, describe, search };
+module.exports = { WINDOW_MS, PAGE_SIZE, PAGE_SQL, EVERYONE_SQL, CAPTION_LIMIT, isWindowOpen, recordInbound, rekeyThread, markRead, markUnread,
+                   sendReply, sendMedia, summary, everyone, unreadCount, thread, describe, search };

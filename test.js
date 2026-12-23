@@ -2652,6 +2652,165 @@ console.log('\ninbox — search');
   });
 }
 
+// ── Everyone a message went to, and how far it got ────────────────────────────
+// "I never got it" is asked about people who did not write in, so the replied list cannot answer it.
+console.log('\ninbox: everyone a message went to');
+{
+  const { everyone, EVERYONE_SQL } = require('./src/services/inbox');
+  const fs = require('fs'), path = require('path');
+  const T = 4e12;   // far ahead, so these people come before all that other sections left in the shared database
+  const id = n => `9199000000${String(n).padStart(2, '0')}`;
+  const person = (n, name, { lastIn = 0, lastAt = T } = {}) => seedThread(id(n), name, lastIn, lastAt);
+  const put = (wamid, n, dir, body, at, more = {}) => testDb.prepare(`INSERT INTO messages (wamid, wa_id, dir, type, body, at, status, status_at, delivered_at, error_code, error_title)
+    VALUES (?, ?, ?, 'template', ?, ?, ?, ?, ?, ?, ?)`).run(wamid, id(n), dir, body, at, more.status ?? null, more.statusAt ?? null, more.deliveredAt ?? null, more.code ?? null, more.title ?? null);
+  const wipe = () => testDb.exec("DELETE FROM messages WHERE wa_id LIKE '9199000000%'; DELETE FROM threads WHERE wa_id LIKE '9199000000%'");
+  const mine = r => r.people.filter(p => p.waId.startsWith('9199000000'));
+  const seed = () => {
+    person(1, 'Asha Traders'); put('ev-1', 1, 'out', 'Your order 7001 has left', T + 9000, { status: 'read', statusAt: T + 9700, deliveredAt: T + 9100 });
+    person(2, 'Rahul Stores'); put('ev-2', 2, 'out', 'Your order 7002 has left', T + 8000, { status: 'delivered', statusAt: T + 8100, deliveredAt: T + 8100 });
+    person(3, 'Marco Foods');  put('ev-3', 3, 'out', 'Your order 7003 has left', T + 7000, { status: 'accepted' });
+    person(4, 'Sarah and Sons', { lastAt: 0 });   // as applyStatus leaves a thread whose only message was refused
+    put('ev-4', 4, 'out', 'Your order 7004 has left', T + 6000, { status: 'failed', statusAt: T + 6500, code: 131026, title: 'Message undeliverable' });
+    person(5, 'Only wrote in', { lastIn: T + 5000 }); put('ev-5', 5, 'in', 'Is anyone there?', T + 5000);
+    person(6, 'Wrote back', { lastIn: T + 4000 });
+    put('ev-6', 6, 'out', 'Your order 7006 has left', T + 3000, { status: 'read', statusAt: T + 3500, deliveredAt: T + 3100 });
+    put('ev-7', 6, 'in', 'Got it, thanks', T + 4000);
+  };
+  const seeded = fn => () => { try { seed(); return fn(); } finally { wipe(); } };
+
+  test('everyone: who never replied is listed with who did, and so is who was only ever refused, the newest first', seeded(() => {
+    const p = mine(everyone());
+    assert.deepEqual(p.map(x => [x.name, x.out?.status ?? null]), [
+      ['Asha Traders', 'read'], ['Rahul Stores', 'delivered'], ['Marco Foods', 'sent'], ['Sarah and Sons', 'failed'], ['Only wrote in', null], ['Wrote back', 'read'],
+    ], 'taken by Meta reads as sent, and a person nothing was sent to has no such state');
+    assert.equal(p[3].lastAt, T + 6000, 'a refused message is news here, though the thread clock leaves it out');
+    const replied = inboxSummary().threads.map(t => t.waId);
+    assert.deepEqual([1, 2, 3, 4, 5, 6].filter(n => replied.includes(id(n))), [5, 6], 'the list as it was still holds only who wrote in');
+  }));
+
+  test('everyone: a row has the time of each step, and of a refusal what Meta said and what to do', seeded(() => {
+    const [asha, , marco, sarah] = mine(everyone());
+    assert.deepEqual(asha.out, { status: 'read', at: T + 9000, deliveredAt: T + 9100, readAt: T + 9700, refused: null });
+    assert.deepEqual(marco.out, { status: 'sent', at: T + 7000, deliveredAt: null, readAt: null, refused: null });
+    assert.deepEqual([sarah.out.status, sarah.out.refused.at, sarah.out.refused.code, sarah.out.refused.title], ['failed', T + 6500, 131026, 'Message undeliverable']);
+    assert.match(sarah.out.refused.hint, /WhatsApp/, 'the app\'s own words for the code, not the code alone');
+  }));
+
+  test('everyone: the preview is what was really said, so a refused message is not in it', seeded(() => {
+    const by = Object.fromEntries(mine(everyone()).map(p => [p.name, [p.lastDir, p.preview]]));
+    assert.deepEqual(by['Asha Traders'], ['out', 'Your order 7001 has left']);
+    assert.deepEqual(by['Wrote back'], ['in', 'Got it, thanks']);
+    assert.deepEqual(by['Sarah and Sons'], [null, ''], 'the one rule for every place that shows the conversation');
+  }));
+
+  test('everyone: page after page reaches each person exactly once, also where times tie, and says how many are left', () => {
+    try {
+      for (let n = 1; n <= 11; n++) { person(n, `P${n}`); put(`pg-ev-${n}`, n, 'out', 'x', T + Math.floor(n / 4) * 1000, { status: 'sent' }); }
+      const seen = [], left = [];
+      for (let before = null, i = 0; i < 4; i++) {
+        const page = everyone({ before, limit: 3 });
+        seen.push(...mine(page).map(p => p.waId)); left.push(page.left); before = page.nextBefore;
+      }
+      assert.equal(seen.length, 11);
+      assert.equal(new Set(seen).size, 11, 'nobody skipped and nobody twice');
+      assert.deepEqual(left.map(n => left[0] - n), [0, 3, 6, 9], 'each page takes its rows off the count');
+      const all = everyone({ limit: 200 });
+      assert.ok(all.people.length <= 200 && everyone({ limit: 99999 }).people.length <= 200, 'a crafted request cannot pull everybody at once');
+      for (const junk of ['nonsense', '12:', ':45', '']) assert.equal(everyone({ before: junk, limit: 3 }).people[0].waId, all.people[0].waId, `"${junk}" is the first page`);
+    } finally { wipe(); }
+  });
+
+  test('everyone: a message between two pages moves that person up and hides nobody else', () => {
+    try {
+      for (let n = 1; n <= 6; n++) { person(n, `P${n}`); put(`mv-${n}`, n, 'out', 'x', T + 7000 - n * 1000, { status: 'sent' }); }
+      const first = everyone({ limit: 3 });
+      put('mv-new', 5, 'out', 'again', T + 9000, { status: 'sent' });
+      const second = everyone({ before: first.nextBefore, limit: 3 });
+      assert.deepEqual(mine(second).map(p => p.name), ['P4', 'P6'], 'P5 is at the top now, where the screen asks again');
+      assert.equal(everyone({ limit: 1 }).people[0].name, 'P5');
+    } finally { wipe(); }
+  });
+
+  test('everyone: each person costs a look into the index, so it stays quick with thousands of them and years of messages', () => {
+    const d = openDb(':memory:');
+    const plan = d.prepare('EXPLAIN QUERY PLAN ' + EVERYONE_SQL).all({ at: null, id: '', n: 50 }).map(r => r.detail).join(' | ');
+    assert.doesNotMatch(plan, /SCAN m\b|SCAN o\b|SCAN messages/, plan);
+    assert.match(plan, /idx_messages_thread/);
+    d.close();
+  });
+
+  test('everyone: only its own request builds it, never a push or the state every message sends out', () => {
+    const walk = d => fs.readdirSync(d, { withFileTypes: true }).flatMap(e => (e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)]));
+    const users = walk(path.join(__dirname, 'src')).filter(f => /\beveryone\(/.test(fs.readFileSync(f, 'utf8'))).map(f => path.relative(__dirname, f));
+    assert.deepEqual(users.sort(), ['src/routes/inbox.js', 'src/services/inbox.js'], 'it grows with every campaign; a push of it would slow every send');
+  });
+
+  test('a chat has the times each message of ours was delivered and read', seeded(() => {
+    const [m] = inboxThread(id(1)).messages;
+    assert.deepEqual([m.status, m.at, m.deliveredAt, m.readAt], ['read', T + 9000, T + 9100, T + 9700]);
+    const [said] = inboxThread(id(5)).messages;
+    assert.deepEqual([said.deliveredAt, said.readAt], [null, null], 'nothing of the kind on what a customer wrote');
+    assert.equal(inboxThread(id(2)).messages[0].readAt, null, 'the time it was delivered is not a time it was read');
+  }));
+
+  test('a chat lists its refused messages apart from the conversation, with Meta\'s reason, the newest 20', () => {
+    try {
+      person(4, 'Sarah and Sons', { lastAt: 0 });
+      for (let i = 1; i <= 25; i++) put(`rf-${i}`, 4, 'out', `try ${i}`, T + i * 1000, { status: 'failed', statusAt: T + i * 1000 + 500, code: 131026, title: 'Message undeliverable' });
+      for (let i = 1; i <= 3; i++) put(`ok-${i}`, 4, 'out', `arrived ${i}`, T + i, { status: 'delivered', statusAt: T + i, deliveredAt: T + i });
+      const t = inboxThread(id(4), { limit: 2 });
+      assert.deepEqual(t.messages.map(m => m.text), ['arrived 2', 'arrived 3'], 'the conversation holds what arrived and nothing else');
+      assert.equal(t.undelivered, 25);
+      assert.equal(t.refused.length, 20);
+      assert.deepEqual([t.refused[0].id, t.refused[0].text, t.refused[0].at, t.refused[0].code, t.refused[0].title], ['rf-25', 'try 25', T + 25000, 131026, 'Message undeliverable']);
+      assert.match(t.refused[0].hint, /WhatsApp/);
+      assert.deepEqual(inboxThread(id(4), { limit: 2, before: t.nextBefore }).refused, [], 'once, with the newest page, and not again with each older one');
+    } finally { wipe(); }
+  });
+
+  test('search finds people who never replied, also one whose only message was refused, by name and by number', seeded(() => {
+    for (const [q, n] of [['Asha Traders', 1], ['Sarah and', 4], [`+91 ${id(4).slice(2)}`, 4]])
+      assert.ok(inboxSearch(q).people.some(p => p.waId === id(n)), `"${q}"`);
+  }));
+
+  test('search shows ten people and says when more match, so a customer further down is not taken for missing', () => {
+    try {
+      for (let n = 1; n <= 11; n++) person(n, `Zephyr Stores ${n}`, { lastAt: T + n });
+      const r = inboxSearch('zephyr');
+      assert.deepEqual([r.people.length, r.people[0].name, r.morePeople], [10, 'Zephyr Stores 11', true]);
+      assert.equal(inboxSearch('zephyr stores 1').morePeople, false, 'three match, and all three are there');
+      assert.equal(inboxSearch('z').morePeople ?? false, false);
+    } finally { wipe(); }
+  });
+
+  testAsync('everyone and a look at a chat over HTTP: behind the password, a page at a time, and a look changes nothing', async () => {
+    const { CFG } = require('./src/config');
+    const { setIO } = require('./src/state');
+    const savedPw = CFG.appPassword, heard = [];
+    CFG.appPassword = 'test-password';
+    const s = require('http').createServer(app);
+    await new Promise(r => s.listen(0, '127.0.0.1', r));
+    try {
+      seed();
+      const base = `http://127.0.0.1:${s.address().port}/api`, headers = { cookie: `wa_session=${createSession()}` };
+      const get = async p => (await fetch(base + p, { headers })).json();
+      assert.equal((await fetch(`${base}/inbox/everyone`)).status, 401, 'numbers and names of customers');
+      const first = await get('/inbox/everyone?limit=2');
+      assert.deepEqual(first.people.map(p => p.name), ['Asha Traders', 'Rahul Stores'], 'its own address, not the chat of a person called "everyone"');
+      const next = await get(`/inbox/everyone?limit=2&before=${encodeURIComponent(first.nextBefore)}`);
+      assert.deepEqual(next.people.map(p => p.name), ['Marco Foods', 'Sarah and Sons']);
+
+      testDb.prepare('UPDATE threads SET unread = 2 WHERE wa_id = ?').run(id(5));
+      setIO({ emit: event => heard.push(event) });
+      const look = await get(`/inbox/${id(5)}?peek=1`);
+      assert.equal(look.messages.at(-1).text, 'Is anyone there?');
+      assert.deepEqual([threadRow(id(5)).unread, heard], [2, []], 'the look every half minute at an open chat is not somebody reading it, and pushes no list to every screen');
+      await get(`/inbox/${id(5)}`);
+      assert.equal(threadRow(id(5)).unread, 0, 'opening it still is');
+    } finally { setIO(require('./server').io); s.close(); CFG.appPassword = savedPw; wipe(); }
+  });
+}
+
 console.log('\nauthentication');
 test('the right password is accepted', () => {
   process.env.APP_PASSWORD = 'correct horse';
@@ -15054,6 +15213,53 @@ test('the browser says today / tomorrow / a date, in IST, and agrees with the se
       'a browser in another zone still shows IST — the zone the operator, the dealers and the server log live in');
   } finally { if (saved === undefined) delete process.env.TZ; else process.env.TZ = saved; }
 });
+
+// The inbox's own plain logic, fenced like the dates it uses.
+console.log('\nfrontend: the inbox');
+{
+  const read = f => fsx.readFileSync(pathx.join(__dirname, 'public', f), 'utf8');
+  const fence = (f, name) => new RegExp(`// <${name}>\\n([\\s\\S]*?)// </${name}>`).exec(read(f))[1];
+  const logic = () => new Function(`${fence('ui.jsx', 'ist-dates')}${fence('views/inbox.jsx', 'reach')}; return { receiptOf, lookedAgain };`)();
+
+  test('a message of ours says when it was sent, delivered and read, with the date where that is another day', () => {
+    const at = Date.UTC(2026, 11, 23, 8, 35, 0, 400);   // Wed 23 Dec, 2:05 pm
+    const { receiptOf } = logic();
+    const says = (m, words, why) => assert.equal(receiptOf({ at, ...m }), words, why);
+    says({ status: null }, 'Sent 2:05 pm');
+    says({ status: 'accepted' }, 'Sent 2:05 pm');
+    says({ status: 'delivered', deliveredAt: at + 60000 }, 'Sent 2:05 pm · Delivered 2:06 pm');
+    says({ status: 'read', deliveredAt: at + 60000, readAt: at + 86400000 }, 'Sent 2:05 pm · Delivered 2:06 pm · Read Thu 24 Dec, 2:05 pm');
+    says({ status: 'read', deliveredAt: at + 86400000, readAt: at + 86460000 }, 'Sent 2:05 pm · Delivered Thu 24 Dec, 2:05 pm · Read 2:06 pm');
+    says({ status: 'delivered', deliveredAt: at - 1400 }, 'Sent 2:05 pm · Delivered 2:05 pm', 'Meta counts whole seconds by its own clock: never delivered a minute before it was sent');
+    says({ status: 'delivered', deliveredAt: null }, 'Sent 2:05 pm · Delivered', 'a row from before the time was kept still says that it arrived');
+  });
+
+  test('a fresh look at the list of everyone keeps the rows further down, and starts over rather than leave people out', () => {
+    const { lookedAgain } = logic();
+    const p = (waId, lastAt, more) => ({ waId, lastAt, ...more });
+    const cur = { people: [p('a', 50), p('b', 40), p('c', 30), p('d', 20)], left: 7, nextBefore: '20:d' };
+    assert.equal(lookedAgain(null, cur), cur, 'the first look is the list');
+    assert.deepEqual(lookedAgain(cur, { people: [p('c', 60), p('a', 50, { out: 'read' })], left: 9, nextBefore: '50:a' }),
+      { people: [p('c', 60), p('a', 50, { out: 'read' }), p('b', 40), p('d', 20)], left: 7, nextBefore: '20:d' }, 'who got a new message moves up, once, and the place to go on from stays');
+    const busy = { people: [p('x', 90), p('y', 80)], left: 40, nextBefore: '80:y' };
+    assert.equal(lookedAgain(cur, busy), busy, 'more came in than the look covers: between y and a there are others');
+    assert.equal(lookedAgain(cur, { ...busy, left: 0 }).people.length, 6, 'nobody else there, so nothing is missing');
+  });
+
+  test('the choice Replied, Unread or Everyone is remembered in the browser, and Replied is the start', () => {
+    const src = read('views/inbox.jsx');
+    assert.match(src, /localStorage\.getItem\('wa-inbox-show'\)/);
+    assert.match(src, /localStorage\.setItem\('wa-inbox-show', key\)/);
+    assert.match(src, /\[\['replied', 'Replied'\], \['unread', [^\]]*\], \['everyone', 'Everyone'\]\]/);
+  });
+
+  test('what the inbox asks for by itself is a poll, and a look at a chat every half minute marks nothing read', () => {
+    const src = read('views/inbox.jsx');
+    assert.match(src, /setInterval\(\(\) => \{ if \(!document\.hidden\) look\(api\.poll\); \}, 30000\)/, 'the list left open must not keep a forgotten tab signed in');
+    assert.match(src, /setInterval\(\(\) => \{ if \(!document\.hidden\) refreshNewest\(true\); \}, 30000\)/);
+    assert.match(src, /api\.poll\(`\/api\/inbox\/\$\{waId\}\?peek=1`\)/);
+  });
+}
 
 // ── Forwarding to the mirror number ───────────────────────────────────────────
 // Every inbound message is copied to one person's own WhatsApp, free, inside

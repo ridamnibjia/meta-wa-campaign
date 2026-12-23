@@ -590,11 +590,30 @@ answers "we tried and Meta refused"; the inbox answers "what did we say to each
 other". The thread payload carries `undelivered` so the operator is told the
 count rather than left wondering, and the per-bubble error panel is gone because
 `error_code` is only ever written by `markFailed`, which also sets the status
-that hides the row. `threads.last_at` is restamped by `applyStatus` on the
-failure and backfilled once in `openDb`: it is stamped when the send is
-*accepted*, which is the only moment available, so without that a thread whose
-newest message nobody received sorted above conversations that had actually
-moved.
+that hides the row. What was refused does open under that count (`refused`, the
+newest 20, each with its time, its text and Meta's reason), because "I never got
+it" is asked about exactly those messages. It stands beside the conversation and
+never in it, so both reasons above hold, and the preview, the message count and
+the searches go on leaving refused messages out. `threads.last_at` is restamped
+by `applyStatus` on the failure and backfilled once in `openDb`: it is stamped
+when the send is *accepted*, which is the only moment available, so without that a
+thread whose newest message nobody received sorted above conversations that had
+actually moved.
+
+**Everyone a message went to is a list of its own, asked for and never pushed.**
+The push (`summary()`) holds only people who wrote in: with everybody in it, a
+campaign to thousands would send thousands of rows to every open screen with every
+reply. `everyone()` answers `GET /inbox/everyone` instead, 50 people at a time,
+each with how our last message to them stands (`out`; taken by Meta and no status
+yet both read as sent). It is ordered by the newest message of ANY kind, because
+`threads.last_at` leaves out a refused one and is 0 for a person who got nothing
+else, and that is the person somebody is looking for. The screen asks for the
+newest rows again every half minute and two seconds after a push, and lays them
+over the rows it has. When more came in than they cover it starts over
+(`lookedAgain`): a gap in this list is a customer who seems never to have been
+messaged. Every person costs one look into `idx_messages_thread` and the 50 on the
+page three more, and a test reads the query plan for that: on a laptop 12 ms a page
+with 5,000 people and 100,000 messages, 65 ms with 30,000 and 300,000.
 
 **Disabled blocks campaigns only.** `services/inbox.js` does not import
 `services/contacts.js` and a test asserts it never will. Someone who opted out of
@@ -1112,9 +1131,12 @@ statuses and a thread refetch per tick is a firehose. The refusal half matters
 because `VISIBLE` hides a refused send: without the emit, an open thread kept
 showing a reply the customer never got. `failedTransition` comes only from
 `applyStatus`'s transition descriptor, so a redelivered or replayed failure
-emits nothing. The client's `refreshNewest` must call `load()` outside its
-`setData` updater — React may call an updater more than once, so it must be
-pure; the updater only records that a reload is owed.
+emits nothing. So delivered and read are never pushed: an open chat and the list of
+everyone look for them every half minute, while the tab is in view. The chat asks
+with `?peek=1`, which answers the same page but marks nothing read and pushes
+nothing, as nobody opened it. The client's `refreshNewest` must call `load()`
+outside its `setData` updater — React may call an updater more than once, so it
+must be pure; the updater only records that a reload is owed.
 
 **Phone numbers: an explicit prefix is E.164, and every guess is said out loud.**
 `normalize()` in `lib/phone.js` guesses India for a bare 10-digit number and for
@@ -1611,7 +1633,12 @@ prompt for one after it.
   message that ties with a page boundary.
 - **Route order is a security boundary.** `/webhook` mounts before `requireAuth`;
   everything after it is protected by default. Also mount specific paths before
-  parameterised ones — `/inbox/search` before `/inbox/:waId`.
+  parameterised ones — `/inbox/search` and `/inbox/everyone` before `/inbox/:waId`.
+- **A height read right after React put something on the page can be the unstyled
+  one.** Tailwind runs in the browser and makes the styles of a class it sees for the
+  first time a moment later. The first chat opened after a page load was scrolled to
+  its end before its text had line breaks, and stood 200 pixels above the newest
+  message. The effect in `Thread` now follows the messages for a second as they grow.
 - **`migrateJsonToSql` and `migrateOptOuts` rename their source files.** They run
   only under `require.main === module` in `server.js`. Never call them at require
   time, or `npm test` renames the repo's own state files. `reconcileWarmupDays`
