@@ -7,6 +7,41 @@ function countdown(ms) {
   return h > 0 ? `${h}h ${m}m left` : `${m}m left`;
 }
 
+// <reach>
+// How far a message of ours got: the word, the colour of its dot and what it means. test.js runs what is inside this fence.
+const REACH = {
+  read:      ['Read', 'bg-success', 'They have opened it.'],
+  delivered: ['Delivered', 'bg-success', 'It is on their phone.'],
+  sent:      ['Sent', 'bg-warning', 'WhatsApp has it. Their phone has not received it yet: it may be off or without internet.'],
+  failed:    ['Not delivered', 'bg-destructive', 'Meta refused it, so it never reached them.'],
+};
+// "Sent 2:05 pm · Delivered 2:06 pm · Read Thu 24 Dec, 9:12 am": a date only where the day is another one, as the chat has a line for each day.
+const receiptOf = m => {
+  let day = dayIST(m.at);
+  const step = (word, ms) => {
+    if (!ms) return word;
+    const at = Math.max(ms, m.at), sameDay = dayIST(at) === day;   // Meta's clock counts whole seconds, so it can seem to run just before ours
+    day = dayIST(at);
+    return `${word} ${sameDay ? clockIST(at) : stampIST(at)}`;
+  };
+  return [step('Sent', m.at),
+    (m.status === 'delivered' || m.status === 'read') && step('Delivered', m.deliveredAt),
+    m.status === 'read' && step('Read', m.readAt)].filter(Boolean).join(' · ');
+};
+// The newest rows of Everyone, asked for again, over the list on screen. If more came in than they cover, the list starts over: between the two somebody would be missing.
+const lookedAgain = (cur, fresh) => {
+  const top = cur?.people[0], end = fresh.people.at(-1);
+  if (!top || (fresh.left > 0 && end.lastAt > top.lastAt)) return fresh;
+  const ids = new Set(fresh.people.map(p => p.waId));
+  return { ...cur, people: [...fresh.people, ...cur.people.filter(p => !ids.has(p.waId))] };
+};
+// </reach>
+const refusalOf = r => `${r.title || 'Refused by Meta'}${r.code ? ` [${r.code}]` : ''}`;
+// The app's explanation of a code opens with a title of its own; where that is Meta's too it is not said twice.
+const hintOf = r => (r.hint?.startsWith(`${r.title} — `) ? r.hint.slice(r.title.length + 3) : r.hint);
+// The stored text of a message with a file opens with "[document] its name", which the link above it says already.
+const saidOf = m => (m.file ? m.text.replace(`[document] ${m.file.name}\n\n`, '') : m.text);
+
 const fileSize = n => !n ? ''
   : n < 1024 ? `${n} B`
   : n < 1024 * 1024 ? `${(n / 1024).toFixed(0)} KB`
@@ -67,7 +102,7 @@ const MediaLinks = ({ src, size }) => (
   </p>
 );
 
-function Attachment({ media, onSaved, previewHours }) {
+function Attachment({ media, onSaved, previewHours, autosave }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   // PDF previews on request, not on render: a thread with forty invoices in it
@@ -84,7 +119,9 @@ function Attachment({ media, onSaved, previewHours }) {
   if (media.expired) {
     return (
       <p className="mb-1 rounded border border-dashed border-border px-2 py-1.5 text-xs text-muted-foreground">
-        Meta no longer has this file — it deletes files customers send 7 days after the message. Save files you need within a week.
+        {media.deletedAt
+          ? `This file was deleted from this server on ${dayIST(media.deletedAt)}, and Meta no longer has it either.`
+          : `Meta no longer has this file — it deletes files customers send 7 days after the message.${autosave ? '' : ' Save files you need within a week.'}`}
       </p>
     );
   }
@@ -109,24 +146,28 @@ function Attachment({ media, onSaved, previewHours }) {
     // to be looked at and removed again; Save commits to the retention window.
     // Neither can render anything before the file has been scanned and
     // classified, which is why there is no third "just show it" button.
+    // Where every file is saved by itself there is nothing to decide, and Save
+    // only does now what would happen anyway.
+    const words = media.deletedAt ? `Deleted from this server on ${dayIST(media.deletedAt)}. Save fetches it again, for as long as Meta has it.`
+      : autosave ? media.unsaved || 'It is being saved by itself.'
+      : 'Nothing is fetched from WhatsApp until you ask. Preview brings a copy here to look at; Save keeps it.';
     return (
       <div className="mb-1">
         <div className="flex items-center gap-2 rounded border border-border bg-background/60 px-2 py-1.5">
           <span className="text-base leading-none">{icon}</span>
           <span className="min-w-0 flex-1 truncate text-xs">{label}</span>
           {media.size ? <span className="text-[10px] text-muted-foreground">{fileSize(media.size)}</span> : null}
-          <Button size="sm" variant="outline" disabled={saving} onClick={fetchToPreview}>
-            {saving ? 'Fetching…' : 'Preview'}
-          </Button>
+          {!autosave && (
+            <Button size="sm" variant="outline" disabled={saving} onClick={fetchToPreview}>
+              {saving ? 'Fetching…' : 'Preview'}
+            </Button>
+          )}
           <Button size="sm" variant="outline" disabled={saving}
                   onClick={act(() => api.post(src), 'Could not save this file')}>
-            Save
+            {saving && autosave ? 'Saving…' : 'Save'}
           </Button>
         </div>
-        <p className="mt-1 text-[10px] text-muted-foreground">
-          Nothing is fetched from WhatsApp until you ask. Preview brings a copy here to look at;
-          Save keeps it.
-        </p>
+        <p className="mt-1 text-[10px] text-muted-foreground">{words}</p>
         {error && <p className="mt-1 text-[11px] font-medium text-destructive">{error}</p>}
       </div>
     );
@@ -260,7 +301,7 @@ function Attachment({ media, onSaved, previewHours }) {
 // One popover on the thread header, not one per bubble. Everything an operator
 // needs to know about where these files live and how long they last is the same
 // for every attachment in the thread, so repeating it forty times is noise.
-function MediaInfo({ previewHours }) {
+function MediaInfo({ previewHours, keptDays, autosave }) {
   const [open, setOpen] = useState(false);
   return (
     <div className="relative shrink-0">
@@ -278,18 +319,27 @@ function MediaInfo({ previewHours }) {
           <div className="absolute right-0 z-20 mt-2 w-72 rounded-lg border border-border bg-card p-3 text-left shadow-lg">
             <p className="mb-2 text-xs font-semibold">Attachments in this thread</p>
             <dl className="space-y-2 text-[11px] leading-snug text-muted-foreground">
-              <div>
-                <dt className="font-medium text-foreground">Preview</dt>
-                <dd>
-                  Brings a copy here so you can look at it before deciding. It is virus-scanned and
-                  checked on the way in, exactly as a save is, and removed again after
-                  {previewHours ? ` ${previewHours} hours` : ' a while'} unless you press Keep.
-                </dd>
-              </div>
-              <div>
-                <dt className="font-medium text-foreground">Save to server</dt>
-                <dd>Pulls the file from WhatsApp onto this app's storage so it outlives Meta's copy. Nothing is fetched until you click it.</dd>
-              </div>
+              {autosave ? (
+                <div>
+                  <dt className="font-medium text-foreground">Saved by itself</dt>
+                  <dd>Every file a customer sends is brought to this server as it arrives, so it outlives Meta's copy. It is virus-scanned and checked on the way in.</dd>
+                </div>
+              ) : (
+                <>
+                  <div>
+                    <dt className="font-medium text-foreground">Preview</dt>
+                    <dd>
+                      Brings a copy here so you can look at it before deciding. It is virus-scanned and
+                      checked on the way in, exactly as a save is, and removed again after
+                      {previewHours ? ` ${previewHours} hours` : ' a while'} unless you press Keep.
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="font-medium text-foreground">Save to server</dt>
+                    <dd>Pulls the file from WhatsApp onto this app's storage so it outlives Meta's copy. Nothing is fetched until you click it.</dd>
+                  </div>
+                </>
+              )}
               <div>
                 <dt className="font-medium text-foreground">Download</dt>
                 <dd>Copies the file to your own computer. Anything we flag asks you to confirm first. It only appears once the file is here — before that, the bytes are still on WhatsApp's servers behind a token your browser does not have.</dd>
@@ -297,9 +347,10 @@ function MediaInfo({ previewHours }) {
               <div>
                 <dt className="font-medium text-foreground">How long things are kept</dt>
                 <dd>
-                  Chats: indefinitely · Files you keep: 90 days ·
-                  Previews you do not keep: {previewHours || '—'} hours ·
-                  Meta's own copy: 30 days from the message.
+                  Chats: indefinitely ·
+                  {autosave ? ' Files' : ' Files you keep'}: {keptDays ? `${keptDays} days` : 'for good, unless somebody deletes one on the Storage page'} ·
+                  {!autosave && ` Previews you do not keep: ${previewHours || '—'} hours ·`}
+                  {' '}Meta's own copy: 7 days from the message.
                 </dd>
               </div>
             </dl>
@@ -472,17 +523,17 @@ function Thread({ waId, onBack }) {
   // away the pages the operator scrolled back through. If the fresh newest
   // page no longer overlaps the one on screen, more than a page arrived while
   // nobody was watching — reload is the only correct answer to that.
-  const refreshNewest = useCallback(() => {
+  const refreshNewest = useCallback((peek = false) => {
     if (markedUnread.current) return;
     // Pushed by a new message, not asked for: a thread left open must not keep the session alive.
-    api.poll(`/api/inbox/${waId}`).then(fresh => {
+    (peek ? api.poll(`/api/inbox/${waId}?peek=1`) : api.poll(`/api/inbox/${waId}`)).then(fresh => {
       // Set from inside the updater below, then acted on after it returns —
       // setData's updater must stay a pure function of (cur, fresh) since
       // React is free to call it more than once, and load() is a side effect
       // (another fetch, another setData) that does not belong in there.
       let overlapMissing = false;
       setData(cur => {
-        if (!cur) return fresh;
+        if (!cur?.messages.length) return fresh;   // nothing on screen to join on to: every message so far may have been refused
         const ids = new Set(cur.messages.map(m => m.id));
         if (!fresh.messages.some(m => ids.has(m.id))) { overlapMissing = true; return cur; }
         const freshById = new Map(fresh.messages.map(m => [m.id, m]));
@@ -521,6 +572,14 @@ function Thread({ waId, onBack }) {
   // a redundant fetch right on top of the one `load()` above already made.
   useEffect(() => { seen.current = lastAt; }, [waId]);
   useEffect(() => { if (lastAt && lastAt !== seen.current) { seen.current = lastAt; refreshNewest(); } }, [lastAt, refreshNewest]);
+  // A file that is saved by itself shows the moment it is here: the server pushes the inbox once it has it.
+  const fileToCome = data?.messages.some(m => m.media?.unsaved != null);
+  useEffect(() => { if (fileToCome) refreshNewest(true); }, [threads, fileToCome, refreshNewest]);
+  // Delivered and read are never pushed (one push for each would be a flood), so an open chat looks for them, without marking anything read.
+  useEffect(() => {
+    const id = setInterval(() => { if (!document.hidden) refreshNewest(true); }, 30000);
+    return () => clearInterval(id);
+  }, [refreshNewest]);
 
   // The cursor for the next page back is the oldest one fetched so far.
   const nextBefore = older.length ? older[0].nextBefore : data?.nextBefore;
@@ -542,7 +601,14 @@ function Thread({ waId, onBack }) {
   // operator just asked for.
   useEffect(() => {
     const box = endRef.current?.parentElement;
-    if (box) box.scrollTop = box.scrollHeight;
+    if (!box) return;
+    const toEnd = () => { box.scrollTop = box.scrollHeight; };
+    toEnd();
+    // Tailwind makes the styles of what a page shows for the first time a moment after this, and the messages grow with them.
+    const grows = new ResizeObserver(toEnd);
+    for (const m of box.children) grows.observe(m);
+    const enough = setTimeout(() => grows.disconnect(), 1000);
+    return () => { clearTimeout(enough); grows.disconnect(); };
   }, [data?.messages?.length, waId]);
 
   const send = async e => {
@@ -603,30 +669,33 @@ function Thread({ waId, onBack }) {
           </Button>
         )}
         <Badge variant={data.windowOpen ? 'success' : 'outline'}>
-          {data.windowOpen ? `Reply window ${countdown(msLeft)}` : 'Window closed'}
+          {data.windowOpen ? `Reply window ${countdown(msLeft)}` : data.windowClosesAt == null ? 'Has not written in' : 'Window closed'}
         </Badge>
-        <MediaInfo previewHours={data.previewHours} />
+        <MediaInfo previewHours={data.previewHours} keptDays={data.keptDays} autosave={data.autosave} />
       </div>
 
       {markError && (
         <p className="border-b border-border px-4 py-2 text-[11px] font-medium text-destructive">{markError}</p>
       )}
 
-      {/* A transcript is what the two people said to each other, so a message
-          Meta refused is not in it — the customer never saw it, cannot answer
-          it and does not know it exists. Stating the count is the honest
-          middle: it is out of the conversation, and the fact that we tried is
-          not hidden. The count covers EVERY refused outbound row (countUndelivered
-          has no run filter), so a refused inbox reply is in it too — "campaign
-          message" was false for those, and only campaign sends have a reason in
-          Campaign history. */}
+      {/* A refused message reached nobody, so it is not in the conversation, and it is not hidden either: the count takes in every one and opens to why. */}
       {data.undelivered > 0 && (
-        <p className="border-b border-border bg-muted/50 px-4 py-2 text-[11px] text-muted-foreground">
-          {num(data.undelivered)} message{data.undelivered === 1 ? '' : 's'} to this contact
-          {data.undelivered === 1 ? ' was' : ' were'} refused by Meta and{' '}
-          {data.undelivered === 1 ? 'is' : 'are'} not shown here — {data.undelivered === 1 ? 'it' : 'they'} never
-          reached this person. For a campaign send, <strong>Campaign history</strong> has the reason.
-        </p>
+        <details open={messages.length === 0} className="border-b border-border bg-muted/50 px-4 py-2 text-[11px] text-muted-foreground">
+          <summary className="cursor-pointer">
+            {num(data.undelivered)} message{data.undelivered === 1 ? '' : 's'} to this contact
+            {data.undelivered === 1 ? ' was' : ' were'} refused by Meta and never arrived. <strong>See when and why</strong>
+          </summary>
+          <ul className="mt-2 max-h-56 space-y-3 overflow-y-auto">
+            {data.refused.map(r => (
+              <li key={r.id}>
+                <p><span className="font-medium text-destructive">Not delivered</span> · tried {stampIST(r.at)} · <span className="font-medium text-foreground">{refusalOf(r)}</span></p>
+                {r.hint && <p>{hintOf(r)}</p>}
+                {r.text && <p dir="auto" className="mt-1 max-h-24 overflow-y-auto whitespace-pre-wrap break-words border-l-2 border-border pl-2">{r.text}</p>}
+              </li>
+            ))}
+            {data.undelivered > data.refused.length && <li>These are the newest {data.refused.length} of {num(data.undelivered)}.</li>}
+          </ul>
+        </details>
       )}
 
       <div className="flex-1 space-y-2 overflow-y-auto bg-muted/30 p-4">
@@ -641,11 +710,16 @@ function Thread({ waId, onBack }) {
             </Button>
           </div>
         )}
-        {messages.map(m => (
-          <div key={m.id} className={cn('flex', m.dir === 'out' ? 'justify-end' : 'justify-start')}>
+        {messages.length === 0 && <Empty icon="✉" title={data.undelivered ? 'No message has reached this person' : 'No messages yet'} />}
+        {messages.map((m, i) => (
+          <React.Fragment key={m.id}>
+          {(i === 0 || dayIST(messages[i - 1].at) !== dayIST(m.at)) && (
+            <p className="pt-1 text-center text-[10px] font-medium text-muted-foreground">{dayIST(m.at)}</p>
+          )}
+          <div className={cn('flex', m.dir === 'out' ? 'justify-end' : 'justify-start')}>
             <div className={cn('max-w-[75%] rounded-lg px-3 py-2 text-sm shadow-sm',
               m.dir === 'out' ? 'bg-primary text-primary-foreground' : 'bg-card text-card-foreground border border-border')}>
-              {m.media && <Attachment media={m.media} onSaved={load} previewHours={data.previewHours} />}
+              {m.media && <Attachment media={m.media} onSaved={load} previewHours={data.previewHours} autosave={data.autosave} />}
               {/* The operator's own file. No risk verdict and no expiry to show:
                   those belong to inbound bytes, and this one came from here. */}
               {m.outMedia && (
@@ -655,6 +729,13 @@ function Thread({ waId, onBack }) {
                   <span className="shrink-0 opacity-70">{mb(m.outMedia.size)}</span>
                 </p>
               )}
+              {/* A file that went with it which an add-on can still show, such as the PDF of a dispatch. */}
+              {m.file && (
+                <a href={m.file.href} target="_blank" rel="noreferrer" className="mb-2 flex items-center gap-1.5 text-xs font-medium">
+                  <span aria-hidden="true">{KIND_ICON.document}</span>
+                  <span className="min-w-0 truncate underline underline-offset-4">Open {m.file.name}</span>
+                </a>
+              )}
               {/* The note stands in only for a bare "[type]" placeholder; a location, order or notice with content shows the content (B2). */}
               {TYPE_NOTE[m.type] && m.text === `[${m.type}]` ? (
                 <div>
@@ -662,19 +743,15 @@ function Thread({ waId, onBack }) {
                   <p className="mt-0.5 text-[11px] leading-snug opacity-80">{TYPE_NOTE[m.type][1]}</p>
                 </div>
               ) : m.text && m.text !== `[${m.type}]` && (
-                <p dir="auto" className="whitespace-pre-wrap break-words">{m.text}</p>
+                <p dir="auto" className="whitespace-pre-wrap break-words">{saidOf(m)}</p>
               )}
-              {/* The per-bubble "Not delivered" panel is gone. error_code is
-                  only ever written by markFailed, which also sets
-                  status = 'failed', and a failed outbound is no longer part of
-                  the transcript — so the panel could not render, and a reader
-                  would reasonably expect it to. The banner above states the
-                  count; Campaign history states the codes. */}
+              {/* No "Not delivered" on a bubble: a refused message is not in the transcript, the banner above opens to it. */}
               <p className={cn('mt-0.5 text-right text-[10px]', m.dir === 'out' ? 'text-primary-foreground/70' : 'text-muted-foreground')}>
-                {clockTime(m.at)}
+                {m.dir === 'out' ? receiptOf(m) : clockIST(m.at)}
               </p>
             </div>
           </div>
+          </React.Fragment>
         ))}
         <div ref={endRef} />
       </div>
@@ -683,7 +760,9 @@ function Thread({ waId, onBack }) {
         {!data.windowOpen && (
           <p className="text-xs text-muted-foreground">
             WhatsApp only allows free-form replies for 24 hours after a customer writes in.
-            That window has closed — only an approved template can reopen the conversation.
+            {data.windowClosesAt == null
+              ? ' This person has not written in, so only an approved template can reach them.'
+              : ' That window has closed — only an approved template can reopen the conversation.'}
           </p>
         )}
         {error && <p className="text-xs font-medium text-destructive">{error}</p>}
@@ -743,6 +822,9 @@ function SearchResults({ q, onOpen }) {
           <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{idLabel(p.waId, p.username)}</span>
         </button>
       ))}
+      {data.morePeople && (
+        <p className="px-3 py-2 text-xs text-muted-foreground">More people match. Type more of the name, or the number.</p>
+      )}
       {data.messages.length > 0 && (
         <div className="px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
           Messages ({data.messages.length})
@@ -767,9 +849,12 @@ function Inbox() {
   const [, full] = useRoute();
   const selected = full.split('/')[1] || null;
   const [q, setQ] = useState('');
-  // All or Unread. Plain component state rather than the hash, which is
-  // already `inbox/<waId>`: the filter only narrows the list already loaded.
-  const [show, setShow] = useState('all');
+  // Which people are listed. Not in the hash, which is already `inbox/<waId>`, but kept in this browser for the next visit.
+  const [show, setShowNow] = useState(() => {
+    const kept = localStorage.getItem('wa-inbox-show');
+    return ['unread', 'everyone'].includes(kept) ? kept : 'replied';
+  });
+  const setShow = key => { localStorage.setItem('wa-inbox-show', key); setShowNow(key); };
 
   useEffect(() => { loadInbox(); }, [loadInbox]);
 
@@ -791,7 +876,8 @@ function Inbox() {
       <div>
         <h1 className="text-xl font-semibold tracking-tight">Inbox</h1>
         <p className="text-xs text-muted-foreground">
-          Everything customers send back. The campaign is never changed automatically by a reply.
+          Everything customers send back, and under Everyone how far the last message to each person got.
+          The campaign is never changed automatically by a reply.
         </p>
       </div>
 
@@ -811,8 +897,8 @@ function Inbox() {
               {/* A search already spans every conversation, read or not, so
                   while one is showing the toggle steps aside instead of
                   quietly hiding results. It comes back as it was left. */}
-              <div className="flex gap-1" role="group" aria-label="Show conversations">
-                {[['all', 'All'], ['unread', `Unread (${num(unreadThreads)})`]].map(([key, label]) => (
+              <div className="flex flex-wrap gap-1" role="group" aria-label="Show conversations">
+                {[['replied', 'Replied'], ['unread', `Unread (${num(unreadThreads)})`], ['everyone', 'Everyone']].map(([key, label]) => (
                   <Button key={key} size="sm" variant={show === key ? 'default' : 'ghost'}
                           aria-pressed={show === key} disabled={searching} onClick={() => setShow(key)}>
                     {label}
@@ -822,6 +908,7 @@ function Inbox() {
             </div>
             {searching
               ? <SearchResults q={q} onOpen={open} />
+              : show === 'everyone' ? <EveryoneList selected={selected} open={open} />
               : <ThreadList threads={listed} selected={selected} open={open} unreadOnly={show === 'unread'} />}
           </div>
 
@@ -857,20 +944,96 @@ function ThreadList({ threads, selected, open, unreadOnly }) {
                 <span className="font-mono"> messages </span> webhook field is subscribed in the Meta App Dashboard —
                 a reply that arrives while it is not subscribed is lost for good.
               </Empty>
-            ) : threads.map(t => (
-              <button key={t.waId} onClick={() => open(t.waId)}
-                className={cn('flex w-full items-start gap-2 p-3 text-left transition-colors hover:bg-accent',
-                  selected === t.waId && 'bg-accent')}>
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-baseline justify-between gap-2">
-                    <span className="truncate text-sm font-medium">{t.name}</span>
-                    <span className="shrink-0 text-[10px] text-muted-foreground">{timeAgo(t.lastAt)}</span>
-                  </div>
-                  <p className="truncate text-xs text-muted-foreground">{t.lastDir === 'out' ? 'You: ' : ''}{relabel(t.preview)}</p>
-                </div>
-                {t.unread > 0 && <Badge variant="destructive">{t.unread}</Badge>}
-              </button>
-            ))}
+            ) : threads.map(t => <ThreadRow key={t.waId} t={t} selected={selected} open={open} />)}
+    </div>
+  );
+}
+
+// One person in a list. A row of Everyone has `out`, how our last message to them stands, and shows the number too: one customer can have several.
+function ThreadRow({ t, selected, open }) {
+  const [word, dot, means] = REACH[t.out?.status] || [];
+  // A refused message is in no preview, so where it is the newest thing its reason stands in that place.
+  const why = t.out?.refused && t.out.at === t.lastAt ? refusalOf(t.out.refused) : null;
+  return (
+    <button onClick={() => open(t.waId)}
+      className={cn('flex w-full items-start gap-2 p-3 text-left transition-colors hover:bg-accent',
+        selected === t.waId && 'bg-accent')}>
+      <div className="min-w-0 flex-1">
+        <div className="flex items-baseline justify-between gap-2">
+          <span className="truncate text-sm font-medium">{t.name}</span>
+          <span className="shrink-0 text-[10px] text-muted-foreground">{timeAgo(t.lastAt)}</span>
+        </div>
+        {'out' in t && (
+          <div className="flex items-center justify-between gap-2">
+            <span className="truncate font-mono text-[10px] text-muted-foreground">{idLabel(t.waId, t.username)}</span>
+            {word && (
+              <span title={means} className={cn('flex shrink-0 items-center gap-1 text-[11px]', t.out.status === 'failed' && 'font-medium text-destructive')}>
+                <span className={cn('h-1.5 w-1.5 rounded-full', dot)} />{word}
+              </span>
+            )}
+          </div>
+        )}
+        <p className="truncate text-xs text-muted-foreground">{why || <>{t.lastDir === 'out' ? 'You: ' : ''}{relabel(t.preview)}</>}</p>
+      </div>
+      {t.unread > 0 && <Badge variant="destructive">{t.unread}</Badge>}
+    </button>
+  );
+}
+
+// Everyone a message went to, also who never replied. Asked for by this screen alone, a page at a time: the push carries only who wrote in (services/inbox.js, everyone).
+function EveryoneList({ selected, open }) {
+  const { threads } = useApp();
+  const [list, setList] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const shown = useRef(0);
+  shown.current = list?.people.length || 0;
+
+  // As many as are on screen, so that what became of each is fresh; the server gives at most 200 at once.
+  const look = useCallback(ask => ask(`/api/inbox/everyone?limit=${Math.max(shown.current, 50)}`).then(fresh => {
+    if (!fresh.people) throw new Error(fresh.error);
+    setError('');
+    setList(cur => lookedAgain(cur, fresh));
+  }).catch(() => setError('The list could not be loaded. It is tried again every half minute.')), []);
+  useEffect(() => {
+    look(api.get);
+    const id = setInterval(() => { if (!document.hidden) look(api.poll); }, 30000);
+    return () => clearInterval(id);
+  }, [look]);
+
+  // A push says that something changed; one look two seconds later answers a whole burst of them.
+  const due = useRef(null);
+  useEffect(() => {
+    if (!shown.current || due.current) return;
+    due.current = setTimeout(() => { due.current = null; look(api.poll); }, 2000);
+  }, [threads, look]);
+  useEffect(() => () => clearTimeout(due.current), []);
+
+  const more = async () => {
+    const before = list.nextBefore;
+    setBusy(true);
+    const page = await api.get(`/api/inbox/everyone?before=${encodeURIComponent(before)}`).catch(() => null);
+    setBusy(false);
+    if (!page?.people) return setError('No more could be loaded. Try again in a moment.');
+    setError('');
+    // Not when the list started over in the meantime: this page no longer joins on to it.
+    setList(cur => (cur.nextBefore !== before ? cur
+      : { ...page, people: [...cur.people, ...page.people.filter(p => !cur.people.some(c => c.waId === p.waId))] }));
+  };
+
+  return (
+    <div className="divide-y divide-border">
+      {error && <p className="p-3 text-xs font-medium text-destructive">{error}</p>}
+      {!list && !error && <p className="p-3 text-xs text-muted-foreground">Loading…</p>}
+      {list?.people.length === 0 && (
+        <Empty icon="✉" title="No messages yet">Everyone a message is sent to appears here, with how far it got, also when they never reply.</Empty>
+      )}
+      {list?.people.map(t => <ThreadRow key={t.waId} t={t} selected={selected} open={open} />)}
+      {list?.left > 0 && (
+        <div className="flex justify-center p-2">
+          <Button size="sm" variant="outline" disabled={busy} onClick={more}>{busy ? 'Loading…' : `Show more (${num(list.left)} left)`}</Button>
+        </div>
+      )}
     </div>
   );
 }

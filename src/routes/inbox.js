@@ -20,6 +20,9 @@ router.get('/inbox/search', (req, res) => {
   res.json(inbox.search(req.query.q, { waId, limit: req.query.limit }));
 });
 
+// Everyone a message went to, a page at a time; before /inbox/:waId for the same reason.
+router.get('/inbox/everyone', (req, res) => res.json(inbox.everyone({ before: req.query.before, limit: req.query.limit })));
+
 // `before` is the cursor from the previous page. Without it you get the newest
 // 30 — which is what opening a conversation means.
 router.get('/inbox/:waId', (req, res) => {
@@ -29,7 +32,8 @@ router.get('/inbox/:waId', (req, res) => {
   // Only when the newest page was asked for. Paging backwards through history
   // is reading, not catching up, and should not clear a badge that arrived
   // while you were scrolling.
-  if (!req.query.before) {
+  const opened = !req.query.before && req.query.peek !== '1';   // ?peek=1 is the screen looking by itself at how far a message got
+  if (opened) {
     inbox.markRead(waId);
     broadcast();   // the nav badge is part of campaign state
   }

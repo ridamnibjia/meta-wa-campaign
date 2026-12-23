@@ -47,6 +47,7 @@ const istClockOf = ist => {
   const h = ist.getUTCHours();
   return `${h % 12 || 12}:${String(ist.getUTCMinutes()).padStart(2, '0')} ${h < 12 ? 'am' : 'pm'}`;
 };
+const clockIST = ms => istClockOf(new Date(Number(ms) + IST_MS));
 const istDayNumber = ms => Math.floor((ms + IST_MS) / 86400000);
 // "Wed 21 Oct, 1:55 pm" — absolute, for anything that is a record rather than
 // a countdown.
@@ -711,5 +712,3 @@ const timeAgo = ts => {
   if (s < 86400)  return `${Math.floor(s / 3600)}h ago`;
   return `${Math.floor(s / 86400)}d ago`;
 };
-
-const clockTime = ts => new Date(ts).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true });

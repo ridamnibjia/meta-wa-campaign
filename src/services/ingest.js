@@ -18,6 +18,7 @@ const { fetchAccountInfo } = require('./graph');
 const { QUALITY_RATINGS, adoptQuality } = require('./warmup');
 const inbox = require('./inbox');
 const forward = require('./forward');
+const autosave = require('./autosave');
 const { personKey, displayId, isBsuid, canonicalPhone } = require('../lib/phone');
 const { istDateTime } = require('../lib/schedule');
 const { recordTemplateEvent, noteSeen, lastSeen } = require('./templateEvents');
@@ -296,6 +297,7 @@ function processEnvelope(body) {
   if (inbound || failedTransition) emit('inbox', inbox.summary());
   // Not awaited: replay calls this in a loop, and the worker serialises itself.
   if (forwardWork) forward.kick();
+  if (inbound) autosave.kick();
   if (changed) broadcast();
   // Thrown last, after everything else landed: the envelope stays unprocessed so Replay retries the failures.
   if (errors.length) throw new Error(`${errors.length} item(s) failed — ${errors.slice(0, 3).join('; ')}`);

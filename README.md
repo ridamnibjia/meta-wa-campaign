@@ -13,6 +13,7 @@ Send approved WhatsApp marketing templates to bulk contacts using Meta's officia
 - **Warm-up ladder.** A brand-new number climbs `20 → 50 → 100 → 250 → 500 → 1000` per sending day, holds its rung if quality drops to YELLOW or RED, and graduates off the ladder entirely once it has walked the whole thing at good quality.
 - **One-tap opt-out.** A "Stop promotions" button on every template; taps arrive by webhook and disable that contact for campaigns — while leaving them replyable in the inbox.
 - **Two-way inbox with attachments.** Inbound replies are threaded, and you can reply free-form — text or a file — inside Meta's 24-hour customer-service window. Files come from a reusable library, so one price list is uploaded once and sent to any number of contacts.
+- **See who got it.** The inbox also lists everyone you have messaged, replied or not, with how far the last message got: sent, delivered, read, or refused and why. Open the chat for the time of each step.
 - **Forward every enquiry to a phone.** Settings › Forwarding copies each inbound message — text, photo, PDF, voice note, location — to one person's own WhatsApp, inside their 24-hour window, with a reminder before it pauses. Nothing waiting is lost when it does. Forwards are service messages, never templates: 1,000 delivered a month are free, then they are charged per message.
 - **Campaign history, with a downloadable report.** Every past campaign with its start and end, the message body *as it was sent*, and who was reached, delivered to, read by, or missed and why — plus a one-click spreadsheet of the whole thing: totals per outcome, then every contact with Meta's code, how many times they were tried, and what it means.
 - **A retry ladder that respects the night — and Meta's clock.** A failure about the moment rather than about the number goes back on the queue, entered both from the send response *and* from the late `failed` webhook Meta actually uses. Transient faults retry three hours apart; the per-user marketing cap (`131049`) retries once a day, because Meta asks for 24 hours between attempts and blocks harder when you retry sooner. How many times each retries is yours to set in Settings › Retries (5 and 3 out of the box). Campaigns send only between 05:00 and 23:00 IST (or the hours and time zone set in `.env`), checked against the clock at send time and not only when the deadline is written.
@@ -533,13 +534,36 @@ nothing points at, because that would promise an attempt nobody will make. The
 Dashboard says so: a banner names how many contacts from earlier campaigns were
 never reached, and which campaigns they were on. Put them in a later CSV.
 
+### Who got a message, and when
+
+The Inbox opens on **Replied**: the people who wrote in, which is what needs an
+answer. **Everyone** lists every person a message was sent to, also those who never
+replied, the newest first and 50 at a time. Each row says how far the last message to
+that person got:
+
+| It says | Meaning |
+|---|---|
+| **Sent** | WhatsApp has it. Their phone has not received it yet: it may be off or without internet |
+| **Delivered** | It is on their phone |
+| **Read** | They have opened it. Someone who has switched read receipts off in WhatsApp stays at Delivered |
+| **Not delivered** | Meta refused it, with Meta's reason in the row |
+
+Open a person, and each message says when it was sent, delivered and read. A message
+Meta refused is not part of the conversation, because that person never saw it. A line
+above the conversation says how many there were, and opens to each: when it was tried,
+what Meta said and what to do about it.
+
+An open chat and this list look for news every half minute. Which of the three lists
+you looked at last is remembered in that browser.
+
 ### Search
 
 The Inbox search box runs `LIKE '%…%'` over message bodies and thread names,
 across every conversation or inside the open one. Measured at 40ms over 200k
 rows, so there is no FTS index to drift out of step with the messages table.
 `%` and `_` are escaped, so searching `50%` finds the discount rather than
-everything.
+everything. It finds people who never replied too, by name or number: the ten with
+the newest messages, and it says so when more match.
 
 ### Inbox attachments
 
@@ -665,7 +689,7 @@ Two of those four can be removed, and the distinction is deliberate:
 |---|---|---|
 | Files you uploaded | Yes, and renameable | Yours. Refused only while a template, campaign or sent message still points at it — and it says which. |
 | Customer files previewed only | Yes | Fetched to be looked at; nothing ever committed to keeping them. |
-| Customer files you **saved** | **No** | The app promised a retention window when you saved it. A promise you can cancel early is not a retention window. It goes on its own date, shown on the row. |
+| Customer files you **saved** | **No** | The app promised a retention window when you saved it. A promise you can cancel early is not a retention window. It goes on its own date, shown on the row. Kept [for good](#saving-every-file-by-itself-and-keeping-it-for-good) there is no such date, so there it is removable. |
 | Database | No | It is the message history. |
 
 The one lever over saved files is **Run sweep now**, which removes only what is
@@ -744,6 +768,7 @@ meta-wa-campaign/
 ├── scripts/
 │   ├── backup.sh        Nightly VACUUM INTO + state files, swept at 7 days
 │   ├── vacuum-into.js   The consistent DB copy, verified before it counts
+│   ├── copy-media.js    Customer files, where they are kept for good
 │   ├── wa-backup.service
 │   └── wa-backup.timer  systemd units — 21:30 UTC / 03:00 IST
 │
@@ -1055,13 +1080,23 @@ thing that leaves you with none.
 
 Two directories are deliberately **not** backed up. `media/` is inbound customer
 files, which expire at 90 days by design — restoring them past their own
-retention would undo a promise the UI made. `uploads/` is template headers and
+retention would undo a promise the UI made. (Kept for good, there is no such
+promise: see below.) `uploads/` is template headers and
 inbox sends: tens of megabytes that rarely change, so tarring them nightly wrote
 the same bytes seven times over for a copy your **disk snapshots** already hold.
 Restore uploads from a snapshot; restore the database from here. `.env` is
 credentials, not state — keep it wherever you keep secrets. `warmup.json` is
 reconciled against the message store at every boot, so losing it alone is
 recoverable; losing the database is not.
+
+With `WA_MEDIA_RETENTION_DAYS=forever` in the app's `.env`, the files customers
+sent are backed up too: each one once, in a folder `media/` beside the dated
+backups, for as long as one of them has it. So a file somebody deletes in the app
+can be put back for a week (`WA_BACKUP_DAYS`), and after that it is gone from the
+backup as well. To restore, copy the files of that folder into the app's own
+`media/`. The copying stops at the same free-space floor as the app's own saves,
+and then the run is reported as failed, with the night's database backup already
+in place.
 
 To run it nightly, install the two units in `scripts/`:
 
@@ -1241,7 +1276,9 @@ GET    /api/contacts/directory/download  export the disabled list as JSON
 GET    /api/contacts/directory/export.csv  the whole directory as Name,Mobile Phone
 GET    /api/campaign/skips               who was not messaged, grouped by what to do
 GET    /api/inbox/search?q=              search messages, threads and numbers
+GET    /api/inbox/everyone?before=       everyone a message went to, a page at a time, and how far it got
 GET    /api/inbox/:waId?before=          one page of transcript, newest first
+GET    /api/inbox/:waId?peek=1           the newest page, without marking it read
 GET    /api/diagnostics                  system state
 POST   /api/diagnostics/replay           reprocess stored webhooks
 
@@ -1467,7 +1504,8 @@ See [Inbound customer media](#inbound-customer-media) for what these actually do
 |---|---|---|
 | `CLAMAV_ADDRESS` | unset | Unix socket path (`/var/run/clamav/clamd.ctl`) or `host:port` for `clamd`. Unset disables scanning and files are labelled "not virus-scanned". Set but unreachable **refuses saves** rather than silently passing them. Budget ~1 GB RAM for `clamd` and ~4 GB on the machine; under 3 GB the app warns at boot. |
 | `CLAMAV_TIMEOUT_MS` | `30000` | How long to wait for a scan verdict before refusing the save. |
-| `WA_MEDIA_RETENTION_DAYS` | `90` | How long a saved inbound file stays on this server. The row survives the sweep; only the bytes go. |
+| `WA_MEDIA_AUTOSAVE` | `off` | `on` saves every file customers send as it arrives, instead of when an operator asks for it. |
+| `WA_MEDIA_RETENTION_DAYS` | `90` | How long a saved inbound file stays on this server, in days, or `forever`. The row survives the sweep; only the bytes go. |
 | `WA_MEDIA_PREVIEW_HOURS` | `24` | How long a file you only *previewed* is kept before the same sweep removes it. |
 | `WA_MEDIA_MAX_BYTES` | `104857600` | Largest inbound file this server will download (100 MB — Meta's own document maximum). |
 | `WA_MEDIA_MIN_FREE_BYTES` | `2147483648` | Free-disk floor (2 GB) below which saves are refused, so a download cannot fill the disk out from under SQLite. |
@@ -1573,9 +1611,11 @@ best customers or plant fake conversations.
 A customer can send you anything WhatsApp accepts. Everything below is about
 that: files this app did not create, from people you may never have met.
 
-**Nothing downloads automatically.** The webhook records a *descriptor* — media
-id, mime type, filename, size, checksum — and stops there. The bytes only reach
-this server when an operator asks for that specific attachment.
+**Nothing downloads automatically** unless you
+[switch it on](#saving-every-file-by-itself-and-keeping-it-for-good). The webhook
+records a *descriptor* — media id, mime type, filename, size, checksum — and stops
+there. The bytes only reach this server when an operator asks for that specific
+attachment.
 
 There are two ways to ask, and they differ in one thing only:
 
@@ -1687,7 +1727,7 @@ so turning scanning on later still covers what is already on disk.
 | Clock | Window | Who enforces it |
 |---|---|---|
 | Meta's copy | **7 days** from the message | Meta. Nothing you can do about it — **Save** a file you need within a week. |
-| Your saved copy | **90 days** from download (`WA_MEDIA_RETENTION_DAYS`) | This app, swept on boot and every hour. |
+| Your saved copy | **90 days** from download (`WA_MEDIA_RETENTION_DAYS`), or [for good](#saving-every-file-by-itself-and-keeping-it-for-good) | This app, swept on boot and every hour. |
 | A preview you never kept | **24 hours** (`WA_MEDIA_PREVIEW_HOURS`) | The same sweep, on a shorter cutoff. |
 | The chat itself | Indefinite | Never swept — message history is not media. |
 
@@ -1695,8 +1735,40 @@ The preview clock is what stops browsing a thread from quietly building a
 permanent archive of every file anyone ever sent you.
 
 When a file is swept, only the bytes go: the message and its attachment row
-survive, and the bubble reverts to a **Save** button. If the message is by then
-older than 7 days, that Save honestly reports Meta deleted its copy too.
+survive, and the bubble says when the file was deleted here. While the message is
+under 7 days old it keeps a **Save** button; after that Meta has deleted its copy
+too, and the bubble says so.
+
+#### Saving every file by itself, and keeping it for good
+
+For a business whose customers send papers it must not lose, such as invoices.
+Two settings, each on its own:
+
+```bash
+# .env
+WA_MEDIA_AUTOSAVE=on               # every file is saved as it arrives
+WA_MEDIA_RETENTION_DAYS=forever    # a saved file stays until somebody deletes it
+```
+
+**`WA_MEDIA_AUTOSAVE=on`** gives every photo, PDF, video and other file a Save of
+its own the moment its message arrives, with all the same checks (size, checksum,
+virus scan, classification). What cannot be saved — the disk is below its floor,
+the scanner is down, Meta does not answer — is tried again by itself, a minute or
+two later at first and every six hours in the end, until Meta deletes the file
+7 days after the message. Until then its chat says why it is not here, and the
+Storage and Diagnostics pages count what is missing. A file that matches a malware
+signature is not saved and not tried again. The first start with the setting on
+also fetches every file of the last 7 days that nobody opened, and keeps those
+that were only previewed.
+
+**`WA_MEDIA_RETENTION_DAYS=forever`** takes saved files out of the sweep. The
+**Storage** page is then the one place to delete one: by hand, with a confirmation.
+A file deleted there is not fetched again by itself, though **Save** in its chat
+brings it back for as long as Meta has it. The nightly backup copies these files
+too (see [Backing it up](#backing-it-up)).
+
+Keep an eye on the free space on the Storage page: below the floor
+(`WA_MEDIA_MIN_FREE_BYTES`) new files wait until there is room.
 
 #### The honest limit
 

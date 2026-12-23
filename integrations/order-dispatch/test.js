@@ -269,7 +269,10 @@ const meta = ({ templates = { dispatched_with_invoice: 'APPROVED' }, to = 'taken
       }
       if (u.pathname.endsWith('/media')) return g.upload ? json({ error: g.upload }, 400) : json({ id: `media-${calls.length}` });
       if (u.pathname.endsWith('/test-phone')) return json({ display_phone_number: '+91 00000 00000', verified_name: 'ACME', status: 'CONNECTED' });
-      if (/\/media-\d+$/.test(u.pathname)) return g.kept ? json({ url: 'https://lookaside.example/file' }) : json({ error: { code: 100, message: 'Unsupported get request.' } }, 400);
+      if (/\/media-\d+$/.test(u.pathname)) {
+        if (g.kept instanceof Error) throw g.kept;
+        return g.kept && !g.kept.error ? json({ url: 'https://lookaside.example/file' }) : json({ error: g.kept?.error ?? { code: 100, message: 'Unsupported get request.' } }, 400);
+      }
       if (u.host === 'lookaside.example') return { ok: true, status: 200, arrayBuffer: async () => new Uint8Array(g.kept).buffer };
       if (!u.pathname.endsWith('/messages')) throw new Error(`unexpected call ${u.pathname}`);
       const body = JSON.parse(opts.body), id = `wamid.A${++ids}`;
@@ -305,10 +308,12 @@ const thread = waId => inbox.thread(waId).messages.filter(m => m.dir === 'out');
 const masked = n => `xxxxxx${n.slice(-4)}`;
 const past = (key, ms) => db.prepare('UPDATE order_dispatch SET at = at - ? WHERE key = ?').run(ms, key);
 const MINUTE = 60_000;
+// The part of a sent answer that says who has it; how it went on after that has its own tests.
+const who = ({ state, to, delivered, words }) => ({ state, to, delivered, words });
 
 test('send: the template, its PDF and its words go to the customer, and into their chat', () => withMeta({}, async g => {
   const a = await ask({ proof: [await jpeg()] });
-  assert.deepEqual(await send(a), { state: 'sent', to: a.phones[0], delivered: false, words: '' });
+  assert.deepEqual(who(await send(a)), { state: 'sent', to: a.phones[0], delivered: false, words: '' });
   const [m] = g.sent();
   assert.deepEqual([m.to, m.type, m.template.name, m.template.language.code], [a.phones[0], 'template', 'dispatched_with_invoice', 'en']);
   assert.equal(m.template.components[0].parameters[0].document.filename, 'Invoice 7002 with bilty.pdf');
@@ -362,7 +367,7 @@ test('send: a number not on WhatsApp: Meta\'s exact words, and the customer\'s n
     const first = number(), second = number();
     await withMeta({ to: { [first]: does } }, async g => {
       const r = await send(await ask({ phones: [first, second] }));
-      assert.deepEqual(r, { state: 'sent', to: second, delivered: false,
+      assert.deepEqual(who(r), { state: 'sent', to: second, delivered: false,
         words: `${masked(first)}: Meta error 131026, "Message undeliverable" (most likely not on WhatsApp).` }, JSON.stringify(Object.keys(does)));
       assert.deepEqual(g.sent().map(m => m.to), [first, second]);
       assert.equal((await g.uploads()).length, 1, 'uploaded once');
@@ -381,7 +386,7 @@ test('send: when none of the numbers is on WhatsApp it fails for its numbers, an
   });
   await withMeta({}, async g => {
     const three = number();
-    assert.deepEqual(await send({ ...a, phones: [three] }), { state: 'sent', to: three, delivered: false, words: '' }, 'numbers no longer on the customer are not spoken of');
+    assert.deepEqual(who(await send({ ...a, phones: [three] })), { state: 'sent', to: three, delivered: false, words: '' }, 'numbers no longer on the customer are not spoken of');
     assert.deepEqual(g.sent().map(m => m.to), [three]);
   });
 });
@@ -471,7 +476,7 @@ test('lost answer: Meta\'s report of it settles it, also after a restart', async
     await send(a);
     const id = `wamid.LOST${++ids}`;
     report(id, 'delivered', { biz_opaque_callback_data: g.sent()[0].biz_opaque_callback_data }, { heard });
-    assert.deepEqual(await send(a), { state: 'sent', to: a.phones[0], delivered: true, words: '' }, `heard: ${heard}`);
+    assert.deepEqual(who(await send(a)), { state: 'sent', to: a.phones[0], delivered: true, words: '' }, `heard: ${heard}`);
     assert.equal(g.sent().length, 1);
     assert.match(thread(a.phones[0])[0].text, /Your order has been dispatched/, 'the chat shows what the customer got');
   });
@@ -620,12 +625,75 @@ test('status: delivered and read are told, a key nobody sent is left out', () =>
   const { tell } = g;
   await send(b);
   tell('delivered');
-  assert.deepEqual(status([a.key, b.key, 'slip:none']), {
-    [a.key]: { state: 'sent', to: a.phones[0], delivered: true, words: '' },
-    [b.key]: { state: 'sent', to: b.phones[0], delivered: false, words: '' },
-  });
+  const all = status([a.key, b.key, 'slip:none']);
+  assert.deepEqual(Object.keys(all), [a.key, b.key]);
+  assert.deepEqual(who(all[a.key]), { state: 'sent', to: a.phones[0], delivered: true, words: '' });
+  assert.deepEqual(who(all[b.key]), { state: 'sent', to: b.phones[0], delivered: false, words: '' });
   tell('read');
   assert.equal(status([a.key])[a.key].delivered, true);
+}));
+test('status: how far it got and when, each time kept when the next one comes', () => withMeta({ to: 'silent' }, async g => {
+  const from = Date.now(), second = n => Math.floor(from / 1000) + n, iso = n => new Date(second(n) * 1000).toISOString();
+  const a = await ask(), now = () => status([a.key])[a.key];
+  const { sentAt, ...rest } = await send(a);
+  assert.deepEqual(rest, { state: 'sent', to: a.phones[0], delivered: false, words: '', status: 'sent', deliveredAt: null, readAt: null }, 'Meta took it and has said nothing yet');
+  assert.ok(Date.parse(sentAt) >= from && Date.parse(sentAt) <= Date.now() && new Date(sentAt).toISOString() === sentAt, sentAt);
+  g.tell('sent', { timestamp: String(second(1)) });
+  assert.deepEqual(now(), { ...rest, sentAt }, 'it was sent when Meta took it');
+  g.tell('delivered', { timestamp: String(second(5)) });
+  assert.deepEqual(now(), { ...rest, delivered: true, status: 'delivered', sentAt, deliveredAt: iso(5) });
+  g.tell('read', { timestamp: String(second(90)) });
+  const read = { ...rest, delivered: true, status: 'read', sentAt, deliveredAt: iso(5), readAt: iso(90) };
+  assert.deepEqual(now(), read, 'read later, delivered when it was');
+  g.tell('delivered', { timestamp: String(second(6)) });
+  assert.deepEqual(now(), read, 'a report brought twice, or late, moves nothing');
+  assert.deepEqual(await send(a), read, 'the same answer when it is asked by sending again');
+}));
+test('status: read with no word of its delivery: it was delivered by then', () => withMeta({ to: 'silent' }, async g => {
+  const a = await ask();
+  await send(a);
+  g.tell('read', { timestamp: '1797000000' });
+  const { status: st, deliveredAt, readAt } = status([a.key])[a.key];
+  assert.deepEqual([st, deliveredAt, readAt], ['read', '2026-12-11T14:40:00.000Z', '2026-12-11T14:40:00.000Z']);
+}));
+test('status: a message whose answer was lost was sent when Meta was asked, not when its report was read', () => withMeta({ to: { throws: lost() } }, async g => {
+  const a = await ask();
+  await send(a);
+  past(a.key, 5 * MINUTE);
+  const asked = db.prepare('SELECT at FROM order_dispatch WHERE key = ?').get(a.key).at;
+  report(`wamid.LOST${++ids}`, 'delivered', { biz_opaque_callback_data: g.sent()[0].biz_opaque_callback_data, timestamp: String(Math.ceil(asked / 1000) + 2) });
+  const r = status([a.key])[a.key];
+  assert.equal(r.sentAt, new Date(asked).toISOString());
+  assert.ok(r.sentAt < r.deliveredAt, 'as proof, sent after delivered would be worth nothing');
+}));
+test('status: Meta has it and the chat could not be written: sent, at the time this add-on noted', () => withMeta({}, async g => {
+  const a = await ask();
+  db.exec("CREATE TEMP TRIGGER full BEFORE INSERT ON main.messages BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END");
+  try { await send(a); } finally { db.exec('DROP TRIGGER full'); }
+  const { at } = db.prepare('SELECT at FROM order_dispatch WHERE key = ?').get(a.key);
+  assert.deepEqual(status([a.key])[a.key], { state: 'sent', to: a.phones[0], delivered: false, words: '', status: 'sent', sentAt: new Date(at).toISOString(), deliveredAt: null, readAt: null });
+  assert.equal(g.sent().length, 1);
+}));
+
+// ── The PDF of a message, from Meta (history.js) ──────────────────────────────────────────────────────────────────
+const DAY = 24 * 60 * MINUTE;
+
+test('settings: each one this folder reads stands in its README and, with no value, in the app\'s .env.example', () => {
+  const read = f => fs.readFileSync(path.join(__dirname, f), 'utf8');
+  const code = fs.readdirSync(__dirname).filter(f => f.endsWith('.js') && f !== 'test.js').map(read).join('\n') + read('../index.js');
+  const used = [...new Set(code.match(/\bORDER_DISPATCH_[A-Z_]+/g))];
+  assert.ok(used.includes('ORDER_DISPATCH_KEY') && used.includes('ORDER_DISPATCH_BUSINESS'));
+  for (const name of used) {
+    assert.match(read('README.md'), new RegExp(`\\b${name}\\b`), `${name}: the README is the whole documentation of an add-on`);
+    assert.match(read('../../.env.example'), new RegExp(`^${name}=$`, 'm'), `${name}: a new install is set up from this file`);
+  }
+});
+test('chat: the message in the customer\'s chat opens its PDF for the 30 days Meta keeps it', () => withMeta({}, async () => {
+  const a = await ask(), { to } = await send(a);
+  const file = () => inbox.thread(to).messages.at(-1).file;
+  assert.deepEqual(file(), { name: 'Invoice 7002.pdf', href: `/api/order-dispatch/pdf?key=${encodeURIComponent(a.key)}` });
+  past(a.key, 31 * DAY);
+  assert.equal(file(), null, 'no link that can only fail');
 }));
 
 // ── Submitting the templates to Meta (submit.js) ──────────────────────────────────────────────────────────────────
@@ -699,12 +767,14 @@ const signedIn = () => ({ Cookie: `${auth.SESSION_COOKIE}=${auth.createSession({
 test('http: a good request goes out, its files in one PDF, and the status of its key can be asked', () => online({}, async (base, g) => {
   const w = wish();
   const r = await post(base, form(w, { invoice: [await pdfOf(1)], proof: [await jpeg(), await pdfOf(2)] }));
-  assert.deepEqual([r.status, await r.json()], [200, { state: 'sent', to: w.phones[0], delivered: false, words: '' }]);
+  assert.deepEqual([r.status, who(await r.json())], [200, { state: 'sent', to: w.phones[0], delivered: false, words: '' }]);
   assert.equal(await pagesOf((await g.uploads())[0]), 4);
   assert.equal(paramsOf(g.sent()[0])[3], '9,390.00');
   g.tell('delivered');
   const s = await fetch(`${base}/api/order-dispatch/status`, { method: 'POST', headers: { ...withKey(KEY), 'Content-Type': 'application/json' }, body: JSON.stringify({ keys: [w.key, 'slip:none'] }) });
-  assert.deepEqual([s.status, await s.json()], [200, { messages: { [w.key]: { state: 'sent', to: w.phones[0], delivered: true, words: '' } } }]);
+  const { messages } = await s.json();
+  assert.deepEqual([s.status, Object.keys(messages), who(messages[w.key])], [200, [w.key], { state: 'sent', to: w.phones[0], delivered: true, words: '' }]);
+  assert.deepEqual([messages[w.key].status, typeof messages[w.key].sentAt, typeof messages[w.key].deliveredAt, messages[w.key].readAt], ['delivered', 'string', 'string', null]);
 }));
 test('http: a proof the other app could not fetch comes as an empty file, and is told as left out', () => online({}, async (base, g) => {
   const r = await post(base, form(wish(), { invoice: [await pdfOf(1)], proof: [await jpeg(), Buffer.alloc(0)] }));
@@ -755,7 +825,6 @@ test('http: the list of messages needs the dashboard password, not the other app
   const page = await fetch(`${base}/order-dispatch`);
   assert.deepEqual([page.status, /Dispatch messages/.test(await page.text())], [200, true], 'the page itself holds nothing');
   assert.equal((await fetch(`${base}/api/order-dispatch/messages`, { headers: withKey(KEY) })).status, 401);
-  assert.equal((await fetch(`${base}/api/order-dispatch/pdf?key=x`, { headers: withKey(KEY) })).status, 401);
   const a = wish({ customer: 'SARAH STORES', invoiceNo: '8123', phones: [number(), number()] }), b = wish({ customer: 'OTHER' });
   await post(base, form(a, { invoice: [await pdfOf(1)], proof: [await jpeg()] }));
   g.tell('failed', NOT_ON_WHATSAPP);
@@ -785,15 +854,26 @@ test('http: the very PDF the customer got can be opened while Meta keeps it', ()
   const w = wish();
   await post(base, form(w, { invoice: [await pdfOf(1)], proof: [await jpeg()] }));
   g.kept = (await g.uploads())[0];
-  const get = key => fetch(`${base}/api/order-dispatch/pdf?${new URLSearchParams({ key })}`, { headers: signedIn() });
+  const get = (key, headers = signedIn()) => fetch(`${base}/api/order-dispatch/pdf?${new URLSearchParams({ key })}`, { headers });
   const r = await get(w.key);
   assert.deepEqual([r.status, r.headers.get('content-type'), r.headers.get('content-disposition')], [200, 'application/pdf', `inline; filename="Invoice 7002 with bilty.pdf"; filename*=UTF-8''Invoice%207002%20with%20bilty.pdf`]);
   // A file that came from another system opens in a tab that can run nothing, as the app's own media does.
   assert.equal(r.headers.get('content-security-policy'), "sandbox; default-src 'none'");
   assert.ok(Buffer.from(await r.arrayBuffer()).equals(g.kept));
+  // The other app shows it to its own people, so its key opens it too: the same file, in the same closed tab.
+  const byKey = await get(w.key, withKey(KEY)), heads = x => ['content-type', 'content-disposition', 'content-security-policy'].map(h => x.headers.get(h));
+  assert.deepEqual([byKey.status, heads(byKey)], [200, heads(r)]);
+  assert.ok(Buffer.from(await byKey.arrayBuffer()).equals(g.kept));
+  for (const key of [null, 'x'.repeat(64), `${KEY}x`]) assert.equal((await get(w.key, withKey(key))).status, 401, 'neither the key nor the password');
   g.kept = null;
   const gone = await get(w.key);
   assert.deepEqual([gone.status, /keeps a file for 30 days/.test((await gone.json()).error)], [404, true]);
+  // Not at this moment is another answer than gone for good: the other app may ask again.
+  for (const [now, words] of [[{ error: { code: 190, message: 'The access token has expired.' } }, /at this moment.*190.*expired/], [noDns(), /at this moment.*could not be reached/]]) {
+    g.kept = now;
+    const later = await get(w.key);
+    assert.deepEqual([later.status, words.test((await later.json()).error)], [502, true], String(words));
+  }
   assert.equal((await get('slip:none')).status, 404);
 }));
 

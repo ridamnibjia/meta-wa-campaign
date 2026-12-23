@@ -582,7 +582,7 @@ const setInboundFile = db.prepare(`
   UPDATE media SET path = ?, downloaded_at = ?,
                    risk = ?, risk_reason = ?, sniffed_mime = ?,
                    scan_status = ?, scan_signature = ?, scan_at = ?,
-                   provisional = ?
+                   provisional = ?, deleted_at = CASE ? WHEN 1 THEN deleted_at END
    WHERE media_id = ? AND path IS NULL`);
 const setInboundVerdict = db.prepare(
   'UPDATE media SET scan_status = ?, scan_signature = ?, scan_at = ? WHERE media_id = ?');
@@ -590,7 +590,11 @@ const setInboundVerdict = db.prepare(
 // "provisionally saved", it is simply not saved, and leaving the flag set would
 // hand the next preview a row that already looks decided.
 const clearInboundFile = db.prepare('UPDATE media SET path = NULL, provisional = 0 WHERE media_id = ?');
-const setKept          = db.prepare('UPDATE media SET provisional = 0 WHERE media_id = ?');
+const setKept          = db.prepare('UPDATE media SET provisional = 0, deleted_at = NULL WHERE media_id = ?');
+const setDeleted       = db.prepare('UPDATE media SET deleted_at = ? WHERE media_id = ?');
+// A decision, unlike a preview nobody kept: the auto-save (services/autosave.js) does not fetch the file again, and the chat says since when.
+const markDeleted      = (mediaId, now = Date.now()) => { setDeleted.run(now, mediaId); };
+const keptForGood      = () => !Number.isFinite(MEDIA_LIMITS.retentionDays);
 // Guarded on the path it saw, so a fetch that already healed the row is never undone.
 const forgetMissing    = db.prepare('UPDATE media SET path = NULL, provisional = 0 WHERE media_id = ? AND path = ?');
 
@@ -749,9 +753,12 @@ async function saveInbound(mediaId, opts = {}) {
   return p;
 }
 
-async function saveInboundNow(mediaId, { provisional = false } = {}) {
+async function saveInboundNow(mediaId, { provisional: toLookAt = false } = {}) {
   let row = getInbound(mediaId);
   if (!row) return { ok: false, error: `No inbound media found for ${mediaId}` };
+  // With the auto-save on every file is to be kept, whoever asked for it first: a preview, or a forward that is done with it in a second. Not one
+  // that was deleted here: only Save and Keep undo that.
+  const provisional = toLookAt && (!MEDIA_LIMITS.autosave || !!row.deleted_at);
   // The row says saved but the bytes are gone: fetch again, and a file the operator kept stays kept (B15).
   let wasKept = false, restored = false;
   if (row.path && !inboundOnDisk(row)) {
@@ -875,8 +882,9 @@ async function saveInboundNow(mediaId, { provisional = false } = {}) {
     // 0600, because customer media on a shared host has no business being
     // readable by every other account on it.
     fs.writeFileSync(path.join(MEDIA_DIR, name), buf, { mode: 0o600 });
+    const lookedAt = provisional && !wasKept ? 1 : 0;
     const wrote = setInboundFile.run(name, Date.now(), verdict.tier, verdict.reason, verdict.sniffed,
-      scan.status, scan.signature, Date.now(), provisional && !wasKept ? 1 : 0, row.media_id).changes;
+      scan.status, scan.signature, Date.now(), lookedAt, lookedAt, row.media_id).changes;
     // Same bytes, same sha-named file: another writer got there first, and its row (kept or not) stands.
     if (!wrote) return { ok: true, media: getInbound(mediaId), already: true };
 
@@ -896,7 +904,7 @@ function keepInbound(mediaId) {
     return { ok: false, error: 'There is nothing on this server to keep — preview or save it first.' };
   }
   setKept.run(row.media_id);
-  log('info', `Kept inbound media ${row.media_id} — it now falls under the ${MEDIA_LIMITS.retentionDays}-day retention window`);
+  log('info', `Kept inbound media ${row.media_id} — ${keptForGood() ? 'for good' : `it now falls under the ${MEDIA_LIMITS.retentionDays}-day retention window`}`);
   return { ok: true, media: getInbound(mediaId) };
 }
 
@@ -905,15 +913,16 @@ function keepInbound(mediaId) {
 // "keep this" should not lose it to the same button in a thread they are
 // scrolling quickly.
 //
-// ponytail: no "delete a kept file" path at all. Nobody has asked for one, and
-// the 90-day sweep already removes them. Add a route with its own confirmation
-// if a real deployment needs it.
-function discardInbound(mediaId) {
+// The one way to delete a kept file is the Storage page (`kept`), with its own
+// confirmation, and only where files are kept for good: with a window they go
+// when the sweep says. `byHand` tells an operator's click from a forward that
+// is done with its file: only the first is a decision about the file.
+function discardInbound(mediaId, { byHand = false, kept = false } = {}) {
   const row = getInbound(mediaId);
   if (!row) return { ok: false, error: `No inbound media found for ${mediaId}` };
   if (!row.path) return { ok: true, media: row, already: true };
-  if (!row.provisional) {
-    return { ok: false, error: 'This file was kept on purpose, so Discard will not remove it. It goes automatically at the end of its retention window.' };
+  if (!row.provisional && !(kept && keptForGood())) {
+    return { ok: false, error: `This file was kept on purpose, so Discard will not remove it. ${keptForGood() ? 'Delete it on the Storage page.' : 'It goes automatically at the end of its retention window.'}` };
   }
 
   const r = dropBytes(row);
@@ -921,7 +930,8 @@ function discardInbound(mediaId) {
     log('warn', `Refused to discard media ${row.media_id}: ${r.error}`);
     return { ok: false, error: 'This file could not be removed — the server logged why. Nothing was deleted.' };
   }
-  log('info', `Discarded inbound media ${row.media_id}${r.shared ? ' (bytes kept — another message shares them)' : ''}`);
+  if (byHand) markDeleted(row.media_id);
+  log('info', `${row.provisional ? 'Discarded' : 'Deleted'} inbound media ${row.media_id}${r.shared ? ' (bytes kept — another message shares them)' : ''}`);
   // freed travels back so the Storage page's "freeing X" can report inbound
   // discards honestly; 0 when siblings share the file, which is the true number.
   return { ok: true, freed: r.freed || 0, media: getInbound(mediaId) };
@@ -973,5 +983,5 @@ module.exports = {
   holdAsset, isHeld, busyNow, SIBLING_SQL,
   ensureHandle, ensureMediaId, headerComponent,
   INBOUND_TTL_MS, getInbound, inboundPath, inboundExpired, saveInbound, rescanIfNeeded,
-  pathIsShared, clearInboundFile, dropBytes, inboundOnDisk, keepInbound, discardInbound, sha256Hex, insideDir,
+  pathIsShared, clearInboundFile, dropBytes, inboundOnDisk, keepInbound, discardInbound, markDeleted, keptForGood, sha256Hex, insideDir,
 };

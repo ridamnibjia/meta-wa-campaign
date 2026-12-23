@@ -49,6 +49,7 @@ Object.assign(process.env, {
   WABA_ID: '', BUSINESS_ID: '', APP_ID: '', APP_SECRET: '', APP_PASSWORD: '',
   WEBHOOK_VERIFY_TOKEN: '', CLAMAV_ADDRESS: '', FRONTEND_URL: '',
   BIND_HOST: '', RENDER: '', ORDER_DISPATCH_KEY: '', SIGN_IN_CODE_KEY: '',
+  WA_MEDIA_AUTOSAVE: '', WA_MEDIA_RETENTION_DAYS: '',
 });
 
 // Dozens of tests below (and server.js's own singleton, required next) spin up
@@ -2649,6 +2650,177 @@ console.log('\ninbox — search');
     assert.equal(r.tooShort, false);
     assert.deepEqual(r.messages, []);
     assert.deepEqual(r.people, []);
+  });
+}
+
+// ── Everyone a message went to, and how far it got ────────────────────────────
+// "I never got it" is asked about people who did not write in, so the replied list cannot answer it.
+console.log('\ninbox: everyone a message went to');
+{
+  const { everyone, EVERYONE_SQL } = require('./src/services/inbox');
+  const fs = require('fs'), path = require('path');
+  const T = 4e12;   // far ahead, so these people come before all that other sections left in the shared database
+  const id = n => `9199000000${String(n).padStart(2, '0')}`;
+  const person = (n, name, { lastIn = 0, lastAt = T } = {}) => seedThread(id(n), name, lastIn, lastAt);
+  const put = (wamid, n, dir, body, at, more = {}) => testDb.prepare(`INSERT INTO messages (wamid, wa_id, dir, type, body, at, status, status_at, delivered_at, error_code, error_title)
+    VALUES (?, ?, ?, 'template', ?, ?, ?, ?, ?, ?, ?)`).run(wamid, id(n), dir, body, at, more.status ?? null, more.statusAt ?? null, more.deliveredAt ?? null, more.code ?? null, more.title ?? null);
+  const wipe = () => testDb.exec("DELETE FROM messages WHERE wa_id LIKE '9199000000%'; DELETE FROM threads WHERE wa_id LIKE '9199000000%'");
+  const mine = r => r.people.filter(p => p.waId.startsWith('9199000000'));
+  const seed = () => {
+    person(1, 'Asha Traders'); put('ev-1', 1, 'out', 'Your order 7001 has left', T + 9000, { status: 'read', statusAt: T + 9700, deliveredAt: T + 9100 });
+    person(2, 'Rahul Stores'); put('ev-2', 2, 'out', 'Your order 7002 has left', T + 8000, { status: 'delivered', statusAt: T + 8100, deliveredAt: T + 8100 });
+    person(3, 'Marco Foods');  put('ev-3', 3, 'out', 'Your order 7003 has left', T + 7000, { status: 'accepted' });
+    person(4, 'Sarah and Sons', { lastAt: 0 });   // as applyStatus leaves a thread whose only message was refused
+    put('ev-4', 4, 'out', 'Your order 7004 has left', T + 6000, { status: 'failed', statusAt: T + 6500, code: 131026, title: 'Message undeliverable' });
+    person(5, 'Only wrote in', { lastIn: T + 5000 }); put('ev-5', 5, 'in', 'Is anyone there?', T + 5000);
+    person(6, 'Wrote back', { lastIn: T + 4000 });
+    put('ev-6', 6, 'out', 'Your order 7006 has left', T + 3000, { status: 'read', statusAt: T + 3500, deliveredAt: T + 3100 });
+    put('ev-7', 6, 'in', 'Got it, thanks', T + 4000);
+  };
+  const seeded = fn => () => { try { seed(); return fn(); } finally { wipe(); } };
+
+  test('everyone: who never replied is listed with who did, and so is who was only ever refused, the newest first', seeded(() => {
+    const p = mine(everyone());
+    assert.deepEqual(p.map(x => [x.name, x.out?.status ?? null]), [
+      ['Asha Traders', 'read'], ['Rahul Stores', 'delivered'], ['Marco Foods', 'sent'], ['Sarah and Sons', 'failed'], ['Only wrote in', null], ['Wrote back', 'read'],
+    ], 'taken by Meta reads as sent, and a person nothing was sent to has no such state');
+    assert.equal(p[3].lastAt, T + 6000, 'a refused message is news here, though the thread clock leaves it out');
+    const replied = inboxSummary().threads.map(t => t.waId);
+    assert.deepEqual([1, 2, 3, 4, 5, 6].filter(n => replied.includes(id(n))), [5, 6], 'the list as it was still holds only who wrote in');
+  }));
+
+  test('everyone: a row has the time of each step, and of a refusal what Meta said and what to do', seeded(() => {
+    const [asha, , marco, sarah] = mine(everyone());
+    assert.deepEqual(asha.out, { status: 'read', at: T + 9000, deliveredAt: T + 9100, readAt: T + 9700, refused: null });
+    assert.deepEqual(marco.out, { status: 'sent', at: T + 7000, deliveredAt: null, readAt: null, refused: null });
+    assert.deepEqual([sarah.out.status, sarah.out.refused.at, sarah.out.refused.code, sarah.out.refused.title], ['failed', T + 6500, 131026, 'Message undeliverable']);
+    assert.match(sarah.out.refused.hint, /WhatsApp/, 'the app\'s own words for the code, not the code alone');
+  }));
+
+  test('everyone: the preview is what was really said, so a refused message is not in it', seeded(() => {
+    const by = Object.fromEntries(mine(everyone()).map(p => [p.name, [p.lastDir, p.preview]]));
+    assert.deepEqual(by['Asha Traders'], ['out', 'Your order 7001 has left']);
+    assert.deepEqual(by['Wrote back'], ['in', 'Got it, thanks']);
+    assert.deepEqual(by['Sarah and Sons'], [null, ''], 'the one rule for every place that shows the conversation');
+  }));
+
+  test('everyone: page after page reaches each person exactly once, also where times tie, and says how many are left', () => {
+    try {
+      for (let n = 1; n <= 11; n++) { person(n, `P${n}`); put(`pg-ev-${n}`, n, 'out', 'x', T + Math.floor(n / 4) * 1000, { status: 'sent' }); }
+      const seen = [], left = [];
+      for (let before = null, i = 0; i < 4; i++) {
+        const page = everyone({ before, limit: 3 });
+        seen.push(...mine(page).map(p => p.waId)); left.push(page.left); before = page.nextBefore;
+      }
+      assert.equal(seen.length, 11);
+      assert.equal(new Set(seen).size, 11, 'nobody skipped and nobody twice');
+      assert.deepEqual(left.map(n => left[0] - n), [0, 3, 6, 9], 'each page takes its rows off the count');
+      const all = everyone({ limit: 200 });
+      assert.ok(all.people.length <= 200 && everyone({ limit: 99999 }).people.length <= 200, 'a crafted request cannot pull everybody at once');
+      for (const junk of ['nonsense', '12:', ':45', '']) assert.equal(everyone({ before: junk, limit: 3 }).people[0].waId, all.people[0].waId, `"${junk}" is the first page`);
+    } finally { wipe(); }
+  });
+
+  test('everyone: a message between two pages moves that person up and hides nobody else', () => {
+    try {
+      for (let n = 1; n <= 6; n++) { person(n, `P${n}`); put(`mv-${n}`, n, 'out', 'x', T + 7000 - n * 1000, { status: 'sent' }); }
+      const first = everyone({ limit: 3 });
+      put('mv-new', 5, 'out', 'again', T + 9000, { status: 'sent' });
+      const second = everyone({ before: first.nextBefore, limit: 3 });
+      assert.deepEqual(mine(second).map(p => p.name), ['P4', 'P6'], 'P5 is at the top now, where the screen asks again');
+      assert.equal(everyone({ limit: 1 }).people[0].name, 'P5');
+    } finally { wipe(); }
+  });
+
+  test('everyone: each person costs a look into the index, so it stays quick with thousands of them and years of messages', () => {
+    const d = openDb(':memory:');
+    const plan = d.prepare('EXPLAIN QUERY PLAN ' + EVERYONE_SQL).all({ at: null, id: '', n: 50 }).map(r => r.detail).join(' | ');
+    assert.doesNotMatch(plan, /SCAN m\b|SCAN o\b|SCAN messages/, plan);
+    assert.match(plan, /idx_messages_thread/);
+    d.close();
+  });
+
+  test('everyone: only its own request builds it, never a push or the state every message sends out', () => {
+    const walk = d => fs.readdirSync(d, { withFileTypes: true }).flatMap(e => (e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)]));
+    const users = walk(path.join(__dirname, 'src')).filter(f => /\beveryone\(/.test(fs.readFileSync(f, 'utf8'))).map(f => path.relative(__dirname, f));
+    assert.deepEqual(users.sort(), ['src/routes/inbox.js', 'src/services/inbox.js'], 'it grows with every campaign; a push of it would slow every send');
+  });
+
+  test('a chat has the times each message of ours was delivered and read', seeded(() => {
+    const [m] = inboxThread(id(1)).messages;
+    assert.deepEqual([m.status, m.at, m.deliveredAt, m.readAt], ['read', T + 9000, T + 9100, T + 9700]);
+    const [said] = inboxThread(id(5)).messages;
+    assert.deepEqual([said.deliveredAt, said.readAt], [null, null], 'nothing of the kind on what a customer wrote');
+    assert.equal(inboxThread(id(2)).messages[0].readAt, null, 'the time it was delivered is not a time it was read');
+  }));
+
+  test('a chat lists its refused messages apart from the conversation, with Meta\'s reason, the newest 20', () => {
+    try {
+      person(4, 'Sarah and Sons', { lastAt: 0 });
+      for (let i = 1; i <= 25; i++) put(`rf-${i}`, 4, 'out', `try ${i}`, T + i * 1000, { status: 'failed', statusAt: T + i * 1000 + 500, code: 131026, title: 'Message undeliverable' });
+      for (let i = 1; i <= 3; i++) put(`ok-${i}`, 4, 'out', `arrived ${i}`, T + i, { status: 'delivered', statusAt: T + i, deliveredAt: T + i });
+      const t = inboxThread(id(4), { limit: 2 });
+      assert.deepEqual(t.messages.map(m => m.text), ['arrived 2', 'arrived 3'], 'the conversation holds what arrived and nothing else');
+      assert.equal(t.undelivered, 25);
+      assert.equal(t.refused.length, 20);
+      assert.deepEqual([t.refused[0].id, t.refused[0].text, t.refused[0].at, t.refused[0].code, t.refused[0].title], ['rf-25', 'try 25', T + 25000, 131026, 'Message undeliverable']);
+      assert.match(t.refused[0].hint, /WhatsApp/);
+      assert.deepEqual(inboxThread(id(4), { limit: 2, before: t.nextBefore }).refused, [], 'once, with the newest page, and not again with each older one');
+    } finally { wipe(); }
+  });
+
+  test('an add-on can name the file that went with a message of ours, and a fault in it costs the link, not the chat', seeded(() => {
+    const { addFileLookup } = require('./src/services/inbox');
+    const file = { name: 'Invoice 7001.pdf', href: '/api/some-add-on/file?of=7001' };
+    assert.equal(inboxThread(id(1)).messages[0].file, null, 'without an add-on there is nothing to name');
+    addFileLookup(wamid => { if (wamid === 'ev-2') throw new Error('its table is gone'); return wamid === 'ev-1' || wamid === 'ev-7' ? file : undefined; });
+    assert.deepEqual(inboxThread(id(1)).messages[0].file, file);
+    const mark = logMark();
+    for (let i = 0; i < 3; i++) assert.deepEqual(inboxThread(id(2)).messages.map(m => [m.text, m.file]), [['Your order 7002 has left', null]]);
+    assert.equal(logsAfter(mark).filter(l => /add-on.*its table is gone/.test(l.msg)).length, 1, 'told once: an open chat asks every half minute');
+    assert.deepEqual(inboxThread(id(6)).messages.map(m => m.file), [null, null], 'a message we sent without one, and what a customer wrote');
+  }));
+
+  test('search finds people who never replied, also one whose only message was refused, by name and by number', seeded(() => {
+    for (const [q, n] of [['Asha Traders', 1], ['Sarah and', 4], [`+91 ${id(4).slice(2)}`, 4]])
+      assert.ok(inboxSearch(q).people.some(p => p.waId === id(n)), `"${q}"`);
+  }));
+
+  test('search shows ten people and says when more match, so a customer further down is not taken for missing', () => {
+    try {
+      for (let n = 1; n <= 11; n++) person(n, `Zephyr Stores ${n}`, { lastAt: T + n });
+      const r = inboxSearch('zephyr');
+      assert.deepEqual([r.people.length, r.people[0].name, r.morePeople], [10, 'Zephyr Stores 11', true]);
+      assert.equal(inboxSearch('zephyr stores 1').morePeople, false, 'three match, and all three are there');
+      assert.equal(inboxSearch('z').morePeople ?? false, false);
+    } finally { wipe(); }
+  });
+
+  testAsync('everyone and a look at a chat over HTTP: behind the password, a page at a time, and a look changes nothing', async () => {
+    const { CFG } = require('./src/config');
+    const { setIO } = require('./src/state');
+    const savedPw = CFG.appPassword, heard = [];
+    CFG.appPassword = 'test-password';
+    const s = require('http').createServer(app);
+    await new Promise(r => s.listen(0, '127.0.0.1', r));
+    try {
+      seed();
+      const base = `http://127.0.0.1:${s.address().port}/api`, headers = { cookie: `wa_session=${createSession()}` };
+      const get = async p => (await fetch(base + p, { headers })).json();
+      assert.equal((await fetch(`${base}/inbox/everyone`)).status, 401, 'numbers and names of customers');
+      const first = await get('/inbox/everyone?limit=2');
+      assert.deepEqual(first.people.map(p => p.name), ['Asha Traders', 'Rahul Stores'], 'its own address, not the chat of a person called "everyone"');
+      const next = await get(`/inbox/everyone?limit=2&before=${encodeURIComponent(first.nextBefore)}`);
+      assert.deepEqual(next.people.map(p => p.name), ['Marco Foods', 'Sarah and Sons']);
+
+      testDb.prepare('UPDATE threads SET unread = 2 WHERE wa_id = ?').run(id(5));
+      setIO({ emit: event => heard.push(event) });
+      const look = await get(`/inbox/${id(5)}?peek=1`);
+      assert.equal(look.messages.at(-1).text, 'Is anyone there?');
+      assert.deepEqual([threadRow(id(5)).unread, heard], [2, []], 'the look every half minute at an open chat is not somebody reading it, and pushes no list to every screen');
+      await get(`/inbox/${id(5)}`);
+      assert.equal(threadRow(id(5)).unread, 0, 'opening it still is');
+    } finally { setIO(require('./server').io); s.close(); CFG.appPassword = savedPw; wipe(); }
   });
 }
 
@@ -8159,6 +8331,15 @@ console.log('\nper-business settings from .env (one server per business)');
     assert.equal(localeOf({ TZ_OFFSET: '+15:00' }).tzOffsetMs, 19800000, 'no zone on Earth is UTC+15');
   });
 
+  test('files customers send: fetched on request and kept 90 days, unless the settings say otherwise', () => {
+    const of = env => { const { autosave, retentionDays, warnings } = require('./src/config').parseKeeping(env); return [autosave, retentionDays, warnings.length]; };
+    assert.deepEqual(of({}), [false, 90, 0], 'an existing install upgrades and nothing changes');
+    assert.deepEqual(of({ WA_MEDIA_AUTOSAVE: ' On ', WA_MEDIA_RETENTION_DAYS: 'Forever' }), [true, Infinity, 0]);
+    assert.deepEqual(of({ WA_MEDIA_AUTOSAVE: 'off', WA_MEDIA_RETENTION_DAYS: '30' }), [false, 30, 0]);
+    assert.deepEqual(of({ WA_MEDIA_AUTOSAVE: 'sure', WA_MEDIA_RETENTION_DAYS: 'for ever' }), [false, 90, 2],
+      'a misspelt one is named at boot: found out after 90 days, the files are gone');
+  });
+
   test('the day, the night and every stamp follow TZ_OFFSET and the quiet hours', () => {
     const [, s] = freshWith({ TZ_OFFSET: '+04:00', TZ_LABEL: 'GST', QUIET_START: '22', QUIET_END: '7' }, './src/lib/schedule');
     const at = Date.UTC(2026, 11, 8, 19, 0);                     // Tue 8 Dec, 11:00 pm at UTC+4
@@ -10316,6 +10497,194 @@ console.log('\ninbound media — save, serve, expire');
       assert.equal(getInbound(second).path, null);
       assert.ok(!fsm.existsSync(file));
     });
+  }
+
+  // ── Saved by itself, and kept for good ──────────────────────────────────────
+  // Two settings of their own: WA_MEDIA_AUTOSAVE=on, and WA_MEDIA_RETENTION_DAYS=forever.
+  console.log('\ninbound media — saved by itself as it arrives, and kept for good');
+  {
+    const { MEDIA_LIMITS } = require('./src/config');
+    const { processEnvelope } = require('./src/services/ingest');
+    const autosave = require('./src/services/autosave');
+    const { setIO } = require('./src/state');
+    const MINUTE = 60 * 1000, HOUR = 60 * MINUTE, DAY = 24 * HOUR, FROM = '910000000001';
+    const photo = words => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.from(`${words} ${Math.random()}`)]);
+    const entryOf = id => inboxThread(FROM).messages.find(m => m.media?.mediaId === id).media;
+    const listed = id => listStored().inbound.find(r => r.id === id);
+    const agedBy = (id, ms) => db.prepare('UPDATE media SET downloaded_at = ? WHERE media_id = ?').run(Date.now() - ms, id);
+
+    // The settings for one test, which starts with nothing left waiting by the tests before it. has: what Meta answers for a file, its bytes
+    // or an error to throw. asked: the files Meta was asked for, in order.
+    const keeping = (fn, { on = true, days = Infinity } = {}) => async () => {
+      const was = { ...MEDIA_LIMITS }, has = {}, asked = [];
+      db.exec('DELETE FROM media WHERE path IS NULL');
+      Object.assign(MEDIA_LIMITS, { autosave: on, retentionDays: days });
+      const meta = async url => {
+        const id = decodeURIComponent(url.split('/').at(-1)), file = has[id];
+        if (url.includes('graph.facebook.com')) asked.push(id);
+        if (file instanceof Error) throw file;
+        return url.includes('lookaside') ? { ok: true, status: 200, arrayBuffer: async () => file }
+          : { ok: true, status: 200, json: async () => ({ url: `https://lookaside.fbsbx.com/whatsapp/${id}`, file_size: file.length, sha256: sha(file) }) };
+      };
+      // As production gets it: a webhook of Meta's, through the ingest path. `fails`: what Meta answers for now instead of the file.
+      const arrives = (bytes, { fails, ageMs = 0, type = 'image', mime = 'image/jpeg', filename } = {}) => {
+        const id = `mid.auto.${++n}`;
+        has[id] = fails ?? bytes;
+        processEnvelope({ object: 'whatsapp_business_account', entry: [{ changes: [{ field: 'messages', value: {
+          messaging_product: 'whatsapp', metadata: { display_phone_number: '15550000000', phone_number_id: CFG.phoneNumberId }, contacts: [{ wa_id: FROM, profile: { name: 'Media Tester' } }],
+          messages: [{ id, from: FROM, timestamp: String(Math.floor((Date.now() - ageMs) / 1000)), type,
+            [type]: { id, mime_type: mime, sha256: crypto.createHash('sha256').update(bytes).digest('base64'), file_size: bytes.length, ...(filename && { filename }) } }] } }] }] });
+        return id;
+      };
+      // The last look ends before Meta's stand-in is gone.
+      const all = async () => { try { await fn({ arrives, has, asked }); } finally { await autosave.look(); } };
+      try { await withoutScanner(() => withToken(() => withMeta(meta, all))); } finally { Object.assign(MEDIA_LIMITS, was); }
+    };
+
+    testAsync('switched off, as it ships, nothing is fetched until somebody asks', keeping(async ({ arrives, asked }) => {
+      const id = arrives(photo('nobody asked'));
+      await autosave.look();
+      assert.deepEqual([asked, getInbound(id).path], [[], null]);
+      assert.equal(entryOf(id).unsaved, null, 'and the chat does not promise it');
+    }, { on: false }));
+
+    testAsync('switched on, what arrives is saved at once, through every check, and an open chat is told', keeping(async ({ arrives, has }) => {
+      const heard = [];
+      const ids = [arrives(photo('one')), arrives(Buffer.from(`%PDF-1.7 ${Math.random()}`), { type: 'document', mime: 'application/pdf', filename: 'Invoice 12.pdf' })];
+      setIO({ emit: event => heard.push(event) });
+      try { await autosave.look(); } finally { setIO(require('./server').io); }
+      for (const [i, id] of ids.entries()) {
+        const row = getInbound(id);
+        assert.deepEqual([row.provisional, row.risk, row.scan_status], [0, ['safe', 'ok'][i], 'skipped'], 'kept, and checked like any other');
+        assert.ok(fsm.readFileSync(inboundPath(row)).equals(has[id]));
+        assert.equal(entryOf(id).saved, true);
+      }
+      assert.deepEqual(heard.filter(e => e === 'inbox'), ['inbox'], 'once for all of them');
+    }));
+
+    testAsync('what cannot be saved is tried again by itself: said once, shown in the chat, and in nobody\'s way', keeping(async ({ arrives, has, asked }) => {
+      const mark = logMark(), now = Date.now(), bytes = photo('the first');
+      const a = arrives(bytes, { fails: new TypeError('fetch failed') }), b = arrives(photo('the second'));
+      MEDIA_LIMITS.autosave = true;
+      await autosave.look(now);
+      assert.deepEqual(asked, [a], 'whatever is wrong would meet the next one too, so this look ends');
+      assert.match(entryOf(a).unsaved, /fetch failed/);
+      assert.equal(entryOf(b).unsaved, '', 'its turn is still to come');
+      await autosave.look(now);
+      assert.deepEqual([asked, !!getInbound(b).path], [[a, b], true], 'the one that failed waits, and the other goes');
+      await autosave.look(now + 3 * MINUTE);
+      await autosave.look(now + 4 * MINUTE);
+      assert.deepEqual(asked, [a, b, a], 'each time it waits longer');
+      assert.equal(logsAfter(mark).filter(l => /could not be saved/.test(l.msg)).length, 1, 'an outage of hours is one line in the log');
+      has[a] = bytes;
+      await autosave.look(now + 10 * MINUTE);
+      assert.deepEqual([!!getInbound(a).path, entryOf(a).unsaved], [true, null]);
+    }, { on: false }));
+
+    testAsync('not asked for again: malware, what Meta has deleted, and what somebody deleted here', keeping(async ({ arrives, asked }) => {
+      const virus = await withClamd('stream: Test-Signature FOUND\x00', async () => { const id = arrives(photo('a virus')); await autosave.look(); return id; });
+      const old = arrives(photo('too old'), { ageMs: INBOUND_TTL_MS + MINUTE }), gone = arrives(photo('deleted by hand'));
+      await autosave.look();
+      assert.deepEqual([asked, getInbound(old).path], [[virus, gone], null]);
+      assert.equal(removeMany([{ store: 'inbound', id: gone }]).removed, 1);
+      await autosave.look(Date.now() + DAY);
+      assert.equal(asked.length, 2, 'or a file nobody may keep would be back within the minute');
+      assert.match(entryOf(virus).unsaved, /malware/);
+      assert.ok(entryOf(gone).deletedAt, 'the chat says that it was deleted here, not that Meta lost it');
+      assert.equal((await saveInbound(gone)).ok, true, 'deleted by mistake, Save brings it back for as long as Meta has it');
+      assert.equal(entryOf(gone).deletedAt, null);
+    }));
+
+    testAsync('switching it on keeps what was only previewed, and fetches what Meta still has', keeping(async ({ arrives, asked }) => {
+      const [previewed, swept, never] = ['previewed', 'previewed and swept', 'never opened'].map(w => arrives(photo(w)));
+      for (const id of [previewed, swept]) await saveInbound(id, { provisional: true });
+      agedBy(swept, MEDIA_LIMITS.previewHours * HOUR + HOUR);
+      sweepMedia();
+      assert.equal(getInbound(swept).path, null);
+      MEDIA_LIMITS.autosave = true;
+      const timer = autosave.start();
+      try { await autosave.look(); } finally { clearInterval(timer); }
+      for (const id of [previewed, swept, never]) assert.deepEqual([!!getInbound(id).path, getInbound(id).provisional], [true, 0]);
+      assert.deepEqual(asked, [previewed, swept, swept, never], 'what is here already is not fetched again');
+    }, { on: false }));
+
+    testAsync('switched on, neither a Preview nor a forward takes a file away again', keeping(async ({ arrives }) => {
+      MEDIA_LIMITS.autosave = false;
+      const id = arrives(photo('asked for by a forward'));
+      MEDIA_LIMITS.autosave = true;
+      assert.equal((await saveInbound(id, { provisional: true })).ok, true);
+      assert.equal(getInbound(id).provisional, 0);
+      const r = discardInbound(id);                       // what a forward does once it has sent the file
+      assert.deepEqual([r.ok, /kept on purpose/.test(r.error), !!getInbound(id).path], [false, true, true]);
+    }));
+
+    testAsync('deleted by hand, a file is not kept again because a forward still wanted it', keeping(async ({ arrives, asked }) => {
+      const id = arrives(photo('deleted while its forward waits'));
+      await autosave.look();
+      removeMany([{ store: 'inbound', id }]);
+      assert.equal((await saveInbound(id, { provisional: true })).ok, true);
+      assert.equal(getInbound(id).provisional, 1, 'here for as long as the forward needs it');
+      assert.equal(discardInbound(id).ok, true);
+      await autosave.look();
+      assert.deepEqual([getInbound(id).path, asked.length, !!entryOf(id).deletedAt], [null, 2, true]);
+      await saveInbound(id, { provisional: true });
+      assert.equal(keepInbound(id).ok, true);
+      assert.equal(getInbound(id).deleted_at, null, 'Keep is a decision too, and the newer one');
+    }));
+
+    testAsync('the Storage page opens a file by the same verdict as its chat', keeping(async ({ arrives }) => {
+      const id = arrives(photo('too large for the scanner'));
+      await autosave.look();
+      assert.equal(listed(id).risk, 'safe');
+      db.prepare("UPDATE media SET scan_status = 'oversize' WHERE media_id = ?").run(id);
+      assert.deepEqual([listed(id).risk, entryOf(id).risk], ['warn', 'warn']);
+    }));
+
+    testAsync('with a window shorter than Meta\'s week, a file that was swept stays away', keeping(async ({ arrives, asked }) => {
+      const id = arrives(photo('kept for a day'));
+      await autosave.look();
+      agedBy(id, 2 * DAY);
+      sweepMedia();
+      await autosave.look(Date.now() + DAY);
+      assert.deepEqual([asked, getInbound(id).path], [[id], null], 'fetched again it would be here for longer than the window says');
+      assert.ok(entryOf(id).deletedAt);
+    }, { days: 1 }));
+
+    testAsync('kept for good, no sweep takes a file however old it is, and a preview still goes in hours', keeping(async ({ arrives }) => {
+      const kept = arrives(photo('ten years old')), previewed = arrives(photo('only looked at'));
+      await saveInbound(kept);
+      await saveInbound(previewed, { provisional: true });
+      for (const id of [kept, previewed]) agedBy(id, 3650 * DAY);
+      const { retention, breakdown } = JSON.parse(JSON.stringify(overview()));
+      assert.deepEqual([retention.days, retention.due.files], [null, 1], 'only the preview is due');
+      assert.equal(breakdown.kept.deletable, true);
+      sweepMedia();
+      assert.deepEqual([!!getInbound(kept).path, getInbound(previewed).path], [true, null]);
+    }, { on: false }));
+
+    testAsync('kept for good, a file goes only by hand, on the Storage page', keeping(async ({ arrives }) => {
+      const bytes = photo('sent twice'), one = arrives(bytes), two = arrives(bytes), file = () => inboundPath(getInbound(two));
+      for (const id of [one, two]) await saveInbound(id);
+      assert.deepEqual([listed(one).deletable, listed(one).expiresAt, /for good/.test(listed(one).why)], [true, null, true]);
+      assert.match(discardInbound(one, { byHand: true }).error, /kept on purpose.*Storage page/, 'the button in a chat that is scrolled quickly cannot');
+      assert.equal(removeMany([{ store: 'inbound', id: one }]).removed, 1);
+      assert.deepEqual([getInbound(one).path, fsm.existsSync(file())], [null, true], 'the other message has the same file');
+      const last = file(), r = removeMany([{ store: 'inbound', id: two }]);
+      assert.deepEqual([r.removed, r.freed, fsm.existsSync(last)], [1, bytes.length, false]);
+      assert.equal(entryOf(two).saved, false, 'the message itself stays');
+    }, { on: false }));
+
+    testAsync('Storage and Diagnostics count what is not saved yet, and say why', keeping(async ({ arrives }) => {
+      assert.deepEqual(overview().retention.unsaved, { files: 0, why: null, until: null });
+      for (const ageMs of [DAY, 0]) arrives(photo('waits'), { fails: new TypeError('fetch failed'), ageMs });
+      await autosave.look();
+      const { files, why, until } = overview().retention.unsaved;
+      assert.deepEqual([files, /fetch failed/.test(why), Math.round((until - Date.now()) / DAY)], [2, true, 6], 'and until when it can be put right');
+      assert.deepEqual(require('./src/services/diagnostics').snapshot().storage.unsaved, overview().retention.unsaved);
+      MEDIA_LIMITS.autosave = false;
+      assert.equal(overview().retention.unsaved, null, 'switched off, a file that is not here is nothing to report');
+      MEDIA_LIMITS.autosave = true;
+    }));
   }
 
   // ── What the thread hands the UI ────────────────────────────────────────────
@@ -13106,6 +13475,76 @@ test('the tracked backup scripts and the README that documents them carry no hos
     'a real hosting username in a public repo is exactly what docs/ is gitignored for');
 });
 
+test('backup.sh takes along what customers sent where that is kept for good: each file once, for as long as a backup has it', () => {
+  const root = fsx.mkdtempSync(pathx.join(require('os').tmpdir(), 'wa-backup-'));
+  const appDir = pathx.join(root, 'app'), dest = pathx.join(root, 'backups'), kept = pathx.join(dest, 'media');
+  const backup = (days, more) => require('child_process').spawnSync('sh', [pathx.join(__dirname, 'scripts', 'backup.sh')], { encoding: 'utf8', env: { ...process.env,
+    PATH: `${pathx.dirname(process.execPath)}:${process.env.PATH}`, WA_APP_DIR: appDir, WA_BACKUP_DIR: dest, WA_BACKUP_DAYS: '7', WA_MEDIA_RETENTION_DAYS: days, ...more } });
+  const dated = () => fsx.readdirSync(dest).filter(n => /^20\d\d-/.test(n)).sort();
+  const old = f => fsx.utimesSync(f, Date.now() / 1000 - 30 * 86400, Date.now() / 1000 - 30 * 86400);
+  // One night after another: last night's backup gets a name of its own, as a second run in the same second would find its backup made.
+  let night = 0;
+  const run = (days, more) => {
+    if (night++) fsx.renameSync(pathx.join(dest, dated().at(-1)), pathx.join(dest, `2020-01-0${night}T000000Z`));
+    const r = backup(days, more);
+    if (!more) assert.equal(r.status, 0, r.stderr);
+    return r;
+  };
+  const [aa, bb, cc, dd, ee, seen] = ['a.jpg', 'b', 'c.pdf', 'd.pdf', 'e.pdf', 'f.jpg'].map(n => n[0].repeat(64) + n.slice(1));   // named for their bytes
+  const has = () => fsx.readdirSync(kept).sort();
+  try {
+    fsx.mkdirSync(pathx.join(appDir, 'media'), { recursive: true });
+    const live = openDb(pathx.join(appDir, 'wa.db'));
+    const file = (id, name, provisional = 0) => {
+      if (!name.includes('/')) fsx.writeFileSync(pathx.join(appDir, 'media', name), name);
+      live.prepare('INSERT INTO media (media_id, wamid, path, downloaded_at, provisional) VALUES (?, ?, ?, 1, ?)').run(id, id, name, provisional);
+    };
+    const deleted = (...ids) => { for (const id of ids) live.prepare('UPDATE media SET path = NULL WHERE media_id = ?').run(id); };
+    file('m1', aa); file('m2', aa); file('m3', bb); file('m4', seen, 1); file('m5', '../../outside.db');
+    fsx.writeFileSync(pathx.join(root, 'outside.db'), 'not a customer\'s file');
+
+    run('');
+    assert.ok(!fsx.existsSync(kept), 'with a window they are left out: a restore would bring them back after their end');
+
+    run('forever');
+    assert.deepEqual(has(), [aa, bb], 'no file twice, none that was only previewed, none from outside the folder');
+    assert.equal(fsx.readFileSync(pathx.join(kept, bb), 'utf8'), bb);
+    assert.deepEqual([kept, pathx.join(kept, bb)].map(f => fsx.statSync(f).mode & 0o777), [0o700, 0o600], 'a customer\'s papers stay private here too');
+    assert.ok(!dated().some(d => fsx.existsSync(pathx.join(dest, d, 'media'))), 'beside the dated backups, not once more in each of them');
+
+    // The next night: one was deleted in the app, one is new, one that should be there is not, and what is in the folder is a month old.
+    deleted('m3'); fsx.rmSync(pathx.join(appDir, 'media', bb));
+    file('m6', cc); file('m7', dd); fsx.rmSync(pathx.join(appDir, 'media', dd));
+    fsx.writeFileSync(pathx.join(kept, aa), 'the copy of the first night');
+    fsx.writeFileSync(pathx.join(kept, 'notes.txt'), 'somebody\'s own');
+    for (const f of [...has().map(f => pathx.join(kept, f)), kept]) old(f);
+    let r = run('forever');
+    assert.deepEqual(has(), [aa, bb, cc, 'notes.txt'], 'last night\'s backup has the one that was deleted: a mistake can be put right');
+    assert.equal(fsx.readFileSync(pathx.join(kept, aa), 'utf8'), 'the copy of the first night', 'its bytes never change, so it is copied once');
+    assert.match(r.stdout, /1 new.*1 missing/, 'a file that should be there and is not is said');
+
+    // Once no backup is left that knew it, its copy goes too, and nothing goes that is not ours.
+    for (const d of dated()) old(pathx.join(dest, d));
+    run('forever');
+    assert.deepEqual(has(), [aa, cc, 'notes.txt'], 'deleted in the app means deleted here as well, a week later');
+
+    // No room: the copies may not be what fills the app's disk, nor cost the database its backup.
+    file('m8', ee);
+    r = run('forever', { WA_MEDIA_MIN_FREE_BYTES: '1e18' });
+    assert.notEqual(r.status, 0, 'the timer shows it as failed');
+    assert.match(r.stderr, /not enough disk space/i);
+    assert.ok(!has().includes(ee));
+    assert.equal(dated().filter(d => !d.startsWith('2020')).length, 1, 'with this night\'s database in place');
+
+    // Back to a window: nothing new is copied, and what the app's own sweep takes leaves here behind it.
+    deleted('m1', 'm2', 'm6', 'm7');
+    for (const d of dated()) old(pathx.join(dest, d));
+    run('90');
+    assert.deepEqual(has(), ['notes.txt']);
+    live.close();
+  } finally { fsx.rmSync(root, { recursive: true, force: true }); }
+});
+
 // ── Send-pipeline hardening (2026-12) ─────────────────────────────────────────
 console.log('\nsend pipeline — params, ambiguous sends, account faults, test sends');
 {
@@ -15054,6 +15493,53 @@ test('the browser says today / tomorrow / a date, in IST, and agrees with the se
       'a browser in another zone still shows IST — the zone the operator, the dealers and the server log live in');
   } finally { if (saved === undefined) delete process.env.TZ; else process.env.TZ = saved; }
 });
+
+// The inbox's own plain logic, fenced like the dates it uses.
+console.log('\nfrontend: the inbox');
+{
+  const read = f => fsx.readFileSync(pathx.join(__dirname, 'public', f), 'utf8');
+  const fence = (f, name) => new RegExp(`// <${name}>\\n([\\s\\S]*?)// </${name}>`).exec(read(f))[1];
+  const logic = () => new Function(`${fence('ui.jsx', 'ist-dates')}${fence('views/inbox.jsx', 'reach')}; return { receiptOf, lookedAgain };`)();
+
+  test('a message of ours says when it was sent, delivered and read, with the date where that is another day', () => {
+    const at = Date.UTC(2026, 11, 23, 8, 35, 0, 400);   // Wed 23 Dec, 2:05 pm
+    const { receiptOf } = logic();
+    const says = (m, words, why) => assert.equal(receiptOf({ at, ...m }), words, why);
+    says({ status: null }, 'Sent 2:05 pm');
+    says({ status: 'accepted' }, 'Sent 2:05 pm');
+    says({ status: 'delivered', deliveredAt: at + 60000 }, 'Sent 2:05 pm · Delivered 2:06 pm');
+    says({ status: 'read', deliveredAt: at + 60000, readAt: at + 86400000 }, 'Sent 2:05 pm · Delivered 2:06 pm · Read Thu 24 Dec, 2:05 pm');
+    says({ status: 'read', deliveredAt: at + 86400000, readAt: at + 86460000 }, 'Sent 2:05 pm · Delivered Thu 24 Dec, 2:05 pm · Read 2:06 pm');
+    says({ status: 'delivered', deliveredAt: at - 1400 }, 'Sent 2:05 pm · Delivered 2:05 pm', 'Meta counts whole seconds by its own clock: never delivered a minute before it was sent');
+    says({ status: 'delivered', deliveredAt: null }, 'Sent 2:05 pm · Delivered', 'a row from before the time was kept still says that it arrived');
+  });
+
+  test('a fresh look at the list of everyone keeps the rows further down, and starts over rather than leave people out', () => {
+    const { lookedAgain } = logic();
+    const p = (waId, lastAt, more) => ({ waId, lastAt, ...more });
+    const cur = { people: [p('a', 50), p('b', 40), p('c', 30), p('d', 20)], left: 7, nextBefore: '20:d' };
+    assert.equal(lookedAgain(null, cur), cur, 'the first look is the list');
+    assert.deepEqual(lookedAgain(cur, { people: [p('c', 60), p('a', 50, { out: 'read' })], left: 9, nextBefore: '50:a' }),
+      { people: [p('c', 60), p('a', 50, { out: 'read' }), p('b', 40), p('d', 20)], left: 7, nextBefore: '20:d' }, 'who got a new message moves up, once, and the place to go on from stays');
+    const busy = { people: [p('x', 90), p('y', 80)], left: 40, nextBefore: '80:y' };
+    assert.equal(lookedAgain(cur, busy), busy, 'more came in than the look covers: between y and a there are others');
+    assert.equal(lookedAgain(cur, { ...busy, left: 0 }).people.length, 6, 'nobody else there, so nothing is missing');
+  });
+
+  test('the choice Replied, Unread or Everyone is remembered in the browser, and Replied is the start', () => {
+    const src = read('views/inbox.jsx');
+    assert.match(src, /localStorage\.getItem\('wa-inbox-show'\)/);
+    assert.match(src, /localStorage\.setItem\('wa-inbox-show', key\)/);
+    assert.match(src, /\[\['replied', 'Replied'\], \['unread', [^\]]*\], \['everyone', 'Everyone'\]\]/);
+  });
+
+  test('what the inbox asks for by itself is a poll, and a look at a chat every half minute marks nothing read', () => {
+    const src = read('views/inbox.jsx');
+    assert.match(src, /setInterval\(\(\) => \{ if \(!document\.hidden\) look\(api\.poll\); \}, 30000\)/, 'the list left open must not keep a forgotten tab signed in');
+    assert.match(src, /setInterval\(\(\) => \{ if \(!document\.hidden\) refreshNewest\(true\); \}, 30000\)/);
+    assert.match(src, /api\.poll\(`\/api\/inbox\/\$\{waId\}\?peek=1`\)/);
+  });
+}
 
 // ── Forwarding to the mirror number ───────────────────────────────────────────
 // Every inbound message is copied to one person's own WhatsApp, free, inside

@@ -146,8 +146,8 @@ const INLINE_SAFE = new Set([
 // bare types, so the parameters come off before the lookup.
 const bareMime = m => String(m || '').split(';')[0].trim().toLowerCase();
 
-// Explicitly operator-triggered. Nothing downloads customer media automatically,
-// so the bytes only ever land on this server because someone asked for them.
+// Explicitly operator-triggered. Unless the owner switched the auto-save on
+// (services/autosave.js), bytes only land on this server because someone asked.
 router.post('/media/inbound/:mediaId', async (req, res) => {
   const r = await saveInbound(req.params.mediaId);
   res.status(r.ok ? 200 : 400).json(r);
@@ -173,7 +173,7 @@ router.post('/media/inbound/:mediaId/keep', (req, res) => {
 // DELETE, because it deletes. The service refuses to touch anything an operator
 // has already kept, so the worst this can do is undo a preview.
 router.delete('/media/inbound/:mediaId', (req, res) => {
-  const r = discardInbound(req.params.mediaId);
+  const r = discardInbound(req.params.mediaId, { byHand: true });
   res.status(r.ok ? 200 : 400).json(r);
 });
 

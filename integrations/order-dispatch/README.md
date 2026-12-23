@@ -15,7 +15,7 @@ Everything about this connection is in this folder. The app itself does not know
 | `templates.js` | The templates' texts |
 | `submit.js` | Shows how the templates stand at Meta, and submits those it does not have |
 | `pdf.js` | One PDF of the invoice and the proof |
-| `history.js`, `page.html` | The list of messages at `/order-dispatch`, behind the dashboard password |
+| `history.js`, `page.html` | The list of messages at `/order-dispatch`, behind the dashboard password, and the PDF of a message, there and in the customer's chat |
 | `test.js` | The tests: `npm test --prefix integrations/order-dispatch`. They reach no network and need no `.env` |
 
 ## What it promises
@@ -49,6 +49,16 @@ Everything about this connection is in this folder. The app itself does not know
 
 The app's Docker image does not hold the packages of add-ons. To use this one in a container, add
 `RUN npm ci --omit=dev --prefix integrations/order-dispatch` to the Dockerfile after `COPY`.
+
+## When a customer says that nothing came
+
+Behind the dashboard password there are two places to look:
+
+- **The customer's chat in the inbox.** Choose **Everyone**, or search for the name or the number: customers who never replied are there
+  too. The message says when it was sent, delivered and read, and **Open Invoice ... .pdf** over its text shows the very PDF the customer
+  got, for the 30 days Meta keeps it. A message WhatsApp refused opens under the line above the chat, with Meta's reason. Every
+  number is a chat of its own.
+- **`/order-dispatch`**, the list by order, with each number that was tried and what Meta said of it.
 
 ## The templates
 
@@ -85,7 +95,7 @@ gets none.
 
 ## The requests
 
-All three need `Authorization: Bearer <ORDER_DISPATCH_KEY>`. Without it they answer 401 `{"error": "Wrong or missing key."}`.
+All need `Authorization: Bearer <ORDER_DISPATCH_KEY>`. Without it they answer 401 `{"error": "Wrong or missing key."}`.
 An error in a request answers 400 or 413 with `{"error"}` in words for a developer.
 
 ### `POST /api/order-dispatch/send`
@@ -112,12 +122,17 @@ An error in a request answers 400 or 413 with `{"error"}` in words for a develop
 It answers 200 with how the message stands:
 
 ```
-{"state": "sent", "to": "91...", "delivered": false, "words": ""}
+{"state": "sent", "to": "91...", "delivered": true, "words": "",
+ "status": "read", "sentAt": "2026-12-17T08:32:05.120Z", "deliveredAt": "2026-12-17T08:32:07.000Z", "readAt": "2026-12-17T09:15:44.000Z"}
 {"state": "failed", "again": false, "numbers": true, "words": "xxxxxx1234: Meta error 131026, \"Message undeliverable\" (most likely not on WhatsApp)."}
 {"state": "waiting", "words": "..."}
 ```
 
 - `sent`: WhatsApp has it. `words` names the numbers that were refused before, and a proof that was left out; else it is empty.
+  `status` is how far it got: `sent` (also while Meta has only taken it), `delivered` or `read`. `sentAt`, `deliveredAt` and `readAt`
+  say when, as ISO times, and are null for what has not happened or is not known. A message that was read keeps the time it was
+  delivered. `sentAt` is by this server's clock, the other two by Meta's, in whole seconds. A customer who has switched read
+  receipts off in WhatsApp stays at `delivered`.
 - `failed`: nobody got it. `again`: the same request may work later (a fault of Meta, of the account, or a template waiting for
   approval). `numbers`: every number was refused, so the customer needs another one. The same key may be sent again.
 - `waiting`: it is being sent, or Meta's answer was lost. Ask again later with the same key; it is never sent twice.
@@ -129,6 +144,13 @@ order system that stops waiting loses nothing, as it may ask again.
 
 `{"keys": ["..."]}`, at most 100. Answers `{"messages": {"<key>": <as above>}}`; a key that is not known is left out. Ask for the
 messages that are `sent` and not `delivered`: one of them may have been refused since, and gone to the next number.
+
+### `GET /api/order-dispatch/pdf?key=`
+
+The PDF that went with the message of that key, so that the order system can show it to its own people. Opened with the key like the
+others, or by whoever is signed in to the dashboard. With neither it answers 401 `{"error": "Not signed in", "authRequired": true}`.
+404 `{"error"}` when there is none: nothing was sent, or Meta no longer has the file (it keeps one for 30 days).
+502 `{"error"}` when Meta could not be reached or refused at this moment: ask again later.
 
 ### `GET /api/order-dispatch/ping`
 

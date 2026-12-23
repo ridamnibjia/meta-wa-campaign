@@ -463,6 +463,8 @@ function openDb(file) {
   // DEFAULT 0 is the safe direction for an ALTER on a live table: every row
   // that already exists was saved deliberately, and reads as kept.
   addColumn(d, 'media', 'provisional',    'INTEGER NOT NULL DEFAULT 0');
+  // When a file was deleted here: by hand, or because its window ended. Without it the auto-save would take it for one that never came.
+  addColumn(d, 'media', 'deleted_at',     'INTEGER');
   // A failure that was about the MOMENT rather than about the number gets
   // rescheduled instead of dropped: skipped_reason = 'retry' plus the wall-clock
   // time it becomes pending again. Both live on the queue row rather than in the

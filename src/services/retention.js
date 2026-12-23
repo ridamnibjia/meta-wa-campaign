@@ -14,7 +14,7 @@
 const { MEDIA_LIMITS } = require('../config');
 const { db }  = require('../lib/db');
 const { log } = require('../state');
-const { dropBytes } = require('./media');
+const { dropBytes, markDeleted } = require('./media');
 const { sweepLinks } = require('./links');
 
 const DAY_MS  = 24 * 60 * 60 * 1000;
@@ -23,15 +23,15 @@ const HOUR_MS = 60 * 60 * 1000;
 // A forwarded file's download link promises the bytes until it expires, whichever clock the file is on.
 const NO_LIVE_LINK = 'AND NOT EXISTS (SELECT 1 FROM forward_links l WHERE l.media_id = media.media_id AND l.expires_at > ?)';
 
-// provisional = 0: a file an operator committed to. The 90-day clock.
+// provisional = 0: a file to be kept. The 90-day clock, which WA_MEDIA_RETENTION_DAYS=forever stops.
 const expiredRows = db.prepare(`
-  SELECT media_id, path FROM media
+  SELECT media_id, path, provisional FROM media
    WHERE path IS NOT NULL AND downloaded_at IS NOT NULL
      AND downloaded_at < ? AND provisional = 0 ${NO_LIVE_LINK}`);
 
 // provisional = 1: fetched to be looked at, never kept. The hours clock.
 const stalePreviews = db.prepare(`
-  SELECT media_id, path FROM media
+  SELECT media_id, path, provisional FROM media
    WHERE path IS NOT NULL AND downloaded_at IS NOT NULL
      AND downloaded_at < ? AND provisional = 1 ${NO_LIVE_LINK}`);
 
@@ -56,6 +56,7 @@ function sweepMedia({ now = Date.now() } = {}) {
         log('warn', `Refused to sweep media ${row.media_id}: ${r.error}`);
         continue;
       }
+      if (!row.provisional) markDeleted(row.media_id, now);
       swept++; freed += r.freed;
     } catch (e) {
       errors++;
