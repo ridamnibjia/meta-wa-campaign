@@ -15,7 +15,7 @@ Everything about this connection is in this folder. The app itself does not know
 | `templates.js` | The templates' texts |
 | `submit.js` | Shows how the templates stand at Meta, and submits those it does not have |
 | `pdf.js` | One PDF of the invoice and the proof |
-| `history.js`, `page.html` | The list of messages at `/order-dispatch`, behind the dashboard password |
+| `history.js`, `page.html` | The list of messages at `/order-dispatch`, behind the dashboard password, and the PDF of a message, there and in the customer's chat |
 | `test.js` | The tests: `npm test --prefix integrations/order-dispatch`. They reach no network and need no `.env` |
 
 ## What it promises
@@ -49,6 +49,16 @@ Everything about this connection is in this folder. The app itself does not know
 
 The app's Docker image does not hold the packages of add-ons. To use this one in a container, add
 `RUN npm ci --omit=dev --prefix integrations/order-dispatch` to the Dockerfile after `COPY`.
+
+## When a customer says that nothing came
+
+Behind the dashboard password there are two places to look:
+
+- **The customer's chat in the inbox.** Choose **Everyone**, or search for the name or the number: customers who never replied are there
+  too. The message says when it was sent, delivered and read, and **Open Invoice ... .pdf** over its text shows the very PDF the customer
+  got, for the 30 days Meta keeps it. A message WhatsApp refused opens under the line above the chat, with Meta's reason. Every
+  number is a chat of its own.
+- **`/order-dispatch`**, the list by order, with each number that was tried and what Meta said of it.
 
 ## The templates
 
@@ -138,8 +148,9 @@ messages that are `sent` and not `delivered`: one of them may have been refused 
 ### `GET /api/order-dispatch/pdf?key=`
 
 The PDF that went with the message of that key, so that the order system can show it to its own people. Opened with the key like the
-others, or by whoever is signed in to the dashboard. 404 `{"error"}` when there is none, or Meta no longer has it (it keeps a file
-for 30 days).
+others, or by whoever is signed in to the dashboard. With neither it answers 401 `{"error": "Not signed in", "authRequired": true}`.
+404 `{"error"}` when there is none: nothing was sent, or Meta no longer has the file (it keeps one for 30 days).
+502 `{"error"}` when Meta could not be reached or refused at this moment: ask again later.
 
 ### `GET /api/order-dispatch/ping`
 

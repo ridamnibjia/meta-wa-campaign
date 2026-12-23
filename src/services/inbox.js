@@ -517,6 +517,23 @@ const decodeCursor = c => {
   return m ? { at: Number(m[1]), rid: Number(m[2]) } : null;
 };
 
+// An add-on may know a file that went with a message of ours: (wamid) → {name, href} or nothing. A fault in it costs the link, never the chat.
+const fileLookups = [];
+const addFileLookup = look => { fileLookups.push(look); };
+let fileFault = null;
+function fileOf(wamid) {
+  for (const look of fileLookups) {
+    try {
+      const file = look(wamid);
+      if (file) return file;
+    } catch (e) {
+      if (e.message !== fileFault) log('error', `an add-on could not look up the file of a message: ${e.message}`);
+      fileFault = e.message;   // told once, not with every message of every open chat
+    }
+  }
+  return null;
+}
+
 // status_at is the time of the last step only, so it is when a message was read once it was.
 const readAtOf = r => (r.status === 'read' ? r.status_at ?? null : null);
 
@@ -531,6 +548,7 @@ const toEntry = (r, now = Date.now()) => entryOf(r, now, r.media_id ? inboundOnD
 const entryOf = (r, now, onDisk) => ({
   id: r.wamid, dir: r.dir, type: r.type, text: r.body ?? '', at: r.at, status: r.status,
   deliveredAt: r.delivered_at ?? null, readAt: readAtOf(r),
+  file: r.dir === 'out' ? fileOf(r.wamid) : null,
   // No `error` key on purpose: a refused message is not in the transcript (VISIBLE), so thread() lists it, with its code, under `refused`.
   // Outbound media the operator sent. A separate key from `media` above, which
   // is inbound: that one carries a risk verdict, a 7-day expiry and a
@@ -714,4 +732,4 @@ function search(q, { waId = null, limit = 50 } = {}) {
 }
 
 module.exports = { WINDOW_MS, PAGE_SIZE, PAGE_SQL, EVERYONE_SQL, CAPTION_LIMIT, isWindowOpen, recordInbound, rekeyThread, markRead, markUnread,
-                   sendReply, sendMedia, summary, everyone, unreadCount, thread, describe, search };
+                   sendReply, sendMedia, summary, everyone, unreadCount, thread, describe, search, addFileLookup };

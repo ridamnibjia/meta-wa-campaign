@@ -1764,6 +1764,11 @@ next. The README in each folder is its whole documentation, settings included.
   stays at four dependencies. `order-dispatch` uses `sharp`, which comes ready-made
   for each system as an optional package: nothing is compiled or fetched by a script,
   which is what broke the deploys named under "Not `better-sqlite3`".
+- **It may name the file that went with a message** (`addFileLookup` in
+  `services/inbox.js`): a function from a message id to `{ name, href }` or nothing, and
+  the chat shows "Open <name>" over the text. It is asked for every message of ours on
+  the page, so it must be one look into an index. `order-dispatch` gives the PDF, only
+  while there is one to open.
 - **A fault in an add-on never stops the app.** One that does not start is logged
   with what to run, and the app serves without it.
 - Its tests are its own too: `npm test --prefix integrations/<name>`. `test.js` sets

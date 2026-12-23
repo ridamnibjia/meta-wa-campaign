@@ -2768,6 +2768,18 @@ console.log('\ninbox: everyone a message went to');
     } finally { wipe(); }
   });
 
+  test('an add-on can name the file that went with a message of ours, and a fault in it costs the link, not the chat', seeded(() => {
+    const { addFileLookup } = require('./src/services/inbox');
+    const file = { name: 'Invoice 7001.pdf', href: '/api/some-add-on/file?of=7001' };
+    assert.equal(inboxThread(id(1)).messages[0].file, null, 'without an add-on there is nothing to name');
+    addFileLookup(wamid => { if (wamid === 'ev-2') throw new Error('its table is gone'); return wamid === 'ev-1' || wamid === 'ev-7' ? file : undefined; });
+    assert.deepEqual(inboxThread(id(1)).messages[0].file, file);
+    const mark = logMark();
+    for (let i = 0; i < 3; i++) assert.deepEqual(inboxThread(id(2)).messages.map(m => [m.text, m.file]), [['Your order 7002 has left', null]]);
+    assert.equal(logsAfter(mark).filter(l => /add-on.*its table is gone/.test(l.msg)).length, 1, 'told once: an open chat asks every half minute');
+    assert.deepEqual(inboxThread(id(6)).messages.map(m => m.file), [null, null], 'a message we sent without one, and what a customer wrote');
+  }));
+
   test('search finds people who never replied, also one whose only message was refused, by name and by number', seeded(() => {
     for (const [q, n] of [['Asha Traders', 1], ['Sarah and', 4], [`+91 ${id(4).slice(2)}`, 4]])
       assert.ok(inboxSearch(q).people.some(p => p.waId === id(n)), `"${q}"`);

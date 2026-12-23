@@ -39,6 +39,8 @@ const lookedAgain = (cur, fresh) => {
 const refusalOf = r => `${r.title || 'Refused by Meta'}${r.code ? ` [${r.code}]` : ''}`;
 // The app's explanation of a code opens with a title of its own; where that is Meta's too it is not said twice.
 const hintOf = r => (r.hint?.startsWith(`${r.title} — `) ? r.hint.slice(r.title.length + 3) : r.hint);
+// The stored text of a message with a file opens with "[document] its name", which the link above it says already.
+const saidOf = m => (m.file ? m.text.replace(`[document] ${m.file.name}\n\n`, '') : m.text);
 
 const fileSize = n => !n ? ''
   : n < 1024 ? `${n} B`
@@ -708,6 +710,13 @@ function Thread({ waId, onBack }) {
                   <span className="shrink-0 opacity-70">{mb(m.outMedia.size)}</span>
                 </p>
               )}
+              {/* A file that went with it which an add-on can still show, such as the PDF of a dispatch. */}
+              {m.file && (
+                <a href={m.file.href} target="_blank" rel="noreferrer" className="mb-2 flex items-center gap-1.5 text-xs font-medium">
+                  <span aria-hidden="true">{KIND_ICON.document}</span>
+                  <span className="min-w-0 truncate underline underline-offset-4">Open {m.file.name}</span>
+                </a>
+              )}
               {/* The note stands in only for a bare "[type]" placeholder; a location, order or notice with content shows the content (B2). */}
               {TYPE_NOTE[m.type] && m.text === `[${m.type}]` ? (
                 <div>
@@ -715,7 +724,7 @@ function Thread({ waId, onBack }) {
                   <p className="mt-0.5 text-[11px] leading-snug opacity-80">{TYPE_NOTE[m.type][1]}</p>
                 </div>
               ) : m.text && m.text !== `[${m.type}]` && (
-                <p dir="auto" className="whitespace-pre-wrap break-words">{m.text}</p>
+                <p dir="auto" className="whitespace-pre-wrap break-words">{saidOf(m)}</p>
               )}
               {/* No "Not delivered" on a bubble: a refused message is not in the transcript, the banner above opens to it. */}
               <p className={cn('mt-0.5 text-right text-[10px]', m.dir === 'out' ? 'text-primary-foreground/70' : 'text-muted-foreground')}>

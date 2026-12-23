@@ -269,7 +269,10 @@ const meta = ({ templates = { dispatched_with_invoice: 'APPROVED' }, to = 'taken
       }
       if (u.pathname.endsWith('/media')) return g.upload ? json({ error: g.upload }, 400) : json({ id: `media-${calls.length}` });
       if (u.pathname.endsWith('/test-phone')) return json({ display_phone_number: '+91 00000 00000', verified_name: 'ACME', status: 'CONNECTED' });
-      if (/\/media-\d+$/.test(u.pathname)) return g.kept ? json({ url: 'https://lookaside.example/file' }) : json({ error: { code: 100, message: 'Unsupported get request.' } }, 400);
+      if (/\/media-\d+$/.test(u.pathname)) {
+        if (g.kept instanceof Error) throw g.kept;
+        return g.kept && !g.kept.error ? json({ url: 'https://lookaside.example/file' }) : json({ error: g.kept?.error ?? { code: 100, message: 'Unsupported get request.' } }, 400);
+      }
       if (u.host === 'lookaside.example') return { ok: true, status: 200, arrayBuffer: async () => new Uint8Array(g.kept).buffer };
       if (!u.pathname.endsWith('/messages')) throw new Error(`unexpected call ${u.pathname}`);
       const body = JSON.parse(opts.body), id = `wamid.A${++ids}`;
@@ -672,6 +675,27 @@ test('status: Meta has it and the chat could not be written: sent, at the time t
   assert.equal(g.sent().length, 1);
 }));
 
+// ── The PDF of a message, from Meta (history.js) ──────────────────────────────────────────────────────────────────
+const DAY = 24 * 60 * MINUTE;
+
+test('settings: each one this folder reads stands in its README and, with no value, in the app\'s .env.example', () => {
+  const read = f => fs.readFileSync(path.join(__dirname, f), 'utf8');
+  const code = fs.readdirSync(__dirname).filter(f => f.endsWith('.js') && f !== 'test.js').map(read).join('\n') + read('../index.js');
+  const used = [...new Set(code.match(/\bORDER_DISPATCH_[A-Z_]+/g))];
+  assert.ok(used.includes('ORDER_DISPATCH_KEY') && used.includes('ORDER_DISPATCH_BUSINESS'));
+  for (const name of used) {
+    assert.match(read('README.md'), new RegExp(`\\b${name}\\b`), `${name}: the README is the whole documentation of an add-on`);
+    assert.match(read('../../.env.example'), new RegExp(`^${name}=$`, 'm'), `${name}: a new install is set up from this file`);
+  }
+});
+test('chat: the message in the customer\'s chat opens its PDF for the 30 days Meta keeps it', () => withMeta({}, async () => {
+  const a = await ask(), { to } = await send(a);
+  const file = () => inbox.thread(to).messages.at(-1).file;
+  assert.deepEqual(file(), { name: 'Invoice 7002.pdf', href: `/api/order-dispatch/pdf?key=${encodeURIComponent(a.key)}` });
+  past(a.key, 31 * DAY);
+  assert.equal(file(), null, 'no link that can only fail');
+}));
+
 // ── Submitting the templates to Meta (submit.js) ──────────────────────────────────────────────────────────────────
 const { look, submit } = require('./submit');
 const OWN = { business: 'ACME', contact: 'For any query, call us on 12345.' };
@@ -844,6 +868,12 @@ test('http: the very PDF the customer got can be opened while Meta keeps it', ()
   g.kept = null;
   const gone = await get(w.key);
   assert.deepEqual([gone.status, /keeps a file for 30 days/.test((await gone.json()).error)], [404, true]);
+  // Not at this moment is another answer than gone for good: the other app may ask again.
+  for (const [now, words] of [[{ error: { code: 190, message: 'The access token has expired.' } }, /at this moment.*190.*expired/], [noDns(), /at this moment.*could not be reached/]]) {
+    g.kept = now;
+    const later = await get(w.key);
+    assert.deepEqual([later.status, words.test((await later.json()).error)], [502, true], String(words));
+  }
   assert.equal((await get('slip:none')).status, 404);
 }));
 

@@ -35,7 +35,8 @@ CREATE TABLE IF NOT EXISTS order_dispatch (
   created_at INTEGER NOT NULL,
   at         INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_order_dispatch_at ON order_dispatch(at);`);
+CREATE INDEX IF NOT EXISTS idx_order_dispatch_at ON order_dispatch(at);
+CREATE INDEX IF NOT EXISTS idx_order_dispatch_wamid ON order_dispatch(wamid);`);
 
 const COLUMNS = ['key', 'state', 'facts', 'numbers', 'tried', 'message', 'to_phone', 'wamid', 'runs', 'asks', 'since', 'error', 'again', 'created_at', 'at'];
 const LISTS = new Set(['facts', 'numbers', 'tried', 'message']);

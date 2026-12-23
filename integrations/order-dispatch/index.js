@@ -6,11 +6,12 @@ const multer = require('multer');
 const { contentDisposition } = require('../../src/lib/filerisk');
 const { requireAuth } = require('../../src/middleware/auth');
 const { fetchAccountInfo } = require('../../src/services/graph');
+const { addFileLookup } = require('../../src/services/inbox');
 const { fetchTemplates } = require('../../src/services/templates');
 const { langOf } = require('../../src/services/templateEvents');
 const { log } = require('../../src/state');
 const { send, status, moveOn } = require('./send');
-const { list, pdfOf, PAGE } = require('./history');
+const { list, pdfOf, fileOfMessage, PAGE } = require('./history');
 const { TEMPLATES, LANGUAGE } = require('./templates');
 
 const MAX_FILE_MB = 10;
@@ -103,8 +104,8 @@ function mount(app, key) {
   });
 
   api.get('/pdf', byKeyOrPassword, async (req, res) => {
-    const { error, bytes, filename } = await pdfOf(String(req.query.key || ''));
-    if (error) return res.status(404).json({ error });
+    const { code, error, bytes, filename } = await pdfOf(String(req.query.key || ''));
+    if (error) return res.status(code).json({ error });
     // The file was made from what another system handed over: it opens in a tab that can run nothing, as the app's own media does.
     res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
     res.type('application/pdf').set('Content-Disposition', contentDisposition('inline', filename)).send(bytes);
@@ -114,6 +115,7 @@ function mount(app, key) {
   // It holds nothing by itself: what it shows comes from /messages, behind the password.
   app.get('/order-dispatch', (_req, res) => res.sendFile('page.html', { root: __dirname }));
 
+  addFileLookup(fileOfMessage);
   setInterval(() => moveOn().catch(e => log('error', `order dispatch: ${e.message}`)), MOVE_ON_MS).unref();
 }
 

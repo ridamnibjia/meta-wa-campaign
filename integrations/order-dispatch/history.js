@@ -1,5 +1,5 @@
 'use strict';
-// The list of dispatch messages for page.html, and the PDF each customer got. The inbox lists only customers who wrote, and leaves out what WhatsApp refused.
+// The list of dispatch messages for page.html, by order and with each number that was tried, and the PDF each customer got.
 const { CFG, TIMEOUTS } = require('../../src/config');
 const { db } = require('../../src/lib/db');
 const { graphSend } = require('../../src/services/graph');
@@ -32,19 +32,36 @@ function shape({ key, status, status_at }) {
     state, to: row.to_phone, status: status ?? null, statusAt: status_at ?? null, words,
     tried: refused.map(t => ({ to: t.to, error: said(t) })),
     text: row.message?.body.replace(/^\[document\].*\n\n/, '') ?? '', filename: row.message?.filename ?? '',
-    pdf: !!row.message && Date.now() - row.at < KEPT_MS,
+    pdf: canOpen(row),
   };
 }
+const canOpen = row => !!row.message && Date.now() - row.at < KEPT_MS;
 
-// {bytes, filename}, the PDF as Meta keeps it, or {error}.
-async function pdfOf(key) {
-  const row = load(key);
-  if (!row?.message) return { error: 'No PDF was sent for this message.' };
-  const gone = { error: 'WhatsApp keeps a file for 30 days; it no longer has this one.' };
-  const { data } = await graphSend('GET', row.message.mediaId);
-  if (data.error || !data.url) return gone;
-  const res = await fetch(data.url, { headers: { Authorization: `Bearer ${CFG.accessToken}` }, signal: AbortSignal.timeout(TIMEOUTS.transferMs) });
-  return res.ok ? { bytes: Buffer.from(await res.arrayBuffer()), filename: row.message.filename } : gone;
+// For the chat (services/inbox.js, addFileLookup): the PDF that went with a message, while it can be opened.
+const byWamidQ = db.prepare('SELECT key FROM order_dispatch WHERE wamid = ?');
+function fileOfMessage(wamid) {
+  const key = byWamidQ.get(wamid)?.key, row = key && load(key);
+  return row && canOpen(row) ? { name: row.message.filename, href: `/api/order-dispatch/pdf?key=${encodeURIComponent(key)}` } : null;
 }
 
-module.exports = { list, pdfOf, PAGE };
+// {bytes, filename}: the very PDF the customer got, as Meta keeps it. Else {code, error}: 404 when there is none, 502 when Meta did not give it now.
+async function pdfOf(key) {
+  const row = load(key);
+  if (!row?.message) return { code: 404, error: 'No PDF was sent for this message.' };
+  let why;
+  try {
+    const { data } = await graphSend('GET', row.message.mediaId);
+    if (Number(data.error?.code) === 100) return { code: 404, error: 'WhatsApp keeps a file for 30 days; it no longer has this one.' };
+    if (data.error || !data.url) why = `Meta error ${data.error?.code ?? ''}, "${data.error?.message ?? 'no address of the file'}"`;
+    else {
+      const res = await fetch(data.url, { headers: { Authorization: `Bearer ${CFG.accessToken}` }, signal: AbortSignal.timeout(TIMEOUTS.transferMs) });
+      if (res.ok) return { bytes: Buffer.from(await res.arrayBuffer()), filename: row.message.filename };
+      why = `the download from Meta answered ${res.status}`;
+    }
+  } catch (e) {
+    why = `Meta could not be reached: ${e.message}`;
+  }
+  return { code: 502, error: `The PDF could not be fetched from WhatsApp at this moment (${why}). Try again in a few minutes.` };
+}
+
+module.exports = { list, pdfOf, fileOfMessage, PAGE };
