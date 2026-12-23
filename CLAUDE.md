@@ -722,7 +722,10 @@ by itself. `deleted_at` is what keeps it from fetching back what somebody delete
 or the sweep took; every path that removes a *kept* file must set it, and a
 preview that merely lapsed must not. While it is on nothing is provisional,
 whoever asked first — else a forward would fetch a file and delete it a second
-later. One file at a time, and a look ends at the first failure: a full disk, a
+later — except a file that was deleted here: a forward still gets it, and it goes
+again after, because only Save and Keep undo a deletion. The backup follows it
+too: `copy-media.js` drops a copy with the last dated backup that has the file.
+One file at a time, and a look ends at the first failure: a full disk, a
 scanner that is down or Meta not answering would meet the next file too. Failures
 and their waits live in memory only, and one reason is one log line however long
 it lasts.

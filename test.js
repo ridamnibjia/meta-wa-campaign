@@ -10618,6 +10618,28 @@ console.log('\ninbound media — save, serve, expire');
       assert.deepEqual([r.ok, /kept on purpose/.test(r.error), !!getInbound(id).path], [false, true, true]);
     }));
 
+    testAsync('deleted by hand, a file is not kept again because a forward still wanted it', keeping(async ({ arrives, asked }) => {
+      const id = arrives(photo('deleted while its forward waits'));
+      await autosave.look();
+      removeMany([{ store: 'inbound', id }]);
+      assert.equal((await saveInbound(id, { provisional: true })).ok, true);
+      assert.equal(getInbound(id).provisional, 1, 'here for as long as the forward needs it');
+      assert.equal(discardInbound(id).ok, true);
+      await autosave.look();
+      assert.deepEqual([getInbound(id).path, asked.length, !!entryOf(id).deletedAt], [null, 2, true]);
+      await saveInbound(id, { provisional: true });
+      assert.equal(keepInbound(id).ok, true);
+      assert.equal(getInbound(id).deleted_at, null, 'Keep is a decision too, and the newer one');
+    }));
+
+    testAsync('the Storage page opens a file by the same verdict as its chat', keeping(async ({ arrives }) => {
+      const id = arrives(photo('too large for the scanner'));
+      await autosave.look();
+      assert.equal(listed(id).risk, 'safe');
+      db.prepare("UPDATE media SET scan_status = 'oversize' WHERE media_id = ?").run(id);
+      assert.deepEqual([listed(id).risk, entryOf(id).risk], ['warn', 'warn']);
+    }));
+
     testAsync('with a window shorter than Meta\'s week, a file that was swept stays away', keeping(async ({ arrives, asked }) => {
       const id = arrives(photo('kept for a day'));
       await autosave.look();
@@ -13453,60 +13475,72 @@ test('the tracked backup scripts and the README that documents them carry no hos
     'a real hosting username in a public repo is exactly what docs/ is gitignored for');
 });
 
-test('backup.sh takes along what customers sent where that is kept for good, each file once, and its sweep never takes it', () => {
+test('backup.sh takes along what customers sent where that is kept for good: each file once, for as long as a backup has it', () => {
   const root = fsx.mkdtempSync(pathx.join(require('os').tmpdir(), 'wa-backup-'));
   const appDir = pathx.join(root, 'app'), dest = pathx.join(root, 'backups'), kept = pathx.join(dest, 'media');
-  const run = (days, more) => require('child_process').spawnSync('sh', [pathx.join(__dirname, 'scripts', 'backup.sh')], { encoding: 'utf8', env: { ...process.env,
+  const backup = (days, more) => require('child_process').spawnSync('sh', [pathx.join(__dirname, 'scripts', 'backup.sh')], { encoding: 'utf8', env: { ...process.env,
     PATH: `${pathx.dirname(process.execPath)}:${process.env.PATH}`, WA_APP_DIR: appDir, WA_BACKUP_DIR: dest, WA_BACKUP_DAYS: '7', WA_MEDIA_RETENTION_DAYS: days, ...more } });
   const dated = () => fsx.readdirSync(dest).filter(n => /^20\d\d-/.test(n)).sort();
-  // A second run in the same second would find its backup made.
-  const byGone = name => fsx.renameSync(pathx.join(dest, dated().at(-1)), pathx.join(dest, name));
+  const old = f => fsx.utimesSync(f, Date.now() / 1000 - 30 * 86400, Date.now() / 1000 - 30 * 86400);
+  // One night after another: last night's backup gets a name of its own, as a second run in the same second would find its backup made.
+  let night = 0;
+  const run = (days, more) => {
+    if (night++) fsx.renameSync(pathx.join(dest, dated().at(-1)), pathx.join(dest, `2020-01-0${night}T000000Z`));
+    const r = backup(days, more);
+    if (!more) assert.equal(r.status, 0, r.stderr);
+    return r;
+  };
+  const [aa, bb, cc, dd, ee, seen] = ['a.jpg', 'b', 'c.pdf', 'd.pdf', 'e.pdf', 'f.jpg'].map(n => n[0].repeat(64) + n.slice(1));   // named for their bytes
+  const has = () => fsx.readdirSync(kept).sort();
   try {
     fsx.mkdirSync(pathx.join(appDir, 'media'), { recursive: true });
     const live = openDb(pathx.join(appDir, 'wa.db'));
     const file = (id, name, provisional = 0) => {
-      if (/^[\w.]+$/.test(name)) fsx.writeFileSync(pathx.join(appDir, 'media', name), name);
+      if (!name.includes('/')) fsx.writeFileSync(pathx.join(appDir, 'media', name), name);
       live.prepare('INSERT INTO media (media_id, wamid, path, downloaded_at, provisional) VALUES (?, ?, ?, 1, ?)').run(id, id, name, provisional);
     };
-    file('m1', 'aa.jpg'); file('m2', 'aa.jpg'); file('m3', 'bb'); file('m4', 'preview.jpg', 1); file('m5', '../../outside.db');
+    const deleted = (...ids) => { for (const id of ids) live.prepare('UPDATE media SET path = NULL WHERE media_id = ?').run(id); };
+    file('m1', aa); file('m2', aa); file('m3', bb); file('m4', seen, 1); file('m5', '../../outside.db');
     fsx.writeFileSync(pathx.join(root, 'outside.db'), 'not a customer\'s file');
 
-    let r = run('');
-    assert.equal(r.status, 0, r.stderr);
+    run('');
     assert.ok(!fsx.existsSync(kept), 'with a window they are left out: a restore would bring them back after their end');
 
-    byGone('2020-01-01T000000Z');
-    r = run('forever');
-    assert.equal(r.status, 0, r.stderr);
-    assert.deepEqual(fsx.readdirSync(kept).sort(), ['aa.jpg', 'bb'], 'no file twice, none that was only previewed, none from outside the folder');
-    assert.equal(fsx.readFileSync(pathx.join(kept, 'bb'), 'utf8'), 'bb');
-    assert.deepEqual([kept, pathx.join(kept, 'bb')].map(f => fsx.statSync(f).mode & 0o777), [0o700, 0o600], 'a customer\'s papers stay private here too');
+    run('forever');
+    assert.deepEqual(has(), [aa, bb], 'no file twice, none that was only previewed, none from outside the folder');
+    assert.equal(fsx.readFileSync(pathx.join(kept, bb), 'utf8'), bb);
+    assert.deepEqual([kept, pathx.join(kept, bb)].map(f => fsx.statSync(f).mode & 0o777), [0o700, 0o600], 'a customer\'s papers stay private here too');
     assert.ok(!dated().some(d => fsx.existsSync(pathx.join(dest, d, 'media'))), 'beside the dated backups, not once more in each of them');
 
-    // A month later: one was deleted in the app by mistake, one is new, one is missing, and everything in the backup folder is old.
-    fsx.writeFileSync(pathx.join(kept, 'aa.jpg'), 'the copy of the first night');
-    live.exec("UPDATE media SET path = NULL WHERE media_id = 'm3'");
-    fsx.rmSync(pathx.join(appDir, 'media', 'bb'));
-    file('m6', 'cc.pdf'); file('m7', 'dd.pdf');
-    fsx.rmSync(pathx.join(appDir, 'media', 'dd.pdf'));
-    byGone('2020-01-02T000000Z');
-    const month = Date.now() / 1000 - 30 * 86400;
-    for (const f of [...dated().map(d => pathx.join(dest, d)), kept, ...fsx.readdirSync(kept).map(f => pathx.join(kept, f))]) fsx.utimesSync(f, month, month);
-    r = run('forever');
-    assert.equal(r.status, 0, r.stderr);
-    assert.deepEqual(fsx.readdirSync(kept).sort(), ['aa.jpg', 'bb', 'cc.pdf'], 'the sweep left them, and the one deleted by mistake is here');
-    assert.equal(fsx.readFileSync(pathx.join(kept, 'aa.jpg'), 'utf8'), 'the copy of the first night', 'a file named by its bytes never changes, so it is copied once');
-    assert.equal(dated().length, 1, 'the old dated backups went as before');
+    // The next night: one was deleted in the app, one is new, one that should be there is not, and what is in the folder is a month old.
+    deleted('m3'); fsx.rmSync(pathx.join(appDir, 'media', bb));
+    file('m6', cc); file('m7', dd); fsx.rmSync(pathx.join(appDir, 'media', dd));
+    fsx.writeFileSync(pathx.join(kept, aa), 'the copy of the first night');
+    fsx.writeFileSync(pathx.join(kept, 'notes.txt'), 'somebody\'s own');
+    for (const f of [...has().map(f => pathx.join(kept, f)), kept]) old(f);
+    let r = run('forever');
+    assert.deepEqual(has(), [aa, bb, cc, 'notes.txt'], 'last night\'s backup has the one that was deleted: a mistake can be put right');
+    assert.equal(fsx.readFileSync(pathx.join(kept, aa), 'utf8'), 'the copy of the first night', 'its bytes never change, so it is copied once');
     assert.match(r.stdout, /1 new.*1 missing/, 'a file that should be there and is not is said');
 
+    // Once no backup is left that knew it, its copy goes too, and nothing goes that is not ours.
+    for (const d of dated()) old(pathx.join(dest, d));
+    run('forever');
+    assert.deepEqual(has(), [aa, cc, 'notes.txt'], 'deleted in the app means deleted here as well, a week later');
+
     // No room: the copies may not be what fills the app's disk, nor cost the database its backup.
-    file('m8', 'ee.pdf');
-    byGone('2020-01-03T000000Z');
+    file('m8', ee);
     r = run('forever', { WA_MEDIA_MIN_FREE_BYTES: '1e18' });
     assert.notEqual(r.status, 0, 'the timer shows it as failed');
     assert.match(r.stderr, /not enough disk space/i);
-    assert.ok(!fsx.existsSync(pathx.join(kept, 'ee.pdf')));
+    assert.ok(!has().includes(ee));
     assert.equal(dated().filter(d => !d.startsWith('2020')).length, 1, 'with this night\'s database in place');
+
+    // Back to a window: nothing new is copied, and what the app's own sweep takes leaves here behind it.
+    deleted('m1', 'm2', 'm6', 'm7');
+    for (const d of dated()) old(pathx.join(dest, d));
+    run('90');
+    assert.deepEqual(has(), ['notes.txt']);
     live.close();
   } finally { fsx.rmSync(root, { recursive: true, force: true }); }
 });

@@ -1091,12 +1091,12 @@ recoverable; losing the database is not.
 
 With `WA_MEDIA_RETENTION_DAYS=forever` in the app's `.env`, the files customers
 sent are backed up too: each one once, in a folder `media/` beside the dated
-backups, which the sweep by age leaves alone. To restore, copy the files of that
-folder into the app's own `media/`. A file somebody deletes in the app stays in
-the backup, so a mistake can be put right; to be rid of it for good, delete it
-there as well. The copying stops at the same free-space floor as the app's own
-saves, and then the run is reported as failed, with the night's database backup
-already in place.
+backups, for as long as one of them has it. So a file somebody deletes in the app
+can be put back for a week (`WA_BACKUP_DAYS`), and after that it is gone from the
+backup as well. To restore, copy the files of that folder into the app's own
+`media/`. The copying stops at the same free-space floor as the app's own saves,
+and then the run is reported as failed, with the night's database backup already
+in place.
 
 To run it nightly, install the two units in `scripts/`:
 

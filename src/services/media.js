@@ -582,7 +582,7 @@ const setInboundFile = db.prepare(`
   UPDATE media SET path = ?, downloaded_at = ?,
                    risk = ?, risk_reason = ?, sniffed_mime = ?,
                    scan_status = ?, scan_signature = ?, scan_at = ?,
-                   provisional = ?, deleted_at = NULL
+                   provisional = ?, deleted_at = CASE ? WHEN 1 THEN deleted_at END
    WHERE media_id = ? AND path IS NULL`);
 const setInboundVerdict = db.prepare(
   'UPDATE media SET scan_status = ?, scan_signature = ?, scan_at = ? WHERE media_id = ?');
@@ -590,7 +590,7 @@ const setInboundVerdict = db.prepare(
 // "provisionally saved", it is simply not saved, and leaving the flag set would
 // hand the next preview a row that already looks decided.
 const clearInboundFile = db.prepare('UPDATE media SET path = NULL, provisional = 0 WHERE media_id = ?');
-const setKept          = db.prepare('UPDATE media SET provisional = 0 WHERE media_id = ?');
+const setKept          = db.prepare('UPDATE media SET provisional = 0, deleted_at = NULL WHERE media_id = ?');
 const setDeleted       = db.prepare('UPDATE media SET deleted_at = ? WHERE media_id = ?');
 // A decision, unlike a preview nobody kept: the auto-save (services/autosave.js) does not fetch the file again, and the chat says since when.
 const markDeleted      = (mediaId, now = Date.now()) => { setDeleted.run(now, mediaId); };
@@ -754,10 +754,11 @@ async function saveInbound(mediaId, opts = {}) {
 }
 
 async function saveInboundNow(mediaId, { provisional: toLookAt = false } = {}) {
-  // With the auto-save on every file is to be kept, whoever asked for it first: a preview, or a forward that is done with it in a second.
-  const provisional = toLookAt && !MEDIA_LIMITS.autosave;
   let row = getInbound(mediaId);
   if (!row) return { ok: false, error: `No inbound media found for ${mediaId}` };
+  // With the auto-save on every file is to be kept, whoever asked for it first: a preview, or a forward that is done with it in a second. Not one
+  // that was deleted here: only Save and Keep undo that.
+  const provisional = toLookAt && (!MEDIA_LIMITS.autosave || !!row.deleted_at);
   // The row says saved but the bytes are gone: fetch again, and a file the operator kept stays kept (B15).
   let wasKept = false, restored = false;
   if (row.path && !inboundOnDisk(row)) {
@@ -881,8 +882,9 @@ async function saveInboundNow(mediaId, { provisional: toLookAt = false } = {}) {
     // 0600, because customer media on a shared host has no business being
     // readable by every other account on it.
     fs.writeFileSync(path.join(MEDIA_DIR, name), buf, { mode: 0o600 });
+    const lookedAt = provisional && !wasKept ? 1 : 0;
     const wrote = setInboundFile.run(name, Date.now(), verdict.tier, verdict.reason, verdict.sniffed,
-      scan.status, scan.signature, Date.now(), provisional && !wasKept ? 1 : 0, row.media_id).changes;
+      scan.status, scan.signature, Date.now(), lookedAt, lookedAt, row.media_id).changes;
     // Same bytes, same sha-named file: another writer got there first, and its row (kept or not) stands.
     if (!wrote) return { ok: true, media: getInbound(mediaId), already: true };
 

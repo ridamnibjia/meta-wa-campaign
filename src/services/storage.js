@@ -28,7 +28,7 @@ const { db }  = require('../lib/db');
 const { log } = require('../state');
 const { getAsset, deleteAsset, assetPath, discardInbound, inboundPath, keptForGood } = require('./media');
 const { unsaved } = require('./autosave');
-const { knownExt, classify } = require('../lib/filerisk');
+const { knownExt, classify, effectiveRisk } = require('../lib/filerisk');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -160,7 +160,7 @@ const assetRefCounts = db.prepare(`
 
 const inboundRows = db.prepare(`
   SELECT md.media_id, md.wamid, md.mime_type, md.filename, md.file_size,
-         md.downloaded_at, md.provisional, md.risk, md.path,
+         md.downloaded_at, md.provisional, md.risk, md.scan_status, md.path,
          m.wa_id, m.at AS message_at, t.name
     FROM media md
     JOIN messages m ON m.wamid = md.wamid
@@ -212,7 +212,7 @@ function listStored({ now = Date.now() } = {}) {
       mime: r.mime_type, size: r.file_size, kind: (r.mime_type || '').split('/')[0],
       at: r.downloaded_at, messageAt: r.message_at,
       from: r.name || r.wa_id, waId: r.wa_id,
-      kept, risk: r.risk, expiresAt,
+      kept, risk: effectiveRisk(r.risk, r.scan_status), expiresAt,   // the verdict its chat shows, and the one the file is served by
       onDisk: fs.existsSync(inboundPath(r)),
       // A kept customer file is not deletable from here on purpose. The UI
       // promised a retention window; letting it be cancelled early on a whim
