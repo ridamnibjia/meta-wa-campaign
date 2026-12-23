@@ -41,7 +41,7 @@ const COLUMNS = ['key', 'state', 'facts', 'numbers', 'tried', 'message', 'to_pho
 const LISTS = new Set(['facts', 'numbers', 'tried', 'message']);
 const readQ    = db.prepare('SELECT * FROM order_dispatch WHERE key = ?');
 const saveQ    = db.prepare(`INSERT OR REPLACE INTO order_dispatch (${COLUMNS}) VALUES (${COLUMNS.map(c => `:${c}`)})`);
-const statusQ  = db.prepare('SELECT status, error_code AS code, error_title AS title FROM messages WHERE wamid = ?');
+const statusQ  = db.prepare('SELECT status, error_code AS code, error_title AS title, at, status_at, delivered_at FROM messages WHERE wamid = ?');
 const lastQ    = db.prepare('SELECT COALESCE(max(id), 0) AS id FROM webhook_events');
 const reportsQ = db.prepare('SELECT body FROM webhook_events WHERE id > ? AND instr(body, ?) > 0 ORDER BY id');
 const refusedQ = db.prepare(`
@@ -108,12 +108,18 @@ const BEING_SENT = 'This message is being sent at this moment.';
 // The number to try next: the first that this run has not tried.
 const next = row => row.numbers.find(n => !row.tried.some(t => t.run === row.runs && t.to === n));
 
+const iso = ms => (ms ? new Date(ms).toISOString() : null);
+
 // How a message stands, as the other app reads it (README.md).
 function standing(row) {
   if (row.state === 'sent') {
-    const { status } = statusQ.get(row.wamid) || {};
-    if (status === 'failed') return waiting('WhatsApp refused it after all. The next number is tried within a minute, or in the morning.');
-    return { state: 'sent', to: row.to_phone, delivered: status === 'delivered' || status === 'read', words: [passedOver(row), leftOut(row.message)].filter(Boolean).join(' ') };
+    const m = statusQ.get(row.wamid) || {}, read = m.status === 'read', delivered = read || m.status === 'delivered';
+    if (m.status === 'failed') return waiting('WhatsApp refused it after all. The next number is tried within a minute, or in the morning.');
+    return {
+      state: 'sent', to: row.to_phone, delivered, words: [passedOver(row), leftOut(row.message)].filter(Boolean).join(' '),
+      // status_at is the time of the last word only, so it is the reading once there is one; delivered_at stays as it was.
+      status: delivered ? m.status : 'sent', sentAt: iso(m.at ?? row.at), deliveredAt: iso(m.delivered_at), readAt: read ? iso(m.status_at) : null,
+    };
   }
   if (row.state === 'failed') return { state: 'failed', again: !!row.again, numbers: !next(row), words: [row.error, passedOver(row)].filter(Boolean).join(' ') };
   return waiting(row.state === 'asked' ? 'WhatsApp gave no answer yet. The message may have gone, so that is checked before it is sent again.' : BEING_SENT);
@@ -209,10 +215,10 @@ function refusedSince(row) {
 }
 
 // Meta has the message. Whatever fails here it counts as sent: a second message to the customer would be worse than a chat that misses one.
-function took(row, wamid) {
+function took(row, wamid, at = Date.now()) {
   try {
     save(row, { state: 'sent', wamid });
-    deliveryFailed(recordOutbound({ wamid, waId: row.to_phone, name: row.facts.customer || null, type: 'template', body: row.message.body }));
+    deliveryFailed(recordOutbound({ wamid, waId: row.to_phone, name: row.facts.customer || null, type: 'template', body: row.message.body, at }));
   } catch (e) {
     log('error', `order dispatch ${row.key}: sent as ${wamid}, but it could not be filed in the chat: ${e.message}`);
   }
@@ -268,7 +274,7 @@ function settle(row) {
   const found = reportsOf(row);
   if (found.length) {
     log('info', `order dispatch ${row.key}: the send that got no answer had gone out, so it is not sent again`);
-    took(row, found[0].id);
+    took(row, found[0].id, row.at);         // the time Meta was asked: filed as of now, it would read as sent after it was delivered
     for (const s of found) deliveryFailed(applyStatus(s));
   }
   return row;

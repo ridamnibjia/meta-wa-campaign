@@ -1,5 +1,5 @@
 'use strict';
-// The requests of this add-on (README.md): send, status and ping are opened by its key; the page for people and its two requests by the dashboard password.
+// The requests of this add-on (README.md): send, status and ping are opened by its key, the list for people by the dashboard password, and a PDF by either.
 const crypto = require('node:crypto');
 const express = require('express');
 const multer = require('multer');
@@ -60,11 +60,13 @@ function readDispatch(text) {
 function mount(app, key) {
   const wanted = Buffer.from(`Bearer ${key}`);
   // Compared in constant time, and before the body is read.
-  const byKey = (req, res, next) => {
+  const holdsKey = req => {
     const given = Buffer.from(req.get('authorization') || '');
-    if (given.length === wanted.length && crypto.timingSafeEqual(given, wanted)) return next();
-    res.status(401).json({ error: 'Wrong or missing key.' });
+    return given.length === wanted.length && crypto.timingSafeEqual(given, wanted);
   };
+  const byKey = (req, res, next) => (holdsKey(req) ? next() : res.status(401).json({ error: 'Wrong or missing key.' }));
+  // A PDF: the other app shows it to its own people, and the page here to whoever is signed in.
+  const byKeyOrPassword = (req, res, next) => (holdsKey(req) ? next() : requireAuth(req, res, next));
   const api = express.Router();
 
   api.post('/send', byKey, (req, res, next) => {
@@ -100,7 +102,7 @@ function mount(app, key) {
     res.json(list({ before: Number(before) || null, q: typeof q === 'string' ? q : '', unsent: unsent === '1', limit: Math.min(Math.max(Number(limit) || PAGE, 1), PAGE) }));
   });
 
-  api.get('/pdf', requireAuth, async (req, res) => {
+  api.get('/pdf', byKeyOrPassword, async (req, res) => {
     const { error, bytes, filename } = await pdfOf(String(req.query.key || ''));
     if (error) return res.status(404).json({ error });
     // The file was made from what another system handed over: it opens in a tab that can run nothing, as the app's own media does.
