@@ -849,12 +849,12 @@ function Inbox() {
   const [, full] = useRoute();
   const selected = full.split('/')[1] || null;
   const [q, setQ] = useState('');
-  // Which people are listed. Not in the hash, which is already `inbox/<waId>`, but kept in this browser for the next visit.
+  // Which people are listed: everyone a message went to, until another list is chosen. Not in the hash, which is already `inbox/<waId>`, but kept in this browser for the next visit.
   const [show, setShowNow] = useState(() => {
-    const kept = localStorage.getItem('wa-inbox-show');
-    return ['unread', 'everyone'].includes(kept) ? kept : 'replied';
+    const kept = localStorage.getItem('wa-inbox-list');
+    return ['replied', 'unread'].includes(kept) ? kept : 'everyone';
   });
-  const setShow = key => { localStorage.setItem('wa-inbox-show', key); setShowNow(key); };
+  const setShow = key => { localStorage.setItem('wa-inbox-list', key); setShowNow(key); };
 
   useEffect(() => { loadInbox(); }, [loadInbox]);
 
@@ -876,7 +876,7 @@ function Inbox() {
       <div>
         <h1 className="text-xl font-semibold tracking-tight">Inbox</h1>
         <p className="text-xs text-muted-foreground">
-          Everything customers send back, and under Everyone how far the last message to each person got.
+          Everyone a message was sent to and how far the last one got, and everything customers send back.
           The campaign is never changed automatically by a reply.
         </p>
       </div>
@@ -898,7 +898,7 @@ function Inbox() {
                   while one is showing the toggle steps aside instead of
                   quietly hiding results. It comes back as it was left. */}
               <div className="flex flex-wrap gap-1" role="group" aria-label="Show conversations">
-                {[['replied', 'Replied'], ['unread', `Unread (${num(unreadThreads)})`], ['everyone', 'Everyone']].map(([key, label]) => (
+                {[['everyone', 'Everyone'], ['replied', 'Replied'], ['unread', `Unread (${num(unreadThreads)})`]].map(([key, label]) => (
                   <Button key={key} size="sm" variant={show === key ? 'default' : 'ghost'}
                           aria-pressed={show === key} disabled={searching} onClick={() => setShow(key)}>
                     {label}
@@ -1021,8 +1021,10 @@ function EveryoneList({ selected, open }) {
       : { ...page, people: [...cur.people, ...page.people.filter(p => !cur.people.some(c => c.waId === p.waId))] }));
   };
 
+  const people = list ? list.people.length + list.left : 0;   // those further down too, not loaded yet
   return (
     <div className="divide-y divide-border">
+      {people > 0 && <p className="px-3 py-2 text-[11px] text-muted-foreground">{num(people)} {people === 1 ? 'person' : 'people'}, the newest message first</p>}
       {error && <p className="p-3 text-xs font-medium text-destructive">{error}</p>}
       {!list && !error && <p className="p-3 text-xs text-muted-foreground">Loading…</p>}
       {list?.people.length === 0 && (

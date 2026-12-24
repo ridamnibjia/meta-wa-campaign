@@ -536,10 +536,10 @@ never reached, and which campaigns they were on. Put them in a later CSV.
 
 ### Who got a message, and when
 
-The Inbox opens on **Replied**: the people who wrote in, which is what needs an
-answer. **Everyone** lists every person a message was sent to, also those who never
-replied, the newest first and 50 at a time. Each row says how far the last message to
-that person got:
+The Inbox opens on **Everyone**: every person a message was sent to, also those who
+never replied, with how many they are, the newest first and 50 at a time. **Replied**
+lists the people who wrote in, and **Unread** those whose message nobody has opened yet.
+Each row of Everyone says how far the last message to that person got:
 
 | It says | Meaning |
 |---|---|
