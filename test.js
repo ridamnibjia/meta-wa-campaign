@@ -15526,11 +15526,21 @@ console.log('\nfrontend: the inbox');
     assert.equal(lookedAgain(cur, { ...busy, left: 0 }).people.length, 6, 'nobody else there, so nothing is missing');
   });
 
-  test('the choice Replied, Unread or Everyone is remembered in the browser, and Replied is the start', () => {
+  test('the inbox starts on Everyone, and the choice Everyone, Replied or Unread is remembered in the browser', () => {
     const src = read('views/inbox.jsx');
-    assert.match(src, /localStorage\.getItem\('wa-inbox-show'\)/);
-    assert.match(src, /localStorage\.setItem\('wa-inbox-show', key\)/);
-    assert.match(src, /\[\['replied', 'Replied'\], \['unread', [^\]]*\], \['everyone', 'Everyone'\]\]/);
+    const start = new RegExp(`const \\[show, setShowNow\\] = useState\\((\\(\\) => \\{[\\s\\S]*?\\n  \\})\\);`).exec(src)[1];
+    const opens = kept => new Function('localStorage', `return (${start})();`)({ getItem: key => (key === 'wa-inbox-list' ? kept : null) });
+    assert.deepEqual([null, 'replied', 'unread', 'everyone', 'junk'].map(opens), ['everyone', 'replied', 'unread', 'everyone', 'everyone']);
+    assert.match(src, /localStorage\.setItem\('wa-inbox-list', key\)/);
+    assert.match(src, /\[\['everyone', 'Everyone'\], \['replied', 'Replied'\], \['unread', [^\]]*\]\]/, 'Everyone is the first of the three');
+  });
+
+  test('Everyone says how many people there are, also those further down that are not loaded yet', () => {
+    const src = read('views/inbox.jsx');
+    const count = /const people = (list \? [^;]+);/.exec(src)[1];
+    const of = list => new Function('list', `return ${count};`)(list);
+    assert.deepEqual([of(null), of({ people: [], left: 0 }), of({ people: [1, 2, 3], left: 0 }), of({ people: [1, 2, 3], left: 129 })], [0, 0, 3, 132]);
+    assert.match(src, /\{num\(people\)\} \{people === 1 \? 'person' : 'people'\}, the newest message first/);
   });
 
   test('what the inbox asks for by itself is a poll, and a look at a chat every half minute marks nothing read', () => {
@@ -16589,6 +16599,10 @@ test('every frontend script compiles under the vendored Babel', () => {
   assert.deepEqual(JSON.parse(out), [], 'a script that does not compile blanks the whole dashboard');
 });
 
+// The timer of AbortSignal.timeout does not keep Node running. A test that waits on it alone ended the whole run there, with
+// exit code 0 and the tests after it never run, so this one holds the run open until the last test is through.
+const running = setInterval(() => {}, 1000);
 Promise.all(pending).then(() => {
+  clearInterval(running);
   console.log(`\n${passed} passed${process.exitCode ? ', SOME FAILED' : ''}\n`);
 });
