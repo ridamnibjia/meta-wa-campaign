@@ -16599,6 +16599,10 @@ test('every frontend script compiles under the vendored Babel', () => {
   assert.deepEqual(JSON.parse(out), [], 'a script that does not compile blanks the whole dashboard');
 });
 
+// The timer of AbortSignal.timeout does not keep Node running. A test that waits on it alone ended the whole run there, with
+// exit code 0 and the tests after it never run, so this one holds the run open until the last test is through.
+const running = setInterval(() => {}, 1000);
 Promise.all(pending).then(() => {
+  clearInterval(running);
   console.log(`\n${passed} passed${process.exitCode ? ', SOME FAILED' : ''}\n`);
 });
