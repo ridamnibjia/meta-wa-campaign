@@ -220,6 +220,7 @@ test('templates: the business and its contact line come from its own settings, n
 
 // ── Sending ───────────────────────────────────────────────────────────────────────────────────────────────────────
 const { send, status, moveOn, WAIT } = require('./send');
+const { list } = require('./history');
 const { fileName } = require('./message');
 const { CFG, QUIET } = require('../../src/config');
 const { db } = require('../../src/lib/db');
@@ -232,6 +233,7 @@ Object.assign(WAIT, { firstWordMs: 60, allMs: 400, stepMs: 4 });
 // And this server is taken to have been up long: a test that wants a fresh start sets WAIT.up itself.
 WAIT.up = 0;
 
+let ids = 0;   // of the messages, to us and from us
 // Meta's report of a message, through the app's own webhook intake. heard: false: stored but never applied, as after a restart.
 const report = (id, st, over = {}, { heard = true } = {}) => {
   const envelope = { object: 'whatsapp_business_account', entry: [{ id: 'test-waba', changes: [{ field: 'messages', value: {
@@ -240,13 +242,21 @@ const report = (id, st, over = {}, { heard = true } = {}) => {
   const row = recordEnvelope(JSON.stringify(envelope));
   if (heard) { processEnvelope(envelope); markEnvelopeProcessed(row); }
 };
+// A customer writes to us, or WhatsApp says something about them (type 'system').
+const writes = (from, at, over = { type: 'text', text: { body: 'Hi' } }) => {
+  const envelope = { object: 'whatsapp_business_account', entry: [{ id: 'test-waba', changes: [{ field: 'messages', value: {
+    messaging_product: 'whatsapp', metadata: { phone_number_id: 'test-phone' }, contacts: [{ wa_id: from, profile: { name: 'Asha' } }],
+    messages: [{ from, id: `wamid.IN${++ids}`, timestamp: String(Date.parse(at) / 1000), ...over }] } }] }] };
+  const row = recordEnvelope(JSON.stringify(envelope));
+  processEnvelope(envelope);
+  markEnvelopeProcessed(row);
+};
 const failedWith = (code, title, details = title) => ({ errors: [{ code, title, message: title, error_data: { details } }] });
-const NOT_ON_WHATSAPP = failedWith(131026, 'Message undeliverable', 'Message Undeliverable.');
+const UNDELIVERABLE = failedWith(131026, 'Message undeliverable', 'Message Undeliverable.');
 const lost = () => Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
 const noDns = () => Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('getaddrinfo ENOTFOUND graph.facebook.com'), { code: 'ENOTFOUND' }) });
 
 // A stand-in for Meta. templates: {name: status}. to: what happens to a message, for every number or {number: ...}: 'taken', 'silent', {error}, {report} a moment later, {first} before the answer, {throws}, {odd: answer}, {slow: ms}.
-let ids = 0;
 const meta = ({ templates = { dispatched_with_invoice: 'APPROVED' }, to = 'taken', upload = null, delay = 0 } = {}) => {
   const calls = [];
   const json = (body, code = 200) => ({ ok: code < 400, status: code, json: async () => body });
@@ -361,14 +371,14 @@ test('send: one message for one key, asked twice or at the same moment', () => w
   assert.equal((await send(a)).state, 'sent');
   assert.equal(g.sent().length, 1);
 }));
-test('send: a number not on WhatsApp: Meta\'s exact words, and the customer\'s next number gets the same PDF', async () => {
+test('send: a number WhatsApp cannot deliver to: Meta\'s exact words and no guess at the cause, and the customer\'s next number gets the same PDF', async () => {
   const undeliverable = { code: 131026, message: '(#131026) Message undeliverable', error_data: { details: 'Message Undeliverable.' } };
-  for (const does of [{ error: undeliverable }, { report: ['failed', NOT_ON_WHATSAPP] }, { first: ['failed', NOT_ON_WHATSAPP] }]) {
+  for (const does of [{ error: undeliverable }, { report: ['failed', UNDELIVERABLE] }, { first: ['failed', UNDELIVERABLE] }]) {
     const first = number(), second = number();
     await withMeta({ to: { [first]: does } }, async g => {
       const r = await send(await ask({ phones: [first, second] }));
       assert.deepEqual(who(r), { state: 'sent', to: second, delivered: false,
-        words: `${masked(first)}: Meta error 131026, "Message undeliverable" (most likely not on WhatsApp).` }, JSON.stringify(Object.keys(does)));
+        words: `${masked(first)}: Meta error 131026, "Message undeliverable".` }, JSON.stringify(Object.keys(does)));
       assert.deepEqual(g.sent().map(m => m.to), [first, second]);
       assert.equal((await g.uploads()).length, 1, 'uploaded once');
       assert.notEqual(g.sent()[0].biz_opaque_callback_data, g.sent()[1].biz_opaque_callback_data, 'a report names which of the two it is about');
@@ -376,13 +386,13 @@ test('send: a number not on WhatsApp: Meta\'s exact words, and the customer\'s n
     });
   }
 });
-test('send: when none of the numbers is on WhatsApp it fails for its numbers, and goes once another number is given', async () => {
+test('send: when WhatsApp refuses every number it fails for its numbers, and goes once another number is given', async () => {
   const one = number(), two = number();
   const a = await ask({ phones: [one, two] });
-  await withMeta({ to: { report: ['failed', NOT_ON_WHATSAPP] } }, async () => {
+  await withMeta({ to: { report: ['failed', UNDELIVERABLE] } }, async () => {
     const r = await send(a);
     assert.deepEqual([r.state, r.again, r.numbers], ['failed', false, true]);
-    assert.equal(r.words, `${masked(one)} and ${masked(two)}: Meta error 131026, "Message undeliverable" (most likely not on WhatsApp).`);
+    assert.equal(r.words, `${masked(one)} and ${masked(two)}: Meta error 131026, "Message undeliverable".`);
   });
   await withMeta({}, async g => {
     const three = number();
@@ -390,9 +400,25 @@ test('send: when none of the numbers is on WhatsApp it fails for its numbers, an
     assert.deepEqual(g.sent().map(m => m.to), [three]);
   });
 });
+test('send: a refused number that wrote to us says so, with the last day it did by the business\'s clock, and speaks for itself alone', async () => {
+  const silent = number(), wrote = number(), other = number(), both = number();
+  writes(wrote, '2026-12-20T06:00:00Z');
+  writes(wrote, '2026-12-26T20:00:00Z');                    // 1:30 at night on the 27th in India
+  writes(both, '2026-12-27T06:00:00Z');
+  writes(other, '2026-12-27T06:00:00Z', { type: 'system', system: { type: 'user_changed_number', wa_id: '910000000009' } });
+  await withMeta({ to: { report: ['failed', UNDELIVERABLE] } }, async () => {
+    const says = 'Meta error 131026, "Message undeliverable".';
+    const r = await send(await ask({ phones: [silent, wrote, other, both] }));
+    assert.equal(r.words, `${masked(silent)} and ${masked(other)}: ${says} ${masked(wrote)}: ${says} It wrote to us on 2026-12-27. ${masked(both)}: ${says} It wrote to us on 2026-12-27.`,
+      'the two that never wrote together, a notice of WhatsApp itself being no message; each that wrote alone, also on the same day');
+    assert.equal((await send(await ask({ phones: [wrote] }))).words, `${masked(wrote)}: ${says} It wrote to us on 2026-12-27.`);
+  });
+  contacts.disable(wrote, 'manual');
+  await withMeta({}, async () => assert.equal((await send(await ask({ phones: [wrote] }))).words, `${masked(wrote)}: switched off by hand in the WhatsApp app, under Contacts.`, 'after Meta\'s words only: this reason is ours'));
+});
 test('send: a number WhatsApp refused before is tried last, one switched off by hand not at all, one that opted out of campaigns still gets it', async () => {
   const bad = number(), off = number(), out = number(), good = number();
-  await withMeta({ to: { [bad]: { report: ['failed', NOT_ON_WHATSAPP] } } }, async () => { await send(await ask({ phones: [bad] })); });
+  await withMeta({ to: { [bad]: { report: ['failed', UNDELIVERABLE] } } }, async () => { await send(await ask({ phones: [bad] })); });
   contacts.disable(off, 'manual'); contacts.disable(out, 'opt_out');
   await withMeta({}, async g => {
     assert.equal((await send(await ask({ phones: [bad, good] }))).to, good);
@@ -519,7 +545,7 @@ test('the first word ends the wait at once, and the waits of all the numbers tog
     Object.assign(WAIT, { firstWordMs: 150, allMs: 200 });
     await withMeta({ to: 'silent' }, async () => { assert.equal((await send(await ask())).state, 'sent', 'no word at all: Meta took it'); });
     const numbers = [number(), number(), number()];
-    const slow = { report: ['failed', NOT_ON_WHATSAPP] };
+    const slow = { report: ['failed', UNDELIVERABLE] };
     await withMeta({ to: { [numbers[0]]: slow, [numbers[1]]: 'silent' } }, async () => {
       const at = Date.now();
       assert.equal((await send(await ask({ phones: numbers }))).to, numbers[1]);
@@ -530,7 +556,7 @@ test('the first word ends the wait at once, and the waits of all the numbers tog
 test('refused hours later: the next number gets it, with no one asking', () => withMeta({ to: 'silent' }, async g => {
   const a = await ask({ phones: [number(), number()], proof: [await jpeg()] });
   assert.deepEqual([(await send(a)).to, g.sent().length], [a.phones[0], 1]);
-  g.tell('failed', NOT_ON_WHATSAPP);
+  g.tell('failed', UNDELIVERABLE);
   assert.equal(status([a.key])[a.key].state, 'waiting', 'refused, and the next number not tried yet');
   await moveOn();
   assert.deepEqual(g.sent().map(m => m.to), a.phones);
@@ -538,17 +564,29 @@ test('refused hours later: the next number gets it, with no one asking', () => w
   const now = status([a.key])[a.key];
   assert.deepEqual([now.state, now.to], ['sent', a.phones[1]]);
   assert.match(now.words, /Meta error 131026, "Message undeliverable"/);
-  g.tell('failed', NOT_ON_WHATSAPP);
+  g.tell('failed', UNDELIVERABLE);
+  const ended = { state: 'failed', again: false, numbers: true, words: `${masked(a.phones[0])} and ${masked(a.phones[1])}: Meta error 131026, "Message undeliverable".` };
+  assert.deepEqual(status([a.key])[a.key], ended, 'no number is left, so it has failed at once');
   await moveOn();
-  assert.deepEqual(status([a.key])[a.key], { state: 'failed', again: false, numbers: true,
-    words: `${masked(a.phones[0])} and ${masked(a.phones[1])}: Meta error 131026, "Message undeliverable" (most likely not on WhatsApp).` });
-  await moveOn();
-  assert.equal(g.sent().length, 2, 'and there it ends');
+  assert.deepEqual([status([a.key])[a.key], g.sent().length], [ended, 2], 'and there it ends');
+}));
+test('refused later, and the customer has no other number: it has failed, whoever looks first, and nobody is told of a next number', () => withMeta({ to: 'silent' }, async g => {
+  const look = { status: key => status([key])[key], list: key => list({ q: '' }).messages.find(m => m.key === key), send: null };
+  for (const [first, says] of Object.entries(look)) {
+    const a = await ask(), words = `${masked(a.phones[0])}: Meta error 131026, "Message undeliverable".`;
+    await send(a);
+    g.tell('failed', UNDELIVERABLE);
+    const sent = g.sent().length, r = says ? says(a.key) : await send(a);
+    assert.deepEqual([r.state, r.words], ['failed', words], first);
+    assert.equal(g.sent().length, sent, `${first}: the answer is that it failed; nothing is sent for the asking`);
+    assert.equal(db.prepare('SELECT state FROM order_dispatch WHERE key = ?').get(a.key).state, 'failed', `${first}: and so it stays`);
+    assert.equal((await send(a)).state, 'sent', `${first}: a message that failed may be sent again under its key`);
+  }
 }));
 test('refused later while Meta cannot be reached: the next look tries the next number again, and the other app is not told of a failure', () => withMeta({ to: 'silent' }, async g => {
   const a = await ask({ phones: [number(), number()] });
   await send(a);
-  g.tell('failed', NOT_ON_WHATSAPP);
+  g.tell('failed', UNDELIVERABLE);
   g.to = { throws: noDns() };
   await moveOn();
   assert.equal(status([a.key])[a.key].state, 'waiting', 'a minute may put it right');
@@ -556,12 +594,12 @@ test('refused later while Meta cannot be reached: the next look tries the next n
   await moveOn();
   assert.deepEqual(g.sent().map(m => m.to), [a.phones[0], a.phones[1], a.phones[1]], 'the call that never left, then the one that did');
   const now = status([a.key])[a.key];
-  assert.deepEqual([now.state, now.to, now.words], ['sent', a.phones[1], `${masked(a.phones[0])}: Meta error 131026, "Message undeliverable" (most likely not on WhatsApp).`]);
+  assert.deepEqual([now.state, now.to, now.words], ['sent', a.phones[1], `${masked(a.phones[0])}: Meta error 131026, "Message undeliverable".`]);
 }));
 test('an answer lost on the way to the next number: the look every minute sends it again after ten minutes with no report', () => withMeta({ to: 'silent' }, async g => {
   const a = await ask({ phones: [number(), number()] });
   await send(a);
-  g.tell('failed', NOT_ON_WHATSAPP);
+  g.tell('failed', UNDELIVERABLE);
   g.to = { throws: lost() };
   await moveOn();
   assert.equal(g.sent().length, 2);
@@ -577,7 +615,7 @@ test('an answer lost on the way to the next number: the look every minute sends 
 test('an answer lost on the way to the next number, and Meta reports it while nobody is listening: settled, not sent again', () => withMeta({ to: 'silent' }, async g => {
   const a = await ask({ phones: [number(), number()] });
   await send(a);
-  g.tell('failed', NOT_ON_WHATSAPP);
+  g.tell('failed', UNDELIVERABLE);
   g.to = { throws: lost() };
   await moveOn();
   report(`wamid.LATE${++ids}`, 'delivered', { biz_opaque_callback_data: g.sent()[1].biz_opaque_callback_data }, { heard: false });
@@ -602,7 +640,7 @@ test('refused later for the account: not the next number, and the same message m
 }));
 test('refused later: a slow look and a quick one at the same time still send one message each', () => withMeta({ to: 'silent' }, async g => {
   const slow = await ask({ phones: [number(), number()] }), quick = await ask({ phones: [number(), number()] });
-  for (const a of [slow, quick]) { await send(a); g.tell('failed', NOT_ON_WHATSAPP); }
+  for (const a of [slow, quick]) { await send(a); g.tell('failed', UNDELIVERABLE); }
   g.to = { [slow.phones[1]]: { slow: 250 }, [quick.phones[1]]: 'taken' };
   await Promise.all([moveOn(), moveOn()]);
   assert.deepEqual(g.sent().slice(2).map(m => m.to).sort(), [slow.phones[1], quick.phones[1]].sort());
@@ -610,13 +648,32 @@ test('refused later: a slow look and a quick one at the same time still send one
 test('refused at night: the next number waits for the morning', () => withMeta({ to: 'silent' }, async g => {
   const a = await ask({ phones: [number(), number()] });
   await send(a);
-  g.tell('failed', NOT_ON_WHATSAPP);
+  g.tell('failed', UNDELIVERABLE);
   QUIET.on = true;
   try {
     await moveOn(Date.parse('2026-12-17T20:00:00Z'));       // 1:30 at night in India
     assert.equal(g.sent().length, 1);
     await moveOn(Date.parse('2026-12-18T04:00:00Z'));       // 9:30 in the morning
     assert.equal(g.sent().length, 2);
+  } finally { QUIET.on = false; }
+}));
+test('refused at night, and no other number: it has failed at once, for the number or for the account, as nothing has to be sent', () => withMeta({ to: 'silent' }, async g => {
+  const night = Date.parse('2026-12-17T20:00:00Z');         // 1:30 at night in India
+  QUIET.on = true;
+  try {
+    for (const [says, again, numbers, words] of [[UNDELIVERABLE, 0, true, /^xxxxxx\d{4}: Meta error 131026, "Message undeliverable"\.$/],
+      [failedWith(131042, 'Business eligibility payment issue'), 1, false, /^The WhatsApp account cannot send now\. Meta error 131042, "Business eligibility payment issue"\.$/]]) {
+      const a = await ask();
+      await send(a);
+      const sent = g.sent().length;
+      g.tell('failed', says);
+      await moveOn(night);
+      const row = db.prepare('SELECT state, again FROM order_dispatch WHERE key = ?').get(a.key);
+      assert.deepEqual([row.state, row.again, g.sent().length], ['failed', again, sent], 'by the look itself, before anyone asks');
+      const now = status([a.key])[a.key];
+      assert.deepEqual([now.state, now.again, now.numbers], ['failed', !!again, numbers]);
+      assert.match(now.words, words);
+    }
   } finally { QUIET.on = false; }
 }));
 test('status: delivered and read are told, a key nobody sent is left out', () => withMeta({}, async g => {
@@ -827,7 +884,7 @@ test('http: the list of messages needs the dashboard password, not the other app
   assert.equal((await fetch(`${base}/api/order-dispatch/messages`, { headers: withKey(KEY) })).status, 401);
   const a = wish({ customer: 'SARAH STORES', invoiceNo: '8123', phones: [number(), number()] }), b = wish({ customer: 'OTHER' });
   await post(base, form(a, { invoice: [await pdfOf(1)], proof: [await jpeg()] }));
-  g.tell('failed', NOT_ON_WHATSAPP);
+  g.tell('failed', UNDELIVERABLE);
   await moveOn();
   g.tell('read');
   await post(base, form(b, { invoice: [Buffer.from('hello')] }));
@@ -836,7 +893,7 @@ test('http: the list of messages needs the dashboard password, not the other app
   const [m, ...rest] = await list({ q: 'sarah st' });
   assert.equal(rest.length, 0);
   assert.deepEqual({ ...m, at: 0, statusAt: 0 }, { key: a.key, customer: 'SARAH STORES', invoiceNo: '8123', at: 0, state: 'sent', to: a.phones[1], status: 'read', statusAt: 0,
-    words: `${masked(a.phones[0])}: Meta error 131026, "Message undeliverable" (most likely not on WhatsApp).`, tried: [{ to: a.phones[0], error: 'Meta error 131026, "Message undeliverable" (most likely not on WhatsApp)' }],
+    words: `${masked(a.phones[0])}: Meta error 131026, "Message undeliverable".`, tried: [{ to: a.phones[0], error: 'Meta error 131026, "Message undeliverable"' }],
     text: m.text, filename: 'Invoice 8123 with bilty.pdf', pdf: true });
   assert.match(m.text, /^Dear SARAH STORES,/);
   assert.deepEqual((await list({ q: '8123' })).map(x => x.key), [a.key], 'by the invoice number');
