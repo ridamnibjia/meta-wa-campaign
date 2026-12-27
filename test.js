@@ -1913,6 +1913,17 @@ console.log('\nundeliverable numbers switch themselves off');
       /ask them to update WhatsApp and to accept the terms/, /press Enable beside it under Contacts/]) assert.match(says, part);
     assert.doesNotMatch(says, /quality/, 'Meta does not give that reason');
   });
+  test('131062, 131066 and 131052 are told as Meta tells them, each with its own reason', () => {
+    const says = M.explainError;
+    for (const part of [/^This kind of message cannot go to a user ID /, /it needs a phone number/]) assert.match(says(131062), part);
+    assert.doesNotMatch(says(131062), /can only be reached/);
+    for (const part of [/the quality of the template/, /the price/, /Neither is a promise/]) assert.match(says(131066), part);
+    assert.equal(M.retryReason(131066), 'the template\'s quality or price');
+    assert.doesNotMatch(says(131066), /per-user|per-person|Not your error/, 'that limit stays with 131049');
+    assert.match(says(131049), /per-user marketing limit/);
+    for (const part of [/^A file the customer sent could not be downloaded /, /Ask them to send it another way/]) assert.match(says(131052), part);
+    assert.doesNotMatch(says(131052), /attachment|re-upload/i, 'and not one of ours');
+  });
   testAsync('a contact Meta could not deliver to is one that could not be reached: in the log, and on every screen that counts them', async () => {
     await withLoop(async () => graphErr({ code: 131026, message: 'Message undeliverable' }), async h => {
       const mark = logMark();
@@ -4009,6 +4020,7 @@ console.log('\nidentity — who a person is (B1, BSUIDs, B5, B10, B12, B13, B17)
         assert.equal(r.ok, false);
         assert.match(r.error, /131062/, 'the code, so the operator can search for it');
         assert.match(r.error, /phone number/i, 'and the fix: this message cannot reach a username-only contact');
+        assert.match(r.hint, /it needs a phone number/, 'the hint beside it says the same');
         const m = await sendMedia(BS, asset.id, 'list');
         assert.match(m.error, /131062/, 'the file path says the same');
       });
@@ -13954,7 +13966,7 @@ console.log('\nsend pipeline — params, ambiguous sends, account faults, test s
     for (const c of [131062, 131065]) assert.equal(M.skipDisposition(c), 'unclassified', `${c} is reported, never retried, never written off`);
     for (const c of [0, 1, 2, 131005, 131037, 133004, 131060, 131062, 131065, 131066]) assert.ok(M.explainError(c), `${c} gets a sentence, not a bare number`);
     assert.deepEqual(M.backoffFor(131066, { retriesDefault: 5, retries131049: 3 }), M.backoffFor(131049, { retriesDefault: 5, retries131049: 3 }),
-      '131066 replaces 131049 from March 2027 and keeps its day-apart rungs');
+      '131066 takes over a part of 131049 from March 2027 and keeps its day-apart rungs');
   });
 
   testAsync('Meta\'s is_transient puts an unlisted code on the ladder instead of the failed pile', async () => {
@@ -16271,7 +16283,7 @@ console.log('\nUS numbers — Meta does not deliver marketing templates to them'
   test('131049 on a US number is the US pause, never the per-person cap; every other case explains as before', () => {
     assert.equal(usMarketingPause(131049, US(1)), true);
     assert.equal(usMarketingPause('131049', US(1)), true, 'a code read back from SQLite as text is the same code');
-    assert.equal(usMarketingPause(131066, US(1)), true, '131049\'s replacement from March 2027 is the same refusal');
+    assert.equal(usMarketingPause(131066, US(1)), true, '131066 takes over a part of 131049 from March 2027, so it counts too');
     assert.equal(usMarketingPause(131049, CA(1)), false, 'Canada shares +1 but not the pause');
     assert.equal(usMarketingPause(131026, US(1)), false, 'a number Meta could not deliver to is no matter of the pause');
     assert.equal(explainFor(131049, US(1)), US_PAUSE_EXPLAINED);
