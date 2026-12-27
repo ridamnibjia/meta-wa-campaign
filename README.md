@@ -362,10 +362,12 @@ Every contact this server has seen lives in one `contacts` row with one
 inbox.** Someone who opted out of promotions and then writes in with a question
 still deserves an answer, and answering them is not a marketing message.
 
-`131026` means the number is not on WhatsApp, or Meta blocked it on quality
-grounds. That is a property of the number rather than of the attempt, so it is
-disabled automatically — otherwise it burns a send slot on every future run,
-forever.
+`131026` means that Meta could not deliver to the number. Meta names three
+reasons and does not say which: the number is not on WhatsApp, WhatsApp's new
+terms are not accepted on that phone, or the WhatsApp there is too old. No retry
+changes that, so the contact is disabled automatically; otherwise it burns a send
+slot on every future run, forever. Once the person has put it right, **Enable**
+beside the contact brings it back.
 
 **Re-uploading a CSV never re-enables anybody.** The upsert updates the name and
 the extra columns and deliberately does not touch `enabled`. Turning someone back
@@ -389,8 +391,8 @@ the files that built it. Two things follow:
 
 - **Reuse the list.** Step 1 of the Campaign screen offers *"Reuse the N
   contacts on this server"* beside the drop zone. It stages a run from the
-  directory exactly as an upload would — disabled contacts (opted out, or not
-  on WhatsApp) are staged as skipped rows, so the funnel still reports who was
+  directory exactly as an upload would — disabled contacts (opted out, or a
+  number Meta could not deliver to) are staged as skipped rows, so the funnel still reports who was
   left out and why, and nobody disabled is ever messaged.
 - **Export the list.** *"Export all as CSV"* on the Contacts page (and next to
   the reuse button) downloads the whole directory as `Name,Mobile Phone` with
@@ -643,7 +645,7 @@ does not rewrite history — plus the breakdown below and the full recipient lis
 | Queued for another try | On the retry ladder. Still owed a message; the campaign is not finished. |
 | Not attempted yet | Still in the queue, in CSV order. |
 | Failed, given up on | Every attempt used, or a code never worth retrying. Not billed. |
-| Cannot receive messages | Meta reports the number as undeliverable — usually not on WhatsApp. Switched off automatically. |
+| Could not be reached | Meta could not deliver to the number: it is not on WhatsApp, WhatsApp's new terms are not accepted on that phone, or the WhatsApp there is too old. Switched off automatically. |
 | Opted out or switched off | Never attempted. Tapped "Stop promotions", or you disabled them. |
 
 **Click any group to see exactly who is in it** — name, number, Meta's code, how
@@ -1539,7 +1541,7 @@ pending, so Resume after the fix loses nobody.
 
 | Code | Meaning | App behavior |
 |---|---|---|
-| `131026` | Not on WhatsApp, or blocked by Meta on quality grounds | `permanent` — contact disabled `failed_hard`, never retried |
+| `131026` | Meta could not deliver to the number: not on WhatsApp, WhatsApp's new terms not accepted on that phone, or a WhatsApp that is too old. Meta does not say which | `permanent` — contact disabled `failed_hard`, never retried |
 | `131049` | Per-person marketing cap, counted across every business | `retry` — a day apart, three times: Meta asks for ≥24h between attempts, and faster retries extend the block. For a US number it is Meta's US marketing pause instead: reported, never retried |
 | `131048` | Sender-level spam throttle | `retry` — 4h/12h/24h; hammering it feeds the signal that raised it |
 | `131056` | Too many messages to this one person in a short window | `retry` |

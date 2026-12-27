@@ -256,14 +256,14 @@ const SKIP_GROUPS = [
     blurb: 'Meta has paused marketing templates to US phone numbers (+1 with a US area code) since 1 April 2025. These were tried once and not retried, because no retry lifts the pause. They stay switched on: a genuine utility message (an order update, an invoice), or your reply within 24 hours of their message, still reaches them. Promotions sent as utility are re-categorised by Meta.' },
   { key: 'fix',       title: 'Fix something first',
     blurb: 'These failed because of a setting on your side. Retrying unchanged repeats the failure; correcting the cause makes the whole list sendable.' },
-  // Two populations, not one: most of these are a property of the NUMBER
-  // (131026 — not on WhatsApp, or blocked on quality grounds), but 131050 is
-  // the PERSON turning your marketing off inside WhatsApp — permanent in the
-  // same sense (no retry changes the answer) but nothing wrong with the
-  // number. The per-row sentence (explainError, server-composed) says which
-  // one this contact actually is; the group copy only has to be true for both.
-  { key: 'permanent', title: 'Switched off — the number cannot receive WhatsApp messages, or the person turned off your marketing',
-    blurb: 'Either a property of the number, or something the person did inside WhatsApp — the sentence on each row below says which. Either way they have been disabled so later runs skip them automatically.' },
+  // Two populations, not one: most of these are numbers Meta could not deliver
+  // to (131026), but 131050 is the PERSON turning your marketing off inside
+  // WhatsApp — permanent in the same sense (no retry changes the answer) but
+  // nothing wrong with the number. The per-row sentence (explainError,
+  // server-composed) says which one this contact actually is; the group copy
+  // only has to be true for both.
+  { key: 'permanent', title: 'Switched off: Meta could not deliver to the number, or the person turned off your marketing',
+    blurb: 'The sentence on each row below says which, and what to do. Either way they have been disabled so later runs skip them automatically.' },
   { key: 'disabled',  title: 'Switched off before the run',
     blurb: 'Nobody attempted these — they were already disabled when the queue was built.' },
   { key: 'unclassified', title: 'Not yet classified',

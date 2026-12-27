@@ -56,7 +56,7 @@ const META_ERRORS = {
   131009: ['A parameter value was rejected',          'Usually a variable containing a newline, tab, or 4+ spaces. Check the CSV cell.'],
   131016: ['WhatsApp service temporarily unavailable','Transient on Meta\'s side. Pause and resume in a few minutes.'],
   131021: ['Sender and recipient are the same number','You are messaging your own business number. Remove it from the CSV.'],
-  131026: ['Message undeliverable',                   'The number is not on WhatsApp, or Meta blocked it on quality grounds. A property of the number, not of the attempt — nothing to fix, and the contact has been switched off so later campaigns skip it automatically.'],
+  131026: ['Message undeliverable',                   'Meta names three reasons and does not say which: the number is not on WhatsApp, WhatsApp\'s new terms are not accepted on that phone, or the WhatsApp there is too old. Check the number with the person. If it is right, ask them to update WhatsApp and to accept the terms under Settings › Help. Later campaigns skip this contact: once this is put right, press Enable beside it under Contacts.'],
   368:    ['Account restricted for a policy violation', 'Meta has restricted this WhatsApp Business Account. Check Policy Enforcement under Business Support Home. Sending stays blocked until it is resolved.'],
   131031: ['Account locked for a policy violation',   'Check Business Support Home in Business Manager. Sending stays blocked until resolved.'],
   131042: ['Billing not set up for this business',    'Add or fix the payment method: Business Settings → Billing & Payments. Sends stay blocked until it clears.'],
@@ -130,9 +130,9 @@ const explainFor = (code, phone) => (usMarketingPause(code, phone) ? US_PAUSE_EX
 //                  outage, a per-user marketing cap that resets. Trying again
 //                  on another day is reasonable and may well work.
 //   'permanent'  — the send failed because of this NUMBER, or because of the
-//                  person's own choice. Not on WhatsApp, blocked on quality
-//                  grounds, marketing turned off inside WhatsApp. Retrying is
-//                  never right, and the contact has already been disabled — with
+//                  person's own choice: Meta could not deliver to it (131026),
+//                  or marketing is turned off inside WhatsApp. No retry of ours
+//                  changes that, and the contact has already been disabled, with
 //                  the reason disableReasonFor gives.
 //   'fix'        — the send failed because of something on OUR side that a
 //                  human can correct: a template that needs re-approval, a
@@ -175,13 +175,13 @@ const RETRY = new Set([-2, -1, 1, 2, 4, 80007, 130429, 131000, 131016, 131048, 1
 // About the NUMBER — or, for 131050, about the person's own choice. No amount of
 // retrying changes the answer, and campaign.js:suppressIfPermanent has already
 // switched the contact off, with the reason disableReasonFor gives.
-//   131026 undeliverable: not on WhatsApp, or blocked on quality grounds.
+//   131026 undeliverable: not on WhatsApp, WhatsApp's new terms not accepted there, or a WhatsApp that is too old. Meta never says which.
 //   131050 they turned off marketing messages from this business in WhatsApp.
 const PERMANENT = new Set([131026, 131050]);
 
 // WHY a permanent code switches the contact off. 131050 is the person saying
 // stop, so it is an opt-out — filed with the people who asked us to stop, never
-// as "not on WhatsApp", which would be the report inventing a fact about their
+// as "could not be reached", which would be the report inventing a fact about their
 // number. Every other permanent code is about the number: 'failed_hard'. The
 // funnel splits its buckets on this same answer (messages.js:bucketOf for the
 // attempted half, the disabled_reason it writes for the never-attempted half),

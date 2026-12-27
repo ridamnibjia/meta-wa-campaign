@@ -391,9 +391,11 @@ function scheduleRetry(contact, row, result, n, runId = S.currentRunId) {
 }
 
 // ── A number Meta says cannot receive messages ─────────────────────────────────
-// "Not on WhatsApp" is the common case, and it is a fact about the NUMBER rather
-// than about this attempt: no ladder changes the answer, and a contact left
-// enabled burns one send slot on every run for the rest of the list's life.
+// 131026, which Meta gives for a number not on WhatsApp, for new terms nobody has
+// accepted on that phone, and for a WhatsApp that is too old, never saying which.
+// Each lies with the person and the phone rather than with this attempt: no
+// ladder changes the answer, and a contact left enabled burns one send slot on
+// every run for the rest of the list's life.
 //
 // The three places that can learn it — the send response, the delivery-failure
 // webhook, and a test send — all route through here, so none of them can grow a
@@ -403,8 +405,8 @@ function scheduleRetry(contact, row, result, n, runId = S.currentRunId) {
 // Not every permanent code is about the number. 131050 is the person turning
 // marketing from this business off inside WhatsApp: switched off just the same,
 // but as an opt-out (lib/errors.js:disableReasonFor), so the report files them
-// with the people who asked us to stop rather than calling them "not on
-// WhatsApp" — and the log line says which of the two it was.
+// with the people who asked us to stop rather than with those Meta could not
+// reach — and the log line says which of the two it was.
 //
 // disable() writes both the contacts row and the suppressed row, and it is a
 // no-op when the contact is already off for the same reason — so a redelivered
@@ -419,7 +421,7 @@ function suppressIfPermanent(dialStr, code, name = null, prefix = '') {
   if (!disable(dialStr, reason, name)) return false;
   log('warn', `${prefix} ${name || displayId(dialStr)} switched off — ${reason === 'opt_out'
     ? 'they turned off marketing from you in WhatsApp, so no later run will message them unless they opt back in'
-    : 'Meta reports this number as undeliverable (usually: not on WhatsApp), so no later run will try it'}`.trim());
+    : 'Meta could not deliver to this number, so no later run will try it'}`.trim());
   return true;
 }
 
@@ -829,7 +831,7 @@ async function campaignLoop() {
       }
       const f = funnelForRun(S.currentRunId);
       log('info', `Done — ${f.total} contacts: ${f.delivered} delivered, ${f.sent} awaiting confirmation, `
-        + `${f.failed} failed, ${f.unreachable} not on WhatsApp, ${f.optedOut} opted out`);
+        + `${f.failed} failed, ${f.unreachable} could not be reached, ${f.optedOut} opted out`);
       S.phase = 'done'; saveCampaignNow(); broadcast(); break;
     }
     // null is "no cap at all": the warm-up ladder is complete (or off) and the
@@ -987,7 +989,7 @@ async function campaignLoop() {
     // recorded as 'stopped' with Meta's code instead: the try is real and the
     // report should say what came back, but there is no "again" after a Stop,
     // and writing 'retry' here is how a stopped person ends up back in the
-    // queue. A failure that is final on its own merits — not on WhatsApp, a
+    // queue. A failure that is final on its own merits — a 131026, a
     // code never retried, a ladder already spent — falls through to its
     // ordinary branch below, because that is the truth about them whether or
     // not the operator had stopped.
@@ -1066,12 +1068,11 @@ async function campaignLoop() {
       // mid-send.
       log('success', `${n} accepted — ${capWindow() === '24h' ? 'last 24h' : 'today'}:${capCount()}/${cap ?? 'no cap'}`);
     } else if (result.skip) {
-      // A property of the NUMBER, not of the attempt: not on WhatsApp, or
-      // blocked by Meta on quality grounds — or the person's own choice, having
-      // turned our marketing off in WhatsApp (131050, switched off as an
-      // opt-out). Retrying is never right, and left enabled it burns a send
-      // slot on every run, forever. The other skippable codes are about the
-      // moment, so they change nothing.
+      // Not about this attempt: Meta could not deliver to the number (131026),
+      // or it is the person's own choice, having turned our marketing off in
+      // WhatsApp (131050, switched off as an opt-out). Retrying is never right,
+      // and left enabled it burns a send slot on every run, forever. The other
+      // skippable codes are about the moment, so they change nothing.
       suppressIfPermanent(contact.dialStr, result.errorCode, contact.name, n);
       // 131049 lands here: the per-person marketing cap is about the moment, so
       // it goes back on the queue rather than out of the run.

@@ -251,7 +251,7 @@ measures.
 **One place decides that a number is undeliverable.**
 `campaign.js:suppressIfPermanent()` is called by all three paths that can learn
 it — the send response, the delivery-failure webhook, and a test send — so none
-of them can grow its own idea of which codes mean "not on WhatsApp". It routes
+of them can grow its own idea of which codes mean "could not be reached". It routes
 through `skipDisposition() === 'permanent'` and `disable(…, disableReasonFor(code))`
 — `'failed_hard'` for a number that cannot receive, `'opt_out'` for 131050 —
 which writes both the `contacts` row and the `suppressed` row and is a no-op when

@@ -347,8 +347,8 @@ const FUNNEL_ROWS = [
   // not on the retry whitelist. Each contact's row says which.
   { key: 'failed',      label: 'Failed, given up on', tone: 'text-destructive',
     hint: 'Either every attempt was used, or the code was one the app never retries. Open the list — each row says which, and how many times it was tried. Nothing was billed.' },
-  { key: 'unreachable', label: 'Cannot receive messages', tone: 'text-destructive',
-    hint: 'Meta reports the number as undeliverable — usually not on WhatsApp. Switched off automatically, so later runs skip them.' },
+  { key: 'unreachable', label: 'Could not be reached', tone: 'text-destructive',
+    hint: 'Meta could not deliver to these numbers. The reasons it names: the number is not on WhatsApp, the new terms of WhatsApp are not accepted on that phone, or the WhatsApp there is too old. Switched off automatically, so later runs skip them.' },
   // No longer only the never-attempted half: a contact messaged in THIS run
   // who answered with 131050 (turned marketing off inside WhatsApp, mid-run)
   // lands here too, and that one WAS attempted — "never attempted" would be

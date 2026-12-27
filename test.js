@@ -1906,6 +1906,33 @@ console.log('\nundeliverable numbers switch themselves off');
     assert.equal(M.contacts.isDisabled(phone), false);
   });
 
+  // Meta has this one error for several causes and never says which, so neither does the app.
+  test('131026 is told as Meta tells it: its three reasons, none chosen, and what to do', () => {
+    const says = M.explainError(131026);
+    for (const part of [/Meta names three reasons and does not say which/, /the number is not on WhatsApp/, /terms are not accepted on that phone/, /the WhatsApp there is too old/,
+      /ask them to update WhatsApp and to accept the terms/, /press Enable beside it under Contacts/]) assert.match(says, part);
+    assert.doesNotMatch(says, /quality/, 'Meta does not give that reason');
+  });
+  testAsync('a contact Meta could not deliver to is one that could not be reached: in the log, and on every screen that counts them', async () => {
+    await withLoop(async () => graphErr({ code: 131026, message: 'Message undeliverable' }), async h => {
+      const mark = logMark();
+      h.stage([{ dialStr: '919000131026', name: 'Asha' }], 'not-reached');
+      h.start();
+      await h.until(() => h.M.S.phase === 'done');
+      const said = logsAfter(mark).map(l => l.msg);
+      assert.ok(said.some(m => /Asha switched off — Meta could not deliver to this number, so no later run will try it$/.test(m)), said.join('\n'));
+      assert.ok(said.some(m => /^Done — 1 contacts: .* 1 could not be reached, 0 opted out$/.test(m)), said.join('\n'));
+    });
+    const read = (...p) => require('fs').readFileSync(require('path').join(__dirname, 'public', ...p), 'utf8').replace(/\{?\/\*[\s\S]*?\*\/\}?|^\s*\/\/.*$/gm, '');
+    for (const view of ['dashboard.jsx', 'history.jsx']) {
+      const src = read('views', view);
+      assert.doesNotMatch(src, /not on WhatsApp/i, view);
+      assert.match(src, /<Stat label="Could not be reached" value=\{num\((f\.)?unreachable\)\}/, `${view}: the tile`);
+      assert.match(src, /unreachable\)\}<\/strong> could not be reached</, `${view}: the line of a campaign`);
+    }
+    assert.match(/key: 'unreachable'[\s\S]*?hint: '([^']*)'/.exec(read('ui.jsx'))[1], /^Meta could not deliver to these numbers\./, 'and the breakdown says no more than Meta does');
+  });
+
   // Meta sometimes puts the real reason in error_subcode under a generic code —
   // 100 "invalid parameter" carrying 131026. The skip branch matched on the
   // subcode but reported the CODE, so everything downstream saw 100, which
@@ -1941,7 +1968,7 @@ console.log('\nundeliverable numbers switch themselves off');
       h.start();
       await h.until(() => h.M.S.phase === 'done');
       assert.equal(M.contacts.getRow(phone)?.disabled_reason, 'opt_out',
-        'they asked to stop — "not on WhatsApp" would be the report inventing a fact about their number');
+        'they asked to stop — "could not be reached" would be the report inventing a fact about their number');
       const f = M.funnelForRun(run);
       assert.equal(f.optedOut, 1, 'counted with the people who asked us to stop');
       assert.equal(f.unreachable, 0, 'and not as a number Meta cannot deliver to');
@@ -5143,7 +5170,7 @@ console.log('\nskipDisposition — the classifier the report groups by');
   test('131050 is permanent and switches the contact off as an opt-out', () => {
     const { disableReasonFor, explainError: explain } = require('./server');
     assert.equal(skipDisposition(131050), 'permanent', 'retrying someone who turned marketing off is messaging them against their wish');
-    assert.equal(disableReasonFor(131050), 'opt_out', 'they asked to stop — they are not "not on WhatsApp"');
+    assert.equal(disableReasonFor(131050), 'opt_out', 'they asked to stop, nothing is wrong with their number');
     assert.equal(disableReasonFor(131026), 'failed_hard', 'every other permanent code is about the number');
     assert.match(explain(131050) || '', /turned off marketing messages/, 'the report says what the person did');
     assert.match(explain(131050), /opt back in/, 'and when re-enabling them is right');
@@ -6020,7 +6047,7 @@ console.log('\ndelivery failures that arrive over the webhook');
     assert.equal(rowFor(run, p[0].dialStr).wamid, 'w.new');
   });
 
-  test('a number that is not on WhatsApp is switched off, never retried', () => {
+  test('a number Meta could not deliver to is switched off, never retried', () => {
     const run = newRun();
     const p = people(1);
     buildRun(run, p);
@@ -6050,7 +6077,7 @@ console.log('\ndelivery failures that arrive over the webhook');
     assert.equal(rowFor(run, p[0].dialStr).wamid, 'w.optout', 'no ladder changes their mind — the row stays resolved');
     const f = M.funnelForRun(run);
     assert.equal(f.optedOut, 1, 'counted as an opt-out');
-    assert.equal(f.unreachable, 0, 'and not as "not on WhatsApp"');
+    assert.equal(f.unreachable, 0, 'and not as "could not be reached"');
   });
 
   test('a code nobody has ruled on is reported, not retried', () => {
@@ -14611,7 +14638,7 @@ console.log('\ncampaign retries — Stop and Reset close the queue');
       h.start();
       await h.until(() => !h.M.flags.running);
       assert.equal(M.funnelForRun(run).unreachable, 1,
-        'not on WhatsApp is the truth about them whether or not the operator had stopped');
+        'that Meta could not deliver is the truth about them whether or not the operator had stopped');
     });
   });
 
@@ -16246,7 +16273,7 @@ console.log('\nUS numbers — Meta does not deliver marketing templates to them'
     assert.equal(usMarketingPause('131049', US(1)), true, 'a code read back from SQLite as text is the same code');
     assert.equal(usMarketingPause(131066, US(1)), true, '131049\'s replacement from March 2027 is the same refusal');
     assert.equal(usMarketingPause(131049, CA(1)), false, 'Canada shares +1 but not the pause');
-    assert.equal(usMarketingPause(131026, US(1)), false, 'not on WhatsApp is still not on WhatsApp');
+    assert.equal(usMarketingPause(131026, US(1)), false, 'a number Meta could not deliver to is no matter of the pause');
     assert.equal(explainFor(131049, US(1)), US_PAUSE_EXPLAINED);
     assert.doesNotMatch(US_PAUSE_EXPLAINED, /retries them|once a day/, 'a US row must not promise the retry it will never get');
     assert.equal(explainFor(131049, '919000000001'), explainError(131049), 'everyone else keeps the per-person cap sentence');
