@@ -19,7 +19,8 @@ route exists. It has no packages of its own.
 - **Only a code goes out.** `code` is 4 to 8 digits, so the key cannot be used to write to people.
 - **A limit of its own.** At most 10 codes an hour to one number and 100 in all. The other system should be stricter; this one
   holds when the key is in the wrong hands.
-- **Meta's own error.** A refusal is answered with Meta's code and exact words.
+- **Meta's own error.** A refusal is answered with Meta's code and exact words, and no guess at the cause: Meta has one error,
+  `131026`, for several.
 
 ## Switch it on
 
@@ -43,7 +44,7 @@ JSON `{"to": "+91 ...", "code": "408162"}`. It answers 200 within about 6 second
 
 ```
 {"state": "sent", "words": ""}
-{"state": "failed", "number": true, "words": "xxxxxx1234: Meta error 131026, \"Message undeliverable\" (most likely not on WhatsApp)."}
+{"state": "failed", "number": true, "words": "xxxxxx1234: Meta error 131026, \"Message undeliverable\"."}
 {"state": "unsure", "words": "WhatsApp gave no answer. The code may still arrive."}
 ```
 

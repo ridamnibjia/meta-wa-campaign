@@ -11,10 +11,9 @@ const { NAME, LANGUAGE } = require('./template');
 const HOUR = 60 * 60 * 1000;
 // Codes an hour. The other system has limits of its own, tighter ones: these hold when its key is in the wrong hands.
 const LIMITS = { number: 10, all: 100 };
-// How long WhatsApp's first word is waited for: it takes a message, and says a moment later that the number has no WhatsApp.
+// How long WhatsApp's first word is waited for: it takes a message, and says a moment later that it cannot deliver it.
 const WAIT = { firstWordMs: 5000, stepMs: 200 };
-const NOT_THERE = 131026;
-const ABOUT_THE_NUMBER = new Set([NOT_THERE, 131021, 131030, 131050]);
+const ABOUT_THE_NUMBER = new Set([131026, 131021, 131030, 131050]);
 
 const statusQ = db.prepare('SELECT status, error_code AS code, error_title AS title FROM messages WHERE wamid = ?');
 const masked = to => `xxxxxx${to.slice(-4)}`;
@@ -32,7 +31,7 @@ function tooMany(to, now = Date.now()) {
 function failed(to, code, title) {
   const words = String(title ?? '').replace(/\s+/g, ' ').trim().replace(/^\(#\d+\)\s*/, '').replace(/\.+$/, '').slice(0, 300) || 'no reason given';
   const number = ABOUT_THE_NUMBER.has(code);
-  const answer = { state: 'failed', number, words: `${number ? `${masked(to)}: ` : ''}Meta error ${code}, "${words}"${code === NOT_THERE ? ' (most likely not on WhatsApp)' : ''}.` };
+  const answer = { state: 'failed', number, words: `${number ? `${masked(to)}: ` : ''}Meta error ${code}, "${words}".` };
   log('warn', `sign-in code: not sent. ${answer.words}`);
   return answer;
 }

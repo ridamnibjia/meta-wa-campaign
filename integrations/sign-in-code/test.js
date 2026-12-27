@@ -92,8 +92,8 @@ test('a request that is not a number and a code is refused in words', () => onli
   assert.equal(g.sent.length, 0);
 }));
 
-test('a number that is not on WhatsApp is said so, with Meta’s own words', () => online({ to: { report: 131026 } }, async base => {
-  assert.deepEqual(await post(base, { to: TO, code: CODE }), [200, { state: 'failed', number: true, words: 'xxxxxx2345: Meta error 131026, "Message undeliverable" (most likely not on WhatsApp).' }]);
+test('a number WhatsApp cannot deliver to is said so in Meta’s own words, with no guess at the cause', () => online({ to: { report: 131026 } }, async base => {
+  assert.deepEqual(await post(base, { to: TO, code: CODE }), [200, { state: 'failed', number: true, words: 'xxxxxx2345: Meta error 131026, "Message undeliverable".' }]);
 }));
 
 test('a fault that is not the number’s is told apart', () => online({ to: { error: { code: 132001, message: '(#132001) Template name does not exist in the translation.' } } }, async base => {
