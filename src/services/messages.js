@@ -876,8 +876,8 @@ const ZERO_FUNNEL = {
 };
 
 // `unreachable` is the one an operator asked for by name: contacts nothing will
-// ever try again, because Meta reports the number as undeliverable — usually
-// "not on WhatsApp". It gathers both halves of that fact: someone disabled by an
+// try again by itself, because Meta could not deliver to the number (131026).
+// It gathers both halves of that fact: someone disabled by an
 // EARLIER run's hard failure and never attempted here, and someone attempted
 // here who came back 131026. Which codes count is lib/errors.js:skipDisposition,
 // not a list kept twice — and 131050, permanent but the person's own choice,

@@ -56,7 +56,7 @@ const META_ERRORS = {
   131009: ['A parameter value was rejected',          'Usually a variable containing a newline, tab, or 4+ spaces. Check the CSV cell.'],
   131016: ['WhatsApp service temporarily unavailable','Transient on Meta\'s side. Pause and resume in a few minutes.'],
   131021: ['Sender and recipient are the same number','You are messaging your own business number. Remove it from the CSV.'],
-  131026: ['Message undeliverable',                   'The number is not on WhatsApp, or Meta blocked it on quality grounds. A property of the number, not of the attempt — nothing to fix, and the contact has been switched off so later campaigns skip it automatically.'],
+  131026: ['Message undeliverable',                   'Meta names three reasons and does not say which: the number is not on WhatsApp, WhatsApp\'s new terms are not accepted on that phone, or the WhatsApp there is too old. First ask the person in another way than WhatsApp, such as a call, to send you a message on WhatsApp: that shows whether the number is on it. If they cannot, check the number. Also ask them to update WhatsApp and to accept the terms under Settings › Help. Later campaigns skip this contact: once this is put right, press Enable beside it under Contacts.'],
   368:    ['Account restricted for a policy violation', 'Meta has restricted this WhatsApp Business Account. Check Policy Enforcement under Business Support Home. Sending stays blocked until it is resolved.'],
   131031: ['Account locked for a policy violation',   'Check Business Support Home in Business Manager. Sending stays blocked until resolved.'],
   131042: ['Billing not set up for this business',    'Add or fix the payment method: Business Settings → Billing & Payments. Sends stay blocked until it clears.'],
@@ -76,17 +76,19 @@ const META_ERRORS = {
   // below), so the report files them with the people who asked us to stop.
   131050: ['This person turned off marketing messages from your business inside WhatsApp', 'They have been switched off like an opt-out, so later campaigns skip them. Re-enable them only if they opt back in.'],
   131051: ['Unsupported message type',                'The template was changed after approval. Re-run Check Template.'],
-  131052: ['The media file could not be downloaded',  'Meta could not fetch the file for this message. Re-pick or re-upload the attachment.'],
+  // About a file the customer sent, not one of ours. FIX and HALT below keep it beside 131053, should a send ever come back with it.
+  131052: ['A file the customer sent could not be downloaded', 'WhatsApp could not download the file in a message this customer sent to you, so nothing is wrong with a file of yours. Ask them to send it another way, by email for example.'],
   131053: ['The media file could not be uploaded',    'Meta refused the file — usually an unsupported type or a corrupt upload. Re-export it and upload again.'],
   131056: ['Too many messages to this same person in a short window', 'A per-recipient pacing limit. Only this contact is affected; the campaign retries them automatically.'],
   131057: ['The account is in maintenance mode',      'Usually a throughput upgrade on Meta\'s side. Temporary — the campaign retries on its own.'],
   133004: ['Meta\'s server is temporarily unavailable', 'Temporary on Meta\'s side, and the campaign retries on its own.'],
-  // Unclassified: about this recipient's identity, not the number's reachability, so reported and never retried.
-  131062: ['This recipient can only be reached by their business-scoped user ID', 'Meta would not deliver to this person by phone number. Not retried, and the contact stays on your list.'],
+  // Unclassified: a retry meets the same refusal, and nobody is written off for it, as their phone number can still be messaged.
+  131062: ['This kind of message cannot go to a user ID', 'This person is known here only by their user ID (BSUID), and Meta does not send this kind of message to one: it needs a phone number. Ask them for theirs, then message that number instead. Not retried, and the contact stays on your list.'],
   // Unclassified: a country rule, so every retry fails the same way, and the number itself is fine.
   131065: ['Meta does not support this message\'s pricing setting in the recipient\'s country', 'Not retried — every attempt to that country fails the same way — and the contact stays on your list.'],
-  // Meta's replacement for 131049 from March 2027: the same per-person marketing cap, retried on the same day-apart rungs.
-  131066: ['Meta chose not to deliver this one',      'This recipient hit their per-user marketing limit — a cap Meta applies across every business messaging them. Not your error. The campaign retries them automatically once a day, as many times as Settings › Retries allows for the marketing limit.'],
+  // From March 2027 Meta sends this in place of 131049 where the template's quality or its price is the reason. It is not the
+  // per-person cap, which stays with 131049, but it is retried on the same day-apart rungs.
+  131066: ['Meta chose not to deliver this one',      'Meta names two reasons: the quality of the template or, for a template with a maximum price, the price. A better quality (more people read it, click and answer) or a higher maximum price can help the next time. Neither is a promise. The campaign retries them automatically once a day, as many times as Settings › Retries allows for the marketing limit.'],
   // Inbound only: what the customer's WhatsApp shows for a message type this app cannot receive.
   131060: ['A message from this customer is not available to this app', 'WhatsApp shows it to them as "message currently unavailable". Ask them to send it again as text, a photo or a document.'],
   131064: ['Utility messages are capped for this account',  'Meta limited UTILITY sends for at least 7 days because utility templates were used for promotions. The campaign is paused rather than walked into the cap. Send promotional copy under a MARKETING template; keep UTILITY for transactional messages a customer expects.'],
@@ -108,7 +110,8 @@ function explainError(code) {
   return e ? `${e[0]} — ${e[1]}` : null;
 }
 
-// Meta pauses marketing templates to US numbers and reports it as the per-person cap (131049, later 131066); no retry lifts it.
+// Meta pauses marketing templates to US numbers and reports it as the per-person cap, 131049; no retry lifts it. 131066 counts
+// too, as it takes over a part of 131049 from March 2027.
 const US_PAUSE_CODES = new Set([131049, 131066]);
 const usMarketingPause = (code, phone) => US_PAUSE_CODES.has(Number(code)) && isUsNumber(phone);
 const US_PAUSE_EXPLAINED = 'Meta does not deliver marketing templates to US numbers — this is a US number (+1 with a US area code), '
@@ -130,9 +133,9 @@ const explainFor = (code, phone) => (usMarketingPause(code, phone) ? US_PAUSE_EX
 //                  outage, a per-user marketing cap that resets. Trying again
 //                  on another day is reasonable and may well work.
 //   'permanent'  — the send failed because of this NUMBER, or because of the
-//                  person's own choice. Not on WhatsApp, blocked on quality
-//                  grounds, marketing turned off inside WhatsApp. Retrying is
-//                  never right, and the contact has already been disabled — with
+//                  person's own choice: Meta could not deliver to it (131026),
+//                  or marketing is turned off inside WhatsApp. No retry of ours
+//                  changes that, and the contact has already been disabled, with
 //                  the reason disableReasonFor gives.
 //   'fix'        — the send failed because of something on OUR side that a
 //                  human can correct: a template that needs re-approval, a
@@ -169,19 +172,19 @@ const SKIP_DISPOSITIONS = ['retry', 'permanent', 'fix', 'unclassified'];
 //          is also SENDER_LEVEL (below): it parks the whole loop, not one row.
 //   131057 is Meta's own maintenance mode.
 //   -2     is ours: no answer after the request may have arrived; its rungs are the confirmation wait.
-//   1 / 2 / 133004 are Meta saying its own service failed; 131066 is 131049's replacement from March 2027.
+//   1 / 2 / 133004 are Meta saying its own service failed; 131066 takes over a part of 131049 from March 2027.
 const RETRY = new Set([-2, -1, 1, 2, 4, 80007, 130429, 131000, 131016, 131048, 131049, 131056, 131057, 131066, 133004]);
 
 // About the NUMBER — or, for 131050, about the person's own choice. No amount of
 // retrying changes the answer, and campaign.js:suppressIfPermanent has already
 // switched the contact off, with the reason disableReasonFor gives.
-//   131026 undeliverable: not on WhatsApp, or blocked on quality grounds.
+//   131026 undeliverable: not on WhatsApp, WhatsApp's new terms not accepted there, or a WhatsApp that is too old. Meta never says which.
 //   131050 they turned off marketing messages from this business in WhatsApp.
 const PERMANENT = new Set([131026, 131050]);
 
 // WHY a permanent code switches the contact off. 131050 is the person saying
 // stop, so it is an opt-out — filed with the people who asked us to stop, never
-// as "not on WhatsApp", which would be the report inventing a fact about their
+// as "could not be reached", which would be the report inventing a fact about their
 // number. Every other permanent code is about the number: 'failed_hard'. The
 // funnel splits its buckets on this same answer (messages.js:bucketOf for the
 // attempted half, the disabled_reason it writes for the never-attempted half),
@@ -426,7 +429,7 @@ const RETRY_REASON = {
   131016: 'WhatsApp was briefly unavailable',
   131048: 'Meta\'s spam limit on this number',
   131049: 'Meta\'s per-person marketing limit',
-  131066: 'Meta\'s per-person marketing limit',
+  131066: 'the template\'s quality or price',
   131056: 'too many messages to this person at once',
   131057: 'Meta maintenance',
 };

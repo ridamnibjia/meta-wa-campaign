@@ -3,7 +3,7 @@
 const { CFG } = require('../../src/config');
 const { db } = require('../../src/lib/db');
 const { normalizePhone } = require('../../src/lib/phone');
-const { deferIfQuiet } = require('../../src/lib/schedule');
+const { deferIfQuiet, istDayKey } = require('../../src/lib/schedule');
 const { skipDisposition, haltsCampaign, requestNeverSent } = require('../../src/lib/errors');
 const { validateTemplate, renderBody, templateVars } = require('../../src/services/templates');
 const { langOf } = require('../../src/services/templateEvents');
@@ -49,6 +49,7 @@ const refusedQ = db.prepare(`
   SELECT o.key FROM order_dispatch o JOIN messages m ON m.wamid = o.wamid
    WHERE o.at > ? AND o.state = 'sent' AND m.status = 'failed' ORDER BY o.at`);
 const askedQ   = db.prepare("SELECT key FROM order_dispatch WHERE at > ? AND state = 'asked' ORDER BY at");
+const wroteQ   = db.prepare('SELECT last_inbound_at AS at FROM threads WHERE wa_id = ? AND last_inbound_at > 0');
 
 const LOST_MS = 10 * 60 * 1000;            // longer than any call to Meta, and than its report of a message it took
 const KEPT_MS = 29 * 24 * 60 * 60 * 1000;  // Meta keeps an uploaded file for 30 days: until then a refusal goes to the next number
@@ -57,9 +58,8 @@ const KEPT_MS = 29 * 24 * 60 * 60 * 1000;  // Meta keeps an uploaded file for 30
 const WAIT = { firstWordMs: 8000, allMs: 13_000, stepMs: 200, up: Date.now() };
 
 // Refusals that are about the number, so another number of the customer may do; every other fault would meet the next number too.
-const ABOUT_THE_NUMBER = new Set([131026, 131021, 131049, 131050, 131062, 131065, 131066, 130472, 130497]);
+const ABOUT_THE_NUMBER = new Set([130403, 131026, 131021, 131049, 131050, 131062, 131065, 131066, 130472, 130497]);
 const FILE_FAULTS = new Set([131052, 131053]);   // in a campaign the one file fails every send; here it is this message's own
-const MEANS = { 131026: 'most likely not on WhatsApp' };
 const UNREACHED = -1;
 
 const busy = new Set();   // the keys somebody is at work on: this app is one process
@@ -78,23 +78,35 @@ const tagOf = row => `order-dispatch:${row.key}:${row.asks}`;
 const unanswered = row => Date.now() - Math.max(row.at, WAIT.up) >= LOST_MS;
 
 // ── Words ────────────────────────────────────────────────────────────────────────────────────────────────────────
-// The other app's people read these: a number is named by its last four digits, and Meta's error is given as Meta wrote it.
+// The other app reads these (README.md, The words): a number is named by its last four digits, and Meta's error is given as Meta wrote it,
+// with no guess at the cause: Meta has one error, 131026, for several.
 const masked = to => `xxxxxx${to.slice(-4)}`;
 const listOf = all => (all.length > 1 ? `${all.slice(0, -1).join(', ')} and ${all.at(-1)}` : all[0]);
 
-// Meta's own words: the title, and the details when they say more.
+// Meta's own words: the title, and the details when they say more. A quote inside them becomes ', as they are given in quotes.
 function exact(title, details) {
   const [a, b] = [title, details].map(s => String(s ?? '').replace(/\s+/g, ' ').trim().replace(/^\(#\d+\)\s*/, '').replace(/\.+$/, ''));
-  return (a && b && a.toLowerCase() !== b.toLowerCase() ? `${a}: ${b}` : a || b || 'no reason given').slice(0, 300);
+  return (a && b && a.toLowerCase() !== b.toLowerCase() ? `${a}: ${b}` : a || b || 'no reason given').slice(0, 300).replace(/"/g, "'");
 }
-const said = ({ code, error }) => (code > 0 ? `Meta error ${code}, "${error}"${MEANS[code] ? ` (${MEANS[code]})` : ''}` : error);
+// An error of Meta's, as an answer or a report brings it. Its codes begin at 0 (a key that has run out), so an error without one has null.
+function refusalOf({ code, error_subcode: subcode, title, message, error_data: more }) {
+  const n = Number(code ?? NaN);
+  return { code: Number.isNaN(n) ? null : n, subcode, error: exact(title ?? message, more?.details) };
+}
+const metaSays = ({ code, error }) => `Meta error ${code}, "${error}"`;
+const said = t => (t.code > 0 ? metaSays(t) : t.error);   // why a number was passed over: 0 is a reason of this app's own
 
-// The numbers it did not go to and why, those with the same reason together.
+// The numbers it did not go to and why, those with the same reason together. One that has written to us says when it last did, as it was on
+// WhatsApp that day, and stands alone.
 function passedOver(row) {
   const last = new Map(), by = new Map();
-  for (const t of row.tried) if (row.numbers.includes(t.to) && !(row.state === 'sent' && t.to === row.to_phone)) last.set(t.to, said(t));
-  for (const [to, why] of last) by.set(why, [...(by.get(why) || []), masked(to)]);
-  return [...by].map(([why, who]) => `${listOf(who)}: ${why}.`).join(' ');
+  for (const t of row.tried) if (row.numbers.includes(t.to) && !(row.state === 'sent' && t.to === row.to_phone)) last.set(t.to, t);
+  for (const t of last.values()) {
+    const wrote = t.code > 0 && wroteQ.get(t.to)?.at, group = wrote ? t.to : said(t);
+    const why = `${said(t)}.${wrote ? ` It wrote to us on ${istDayKey(wrote)}.` : ''}`;
+    by.set(group, { why, who: [...(by.get(group)?.who || []), masked(t.to)] });
+  }
+  return [...by.values()].map(({ why, who }) => `${listOf(who)}: ${why}`).join(' ');
 }
 function leftOut({ proof, left, shut }) {
   if (!left) return '';
@@ -106,8 +118,10 @@ function leftOut({ proof, left, shut }) {
 // ── The answer ───────────────────────────────────────────────────────────────────────────────────────────────────
 const waiting = words => ({ state: 'waiting', words });
 const BEING_SENT = 'This message is being sent at this moment.';
-// The number to try next: the first that this run has not tried.
-const next = row => row.numbers.find(n => !row.tried.some(t => t.run === row.runs && t.to === n));
+// The numbers this run has not been refused at: the one the message is with is among them. The first is the one to try next.
+const left = row => row.numbers.filter(n => !row.tried.some(t => t.run === row.runs && t.to === n));
+const next = row => left(row)[0];
+const another = row => left(row).some(n => n !== row.to_phone);
 
 const iso = ms => (ms ? new Date(ms).toISOString() : null);
 
@@ -115,7 +129,7 @@ const iso = ms => (ms ? new Date(ms).toISOString() : null);
 function standing(row) {
   if (row.state === 'sent') {
     const m = statusQ.get(row.wamid) || {}, read = m.status === 'read', delivered = read || m.status === 'delivered';
-    if (m.status === 'failed') return waiting('WhatsApp refused it after all. The next number is tried within a minute, or in the morning.');
+    if (m.status === 'failed') return waiting(another(row) ? 'WhatsApp refused it after all. The next number is tried within a minute, or in the morning.' : BEING_SENT);
     return {
       state: 'sent', to: row.to_phone, delivered, words: [passedOver(row), leftOut(row.message)].filter(Boolean).join(' '),
       // status_at is the time of the last word only, so it is the reading once there is one; delivered_at stays as it was.
@@ -160,12 +174,15 @@ function unfit({ template, params }, t) {
 }
 
 // The first of the messages whose template Meta has approved, with its text; or why none can go, as said of the last one, which every message can fall back on.
+// Every message meets a fault of the account here first: it is told as at any other call to Meta, and may go once it is put right.
 async function approved(messages) {
-  const looked = await Promise.all(messages.map(m => validateTemplate(m.template).catch(e => ({ error: e.message }))));
+  const looked = await Promise.all(messages.map(m => validateTemplate(m.template).catch(e => ({ error: e.message, noAnswer: e.noAnswer }))));
   let no;
   for (const [i, m] of messages.entries()) {
-    const t = (looked[i].templates || []).find(x => x.name === m.template && langOf(x.language) === LANGUAGE);
-    no = looked[i].error ? { again: true, error: `The templates could not be read from Meta: ${exact(looked[i].error)}.` } : unfit(m, t);
+    const { error, refusal, noAnswer, templates = [] } = looked[i], t = templates.find(x => x.name === m.template && langOf(x.language) === LANGUAGE);
+    if (noAnswer) log('warn', `order dispatch: no answer from Meta about the template "${m.template}": ${error}`);
+    if (refusal || noAnswer) no = { ...faultOf(refusal ? refusalOf(refusal) : { code: UNREACHED }), again: true };
+    else no = error ? { again: true, error: `The templates could not be read from Meta: ${exact(error)}.` } : unfit(m, t);
     if (no) continue;
     const parameters = m.params.map(text => ({ type: 'text', text }));
     return { template: m.template, parameters, body: renderBody(t.bodyText, parameters) };
@@ -181,7 +198,7 @@ async function make(row, invoice, proof) {
   if (no) return no;
   const filename = fileName(row.facts, made.added);
   const up = await uploadMedia(made.pdf, 'application/pdf', filename);
-  if (!up.ok) return faultOf(up.code > 0 ? { code: up.code, error: exact(up.error) } : { code: UNREACHED });
+  if (!up.ok) return faultOf(up.code === UNREACHED ? { code: UNREACHED } : refusalOf(up.refusal ?? { message: up.error }));
   save(row, { message: { ...message, body: `[document] ${filename}\n\n${message.body}`, mediaId: up.mediaId, filename, proof: proof.length, left: proof.length - made.added, shut: made.shut } });
   return null;
 }
@@ -190,7 +207,8 @@ async function make(row, invoice, proof) {
 // A refusal that is not about the number, in words, and whether the same message may go later.
 function faultOf({ code, error, subcode }) {
   if (code === UNREACHED) return { again: true, error: 'Meta could not be reached from the WhatsApp server.' };
-  const meta = `${said({ code, error })}.`;
+  if (code === null) return { again: true, error: `WhatsApp did not take the message: ${error}.` };
+  const meta = `${metaSays({ code, error })}.`;
   if (haltsCampaign(code, subcode) && !FILE_FAULTS.has(code)) return { again: true, error: `The WhatsApp account cannot send now. ${meta}` };
   return skipDisposition(code) === 'fix' ? { again: false, error: `WhatsApp refused the message. ${meta}` } : { again: true, error: `WhatsApp did not take the message. ${meta}` };
 }
@@ -211,8 +229,7 @@ function reportsOf(row) {
 function refusedSince(row) {
   const m = statusQ.get(row.wamid);
   if (m?.status !== 'failed') return null;
-  const e = reportsOf(row).filter(s => s.status === 'failed').at(-1)?.errors?.[0];
-  return { code: Number(e?.code ?? m.code) || 0, error: exact(e?.title ?? e?.message ?? m.title, e?.error_data?.details) };
+  return refusalOf({ code: m.code, title: m.title, ...reportsOf(row).filter(s => s.status === 'failed').at(-1)?.errors?.[0] });
 }
 
 // Meta has the message. Whatever fails here it counts as sent: a second message to the customer would be worse than a chat that misses one.
@@ -242,13 +259,23 @@ async function ask(row, to, until) {
     if (requestNeverSent(e)) return { code: UNREACHED };
     data = null;                           // a timeout, a reset or an unreadable answer
   }
-  if (data?.error) return { code: Number(data.error.code) || 0, subcode: data.error.error_subcode, error: exact(data.error.message, data.error.error_data?.details) };
+  if (data?.error) return refusalOf(data.error);
   const wamid = data?.messages?.[0]?.id;
   if (!wamid) return null;
   took(row, wamid);
   const end = Math.min(Date.now() + WAIT.firstWordMs, until);
   while (statusQ.get(wamid)?.status === 'accepted' && Date.now() < end) await sleep(WAIT.stepMs);
   return refusedSince(row);
+}
+
+// The number to ask next. With none, and after a fault that is not about the number, the message has failed: null. refused: what WhatsApp
+// said of the number it is with.
+function goOn(row, refused) {
+  if (refused && !ABOUT_THE_NUMBER.has(refused.code)) { const { error, again } = faultOf(refused); fail(row, error, again); return null; }
+  if (refused) row.tried.push({ run: row.runs, to: row.to_phone, code: refused.code, error: refused.error });
+  const to = next(row);
+  if (!to) fail(row, null, false);
+  return to;
 }
 
 // The message to each of the customer's numbers in turn, until Meta has it. refused: what WhatsApp said later of the number it is with.
@@ -260,24 +287,25 @@ async function walk(row, until, refused = null, was = null) {
       log('warn', `order dispatch ${row.key}: Meta could not be reached, so the next look tries again`);
       return standing(row);
     }
-    if (refused && !ABOUT_THE_NUMBER.has(refused.code)) { const { error, again } = faultOf(refused); return fail(row, error, again); }
-    if (refused) row.tried.push({ run: row.runs, to: row.to_phone, code: refused.code, error: refused.error });
-    const to = next(row);
-    if (!to) return fail(row, null, false);
+    const to = goOn(row, refused);
+    if (!to) return standing(row);
     refused = await ask(row, to, until);
     if (!refused) return standing(row);
   }
 }
 
-// A message whose answer was lost, once Meta reports it: Meta has it.
+// What Meta has reported since, where nothing has to be sent for it. A message whose answer was lost: Meta has it. One WhatsApp refused after
+// it had taken it, when the customer has no other number: it has failed.
 function settle(row) {
-  if (row.state !== 'asked' || busy.has(row.key)) return row;
-  const found = reportsOf(row);
+  if (busy.has(row.key)) return row;
+  const found = row.state === 'asked' ? reportsOf(row) : [];
   if (found.length) {
     log('info', `order dispatch ${row.key}: the send that got no answer had gone out, so it is not sent again`);
     took(row, found[0].id, row.at);         // the time Meta was asked: filed as of now, it would read as sent after it was delivered
     for (const s of found) deliveryFailed(applyStatus(s));
   }
+  const refused = row.state === 'sent' && !another(row) ? refusedSince(row) : null;
+  if (refused) goOn(row, refused);
   return row;
 }
 
@@ -285,10 +313,11 @@ function settle(row) {
 // Sends the message of a key, or answers how it stands when Meta has it already.
 async function send({ key, phones, facts, invoice, proof }) {
   if (busy.has(key)) return waiting(BEING_SENT);
-  const old = load(key);
+  const old = load(key), had = old?.state;
   if (old) {
     settle(old);
-    if (old.state === 'sent' || (old.state === 'asked' && !unanswered(old))) return standing(old);
+    // With Meta, perhaps with Meta, or refused there since: that is the answer. One that was known to have failed goes again.
+    if (old.state === 'sent' || (old.state === 'asked' && !unanswered(old)) || (old.state === 'failed' && had !== 'failed')) return standing(old);
   }
   busy.add(key);
   const until = Date.now() + WAIT.allMs;
@@ -313,17 +342,17 @@ async function send({ key, phones, facts, invoice, proof }) {
 const status = keys => Object.fromEntries(keys.map(load).filter(Boolean).map(row => [row.key, standing(settle(row))]));
 
 // Run every minute (index.js), for what nobody asks about: a message WhatsApp refused after it had taken it goes to the customer's
-// next number, and one whose answer was lost is settled by Meta's report, or sent again when ten minutes bring none. At night both
-// wait for the morning.
+// next number, or has failed when there is none, and one whose answer was lost is settled by Meta's report, or sent again when ten
+// minutes bring none. At night nothing is sent: that waits for the morning.
 async function moveOn(now = Date.now()) {
-  if (deferIfQuiet(now) > now) return;
+  const night = deferIfQuiet(now) > now;
   for (const { key } of [...askedQ.all(now - KEPT_MS), ...refusedQ.all(now - KEPT_MS)]) {
     if (busy.has(key)) continue;
-    // Looked at again: another look may have passed it on since this list was read.
-    const row = settle(load(key)), refused = row.state === 'sent' ? refusedSince(row) : null;
-    if (!refused && !(row.state === 'asked' && unanswered(row))) continue;
-    busy.add(key);
     try {
+      // Looked at again: another look may have passed it on since this list was read.
+      const row = settle(load(key)), refused = row.state === 'sent' ? refusedSince(row) : null;
+      if (night || (!refused && !(row.state === 'asked' && unanswered(row)))) continue;
+      busy.add(key);
       await walk(row, Infinity, refused, { ...row, tried: [...row.tried] });
     } catch (e) {
       log('error', `order dispatch ${key} stopped on an error: ${e.message}`);
@@ -333,4 +362,4 @@ async function moveOn(now = Date.now()) {
   }
 }
 
-module.exports = { send, status, moveOn, WAIT, KEPT_MS, load, standing, said };
+module.exports = { send, status, moveOn, WAIT, KEPT_MS, load, settle, standing, said };

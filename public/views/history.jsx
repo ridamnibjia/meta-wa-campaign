@@ -101,7 +101,7 @@ function RunDetail({ id, onBack }) {
         <Stat label="Delivered"     value={num(f.delivered)} tone={f.delivered ? 'text-success' : ''} hint={pct(f.delivered)} />
         <Stat label="Read"          value={num(f.read)} hint="see note below" />
         <Stat label="Failed"        value={num(f.failed)} tone={f.failed ? 'text-destructive' : ''} hint="every attempt used, or never retryable" />
-        <Stat label="Not on WhatsApp" value={num(f.unreachable)} tone={f.unreachable ? 'text-destructive' : ''} hint="Meta says undeliverable" />
+        <Stat label="Could not be reached" value={num(f.unreachable)} tone={f.unreachable ? 'text-destructive' : ''} hint="Meta could not deliver" />
         {/* Not "never attempted": a 131050 refusal (the person turned your
             marketing off inside WhatsApp, mid-run) lands in this bucket too,
             and that contact WAS sent this run's message — matching the
@@ -238,7 +238,7 @@ function History() {
                   <span><strong className="text-destructive tabular-nums">{num(r.funnel.failed)}</strong> failed</span>
                 )}
                 {r.funnel.unreachable > 0 && (
-                  <span><strong className="text-destructive tabular-nums">{num(r.funnel.unreachable)}</strong> not on WhatsApp</span>
+                  <span><strong className="text-destructive tabular-nums">{num(r.funnel.unreachable)}</strong> could not be reached</span>
                 )}
                 {r.funnel.optedOut > 0 && (
                   <span><strong className="tabular-nums">{num(r.funnel.optedOut)}</strong> opted out</span>

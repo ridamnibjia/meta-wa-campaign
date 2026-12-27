@@ -22,10 +22,13 @@ Everything about this connection is in this folder. The app itself does not know
 
 - **One message a key.** The order system names each message with a key. Asked twice, at the same moment or after an
   answer that got lost, the customer gets one message.
-- **The next number.** When WhatsApp refuses a number (not on WhatsApp, say), the customer's next number gets the same
-  message. WhatsApp often says so only after it took the message, so this also happens minutes or hours later, by itself.
-  At night it waits for the morning. A number WhatsApp refused before is tried last.
+- **The next number.** When WhatsApp does not deliver to a number, the customer's next number gets the same message. WhatsApp
+  often says so only after it took the message, so this also happens minutes or hours later, by itself. At night it waits for
+  the morning. With no number left the message has failed at once, at night too: nothing is sent then. A number WhatsApp
+  refused before is tried last.
 - **Meta's own error.** Every refusal is answered with Meta's code and exact words, and the last four digits of the number.
+  Nothing is guessed: Meta has one error, `131026`, for several causes and does not say which. When the number has written to
+  us, the answer says so with the day.
 - **Nothing claimed that is not there.** The message says that the bilty or the proof is attached only when it is in the PDF.
   A proof that could not be opened is left out, and the answer says so. A PDF that is locked only against changes is joined
   like any other; one that asks for a password cannot be.
@@ -84,7 +87,8 @@ A row of `order_dispatch` is one key. Its state:
   The look every minute then sends it again by itself.
 - `sent`: Meta took it. How it went on is in the app's table `messages`, by its id. When Meta reports a refusal, the message goes
   to the next number: in the same request if the report comes at once, else within a minute of it. When Meta cannot be reached
-  at that moment, the next minute tries again.
+  at that moment, the next minute tries again. With no number left the message is `failed` as soon as anyone asks for it, and
+  within a minute when nobody does.
 - `failed`: nobody got it, and the same key may be sent again.
 
 A refusal moves on to the next number only when it is about the number. A fault of the account, of Meta or of the message itself
@@ -124,7 +128,7 @@ It answers 200 with how the message stands:
 ```
 {"state": "sent", "to": "91...", "delivered": true, "words": "",
  "status": "read", "sentAt": "2026-12-17T08:32:05.120Z", "deliveredAt": "2026-12-17T08:32:07.000Z", "readAt": "2026-12-17T09:15:44.000Z"}
-{"state": "failed", "again": false, "numbers": true, "words": "xxxxxx1234: Meta error 131026, \"Message undeliverable\" (most likely not on WhatsApp)."}
+{"state": "failed", "again": false, "numbers": true, "words": "xxxxxx1234: Meta error 131026, \"Message undeliverable\". It wrote to us on 2026-12-27."}
 {"state": "waiting", "words": "..."}
 ```
 
@@ -134,8 +138,35 @@ It answers 200 with how the message stands:
   delivered. `sentAt` is by this server's clock, the other two by Meta's, in whole seconds. A customer who has switched read
   receipts off in WhatsApp stays at `delivered`.
 - `failed`: nobody got it. `again`: the same request may work later (a fault of Meta, of the account, or a template waiting for
-  approval). `numbers`: every number was refused, so the customer needs another one. The same key may be sent again.
-- `waiting`: it is being sent, or Meta's answer was lost. Ask again later with the same key; it is never sent twice.
+  approval). `numbers`: every number was refused, so the customer needs another one or has to put this one right. The same
+  key may be sent again.
+- `waiting`: it is being sent, Meta's answer was lost, or WhatsApp refused it after all and the next number is about to be tried.
+  Ask again later with the same key; it is never sent twice.
+
+#### The words
+
+`words` is one line for people. The order system may read what it says of a refusal, so this form is part of the contract:
+
+```
+xxxxxx1234: Meta error 131026, "Message undeliverable".
+xxxxxx1234 and xxxxxx5678: Meta error 131026, "Message undeliverable".
+xxxxxx1234: Meta error 131026, "Message undeliverable". It wrote to us on 2026-12-27.
+The WhatsApp account cannot send now. Meta error 131042, "Business eligibility payment issue".
+```
+
+- A refusal about the number names it by its last four digits, then Meta's code and, in quotes, Meta's title, with its details
+  when they say more. A quote inside them is given as `'`, so Meta's words end at the next `"`. Numbers with the same refusal are
+  named together.
+- `It wrote to us on <date>.` comes after Meta's words when the inbox has a message from that number: the last day it wrote, by
+  the business's clock. It says that the number was on WhatsApp that day and no more, as that may be long ago. Such a number
+  stands alone.
+- A reason of this app's own has no code: `xxxxxx1234: switched off by hand in the WhatsApp app, under Contacts.`
+- Any other fault names no number. One of three sentences comes before Meta's words: `The WhatsApp account cannot send now.`,
+  `WhatsApp refused the message.` or `WhatsApp did not take the message.` It reads the same wherever Meta said it: most faults of the
+  account are met where a message reads its templates, before anything is sent.
+- Meta has an error `0` too. An error without a code has its words alone: `WhatsApp did not take the message: Bad gateway.`
+- When Meta gives no answer that can be read (no way there, a timeout, or a web page in its place), and the message cannot have gone:
+  `Meta could not be reached from the WhatsApp server.`
 
 The answer comes within about 15 seconds: WhatsApp's first word of the message is waited for, 8 seconds a number and 13 in all. An
 order system that stops waiting loses nothing, as it may ask again.

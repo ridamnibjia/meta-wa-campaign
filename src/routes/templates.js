@@ -52,7 +52,7 @@ router.post('/validate-template', async (req, res) => {
   try {
     const r = await validateTemplate(name);
     adoptTemplate(name, r, language);
-    res.json(r);
+    res.json(r.error ? { error: r.error } : r);
   } catch (e) { res.json({ error: e.message }); }
 });
 

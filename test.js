@@ -866,6 +866,29 @@ console.log('\ntemplate routes — identity locked mid-campaign');
     } finally { s.close(); S.phase = savedPhase; S.config.templateName = savedName; CFG.accessToken = savedToken; }
   });
 
+  testAsync('templates Meta refuses to show: its words, and its whole error for an add-on that tells its number; the screens get the words alone', async () => {
+    const { fetchTemplates, validateTemplate } = require('./server');
+    const savedName = S.config.templateName, savedToken = CFG.accessToken, savedWaba = CFG.wabaId, real = global.fetch;
+    const refusal = { code: 190, error_subcode: 463, type: 'OAuthException', message: 'Error validating access token: Session has expired.' };
+    CFG.accessToken = 'test-token'; CFG.wabaId = 'test-waba-refused';
+    global.fetch = (url, opts) => (String(url).startsWith('http://127.0.0.1') ? real(url, opts) : Promise.resolve({ ok: false, status: 400, json: async () => ({ error: refusal }) }));
+    const s = await startTemplateServer();
+    try {
+      const base = `http://127.0.0.1:${s.address().port}`;
+      for (const r of [await fetchTemplates(), await validateTemplate('promo_a')]) assert.deepEqual(r, { error: refusal.message, refusal });
+      const checked = await fetch(`${base}/api/validate-template`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'promo_a' }) });
+      assert.deepEqual(await checked.json(), { error: refusal.message });
+      assert.deepEqual(await (await fetch(`${base}/api/templates`)).json(), { error: refusal.message, templates: [] });
+      // Without words it is a refusal all the same, and not a template that Meta does not have.
+      refusal.message = '';
+      const error = 'Meta gave no reason';
+      for (const r of [await fetchTemplates(), await validateTemplate('promo_a')]) assert.deepEqual(r, { error, refusal });
+      const again = await fetch(`${base}/api/validate-template`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'promo_a' }) });
+      assert.deepEqual(await again.json(), { error });
+      assert.deepEqual(await (await fetch(`${base}/api/templates`)).json(), { error, templates: [] });
+    } finally { global.fetch = real; s.close(); S.config.templateName = savedName; CFG.accessToken = savedToken; CFG.wabaId = savedWaba; }
+  });
+
   // C11: choosing a template changes what a campaign sends, so it is a POST and passes the Origin check.
   testAsync('C11: GET /validate-template adopts nothing — only a POST can change the template', async () => {
     const savedName = S.config.templateName, savedToken = CFG.accessToken;
@@ -1906,6 +1929,45 @@ console.log('\nundeliverable numbers switch themselves off');
     assert.equal(M.contacts.isDisabled(phone), false);
   });
 
+  // Meta has this one error for several causes and never says which, so neither does the app.
+  test('131026 is told as Meta tells it: its three reasons, none chosen, and what to do', () => {
+    const says = M.explainError(131026);
+    for (const part of [/Meta names three reasons and does not say which/, /the number is not on WhatsApp/, /terms are not accepted on that phone/, /the WhatsApp there is too old/,
+      /ask them to update WhatsApp and to accept the terms/, /press Enable beside it under Contacts/]) assert.match(says, part);
+    assert.match(says, /too old\. First ask the person in another way than WhatsApp, such as a call, to send you a message on WhatsApp: that shows whether the number is on it\. /, 'what Meta says to do first, and the only step that tells the reasons apart');
+    assert.doesNotMatch(says, /quality/, 'Meta does not give that reason');
+  });
+  test('131062, 131066 and 131052 are told as Meta tells them, each with its own reason', () => {
+    const says = M.explainError;
+    for (const part of [/^This kind of message cannot go to a user ID /, /it needs a phone number/]) assert.match(says(131062), part);
+    assert.doesNotMatch(says(131062), /can only be reached/);
+    for (const part of [/the quality of the template/, /the price/, /Neither is a promise/]) assert.match(says(131066), part);
+    assert.equal(M.retryReason(131066), 'the template\'s quality or price');
+    assert.doesNotMatch(says(131066), /per-user|per-person|Not your error/, 'that limit stays with 131049');
+    assert.match(says(131049), /per-user marketing limit/);
+    for (const part of [/^A file the customer sent could not be downloaded /, /Ask them to send it another way/]) assert.match(says(131052), part);
+    assert.doesNotMatch(says(131052), /attachment|re-upload/i, 'and not one of ours');
+  });
+  testAsync('a contact Meta could not deliver to is one that could not be reached: in the log, and on every screen that counts them', async () => {
+    await withLoop(async () => graphErr({ code: 131026, message: 'Message undeliverable' }), async h => {
+      const mark = logMark();
+      h.stage([{ dialStr: '919000131026', name: 'Asha' }], 'not-reached');
+      h.start();
+      await h.until(() => h.M.S.phase === 'done');
+      const said = logsAfter(mark).map(l => l.msg);
+      assert.ok(said.some(m => /Asha switched off — Meta could not deliver to this number, so no later run will try it$/.test(m)), said.join('\n'));
+      assert.ok(said.some(m => /^Done — 1 contacts: .* 1 could not be reached, 0 opted out$/.test(m)), said.join('\n'));
+    });
+    const read = (...p) => require('fs').readFileSync(require('path').join(__dirname, 'public', ...p), 'utf8').replace(/\{?\/\*[\s\S]*?\*\/\}?|^\s*\/\/.*$/gm, '');
+    for (const view of ['dashboard.jsx', 'history.jsx']) {
+      const src = read('views', view);
+      assert.doesNotMatch(src, /not on WhatsApp/i, view);
+      assert.match(src, /<Stat label="Could not be reached" value=\{num\((f\.)?unreachable\)\}/, `${view}: the tile`);
+      assert.match(src, /unreachable\)\}<\/strong> could not be reached</, `${view}: the line of a campaign`);
+    }
+    assert.match(/key: 'unreachable'[\s\S]*?hint: '([^']*)'/.exec(read('ui.jsx'))[1], /^Meta could not deliver to these numbers\./, 'and the breakdown says no more than Meta does');
+  });
+
   // Meta sometimes puts the real reason in error_subcode under a generic code —
   // 100 "invalid parameter" carrying 131026. The skip branch matched on the
   // subcode but reported the CODE, so everything downstream saw 100, which
@@ -1941,7 +2003,7 @@ console.log('\nundeliverable numbers switch themselves off');
       h.start();
       await h.until(() => h.M.S.phase === 'done');
       assert.equal(M.contacts.getRow(phone)?.disabled_reason, 'opt_out',
-        'they asked to stop — "not on WhatsApp" would be the report inventing a fact about their number');
+        'they asked to stop — "could not be reached" would be the report inventing a fact about their number');
       const f = M.funnelForRun(run);
       assert.equal(f.optedOut, 1, 'counted with the people who asked us to stop');
       assert.equal(f.unreachable, 0, 'and not as a number Meta cannot deliver to');
@@ -3982,6 +4044,7 @@ console.log('\nidentity — who a person is (B1, BSUIDs, B5, B10, B12, B13, B17)
         assert.equal(r.ok, false);
         assert.match(r.error, /131062/, 'the code, so the operator can search for it');
         assert.match(r.error, /phone number/i, 'and the fix: this message cannot reach a username-only contact');
+        assert.match(r.hint, /it needs a phone number/, 'the hint beside it says the same');
         const m = await sendMedia(BS, asset.id, 'list');
         assert.match(m.error, /131062/, 'the file path says the same');
       });
@@ -5143,7 +5206,7 @@ console.log('\nskipDisposition — the classifier the report groups by');
   test('131050 is permanent and switches the contact off as an opt-out', () => {
     const { disableReasonFor, explainError: explain } = require('./server');
     assert.equal(skipDisposition(131050), 'permanent', 'retrying someone who turned marketing off is messaging them against their wish');
-    assert.equal(disableReasonFor(131050), 'opt_out', 'they asked to stop — they are not "not on WhatsApp"');
+    assert.equal(disableReasonFor(131050), 'opt_out', 'they asked to stop, nothing is wrong with their number');
     assert.equal(disableReasonFor(131026), 'failed_hard', 'every other permanent code is about the number');
     assert.match(explain(131050) || '', /turned off marketing messages/, 'the report says what the person did');
     assert.match(explain(131050), /opt back in/, 'and when re-enabling them is right');
@@ -6020,7 +6083,7 @@ console.log('\ndelivery failures that arrive over the webhook');
     assert.equal(rowFor(run, p[0].dialStr).wamid, 'w.new');
   });
 
-  test('a number that is not on WhatsApp is switched off, never retried', () => {
+  test('a number Meta could not deliver to is switched off, never retried', () => {
     const run = newRun();
     const p = people(1);
     buildRun(run, p);
@@ -6050,7 +6113,7 @@ console.log('\ndelivery failures that arrive over the webhook');
     assert.equal(rowFor(run, p[0].dialStr).wamid, 'w.optout', 'no ladder changes their mind — the row stays resolved');
     const f = M.funnelForRun(run);
     assert.equal(f.optedOut, 1, 'counted as an opt-out');
-    assert.equal(f.unreachable, 0, 'and not as "not on WhatsApp"');
+    assert.equal(f.unreachable, 0, 'and not as "could not be reached"');
   });
 
   test('a code nobody has ruled on is reported, not retried', () => {
@@ -13927,7 +13990,7 @@ console.log('\nsend pipeline — params, ambiguous sends, account faults, test s
     for (const c of [131062, 131065]) assert.equal(M.skipDisposition(c), 'unclassified', `${c} is reported, never retried, never written off`);
     for (const c of [0, 1, 2, 131005, 131037, 133004, 131060, 131062, 131065, 131066]) assert.ok(M.explainError(c), `${c} gets a sentence, not a bare number`);
     assert.deepEqual(M.backoffFor(131066, { retriesDefault: 5, retries131049: 3 }), M.backoffFor(131049, { retriesDefault: 5, retries131049: 3 }),
-      '131066 replaces 131049 from March 2027 and keeps its day-apart rungs');
+      '131066 takes over a part of 131049 from March 2027 and keeps its day-apart rungs');
   });
 
   testAsync('Meta\'s is_transient puts an unlisted code on the ladder instead of the failed pile', async () => {
@@ -14611,7 +14674,7 @@ console.log('\ncampaign retries — Stop and Reset close the queue');
       h.start();
       await h.until(() => !h.M.flags.running);
       assert.equal(M.funnelForRun(run).unreachable, 1,
-        'not on WhatsApp is the truth about them whether or not the operator had stopped');
+        'that Meta could not deliver is the truth about them whether or not the operator had stopped');
     });
   });
 
@@ -16244,9 +16307,9 @@ console.log('\nUS numbers — Meta does not deliver marketing templates to them'
   test('131049 on a US number is the US pause, never the per-person cap; every other case explains as before', () => {
     assert.equal(usMarketingPause(131049, US(1)), true);
     assert.equal(usMarketingPause('131049', US(1)), true, 'a code read back from SQLite as text is the same code');
-    assert.equal(usMarketingPause(131066, US(1)), true, '131049\'s replacement from March 2027 is the same refusal');
+    assert.equal(usMarketingPause(131066, US(1)), true, '131066 takes over a part of 131049 from March 2027, so it counts too');
     assert.equal(usMarketingPause(131049, CA(1)), false, 'Canada shares +1 but not the pause');
-    assert.equal(usMarketingPause(131026, US(1)), false, 'not on WhatsApp is still not on WhatsApp');
+    assert.equal(usMarketingPause(131026, US(1)), false, 'a number Meta could not deliver to is no matter of the pause');
     assert.equal(explainFor(131049, US(1)), US_PAUSE_EXPLAINED);
     assert.doesNotMatch(US_PAUSE_EXPLAINED, /retries them|once a day/, 'a US row must not promise the retry it will never get');
     assert.equal(explainFor(131049, '919000000001'), explainError(131049), 'everyone else keeps the per-person cap sentence');

@@ -162,7 +162,7 @@ function Dashboard() {
                   funnel.optedOut is the honest word for who this row means. */}
               <span><strong className="text-foreground tabular-nums">{num(lastRun.funnel.delivered)}</strong> delivered</span>
               <span><strong className="text-foreground tabular-nums">{num(lastRun.funnel.failed)}</strong> failed</span>
-              <span><strong className="text-foreground tabular-nums">{num(lastRun.funnel.unreachable)}</strong> not on WhatsApp</span>
+              <span><strong className="text-foreground tabular-nums">{num(lastRun.funnel.unreachable)}</strong> could not be reached</span>
               <span><strong className="text-foreground tabular-nums">{num(lastRun.funnel.optedOut)}</strong> opted out or switched off</span>
               {lastRun.funnel.retrying > 0 && (
                 <span><strong className="text-warning tabular-nums">{num(lastRun.funnel.retrying)}</strong> waiting to retry</span>
@@ -191,15 +191,15 @@ function Dashboard() {
         <Stat label="Accepted"  value={num(accepted)} hint="taken, not since refused" />
         <Stat label="Delivered" value={num(delivered)} tone="text-success" hint={rate(delivered)} />
         <Stat label="Read"      value={num(read)}      hint="undercounts — see below" />
-        {/* "Failed", "Waiting" and "Not on WhatsApp" are separate populations,
+        {/* "Failed", "Waiting" and "Could not be reached" are separate populations,
             not a total and parts of it. The card below breaks the whole list
             down so nobody has to guess — these tiles are the live pulse, that is
             the ledger. Every tile in this row is now a slice of that same
             funnel, so a tile can never disagree with the row beneath it. */}
         <Stat label="Failed"    value={num(failed)}    tone={failed ? 'text-destructive' : undefined}
               hint="every attempt used, or never retryable" />
-        <Stat label="Not on WhatsApp" value={num(unreachable)}
-              tone={unreachable ? 'text-destructive' : undefined} hint="Meta says undeliverable" />
+        <Stat label="Could not be reached" value={num(unreachable)}
+              tone={unreachable ? 'text-destructive' : undefined} hint="Meta could not deliver" />
         {/* funnel.optedOut, not progress.skipped: the queue's `skipped` also
             counts API refusals (skipped_reason 'failed'/'skipped'), which the
             Failed tile already shows — the same person counted twice on one

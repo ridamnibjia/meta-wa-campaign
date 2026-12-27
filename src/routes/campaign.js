@@ -82,7 +82,7 @@ router.post('/test-send', async (req, res) => {
     } else {
       log('error', `test send failed — ${displayId(dialStr)} [${r.errorCode}] ${r.error}`);
       if (r.hint) log('error', `   ↳ ${r.hint}`);
-      // A test send is the cheapest place to learn a number is not on WhatsApp,
+      // A test send is the cheapest place to learn that Meta cannot deliver to a number,
       // and the campaign loop already acts on it. Not doing the same here meant
       // the operator had to be told twice before the contact was switched off.
       suppressIfPermanent(dialStr, r.errorCode, contact.name);

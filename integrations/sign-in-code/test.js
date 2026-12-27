@@ -92,9 +92,21 @@ test('a request that is not a number and a code is refused in words', () => onli
   assert.equal(g.sent.length, 0);
 }));
 
-test('a number that is not on WhatsApp is said so, with Meta’s own words', () => online({ to: { report: 131026 } }, async base => {
-  assert.deepEqual(await post(base, { to: TO, code: CODE }), [200, { state: 'failed', number: true, words: 'xxxxxx2345: Meta error 131026, "Message undeliverable" (most likely not on WhatsApp).' }]);
+test('a number WhatsApp cannot deliver to is said so in Meta’s own words, with no guess at the cause', () => online({ to: { report: 131026 } }, async base => {
+  assert.deepEqual(await post(base, { to: TO, code: CODE }), [200, { state: 'failed', number: true, words: 'xxxxxx2345: Meta error 131026, "Message undeliverable".' }]);
 }));
+
+test('a number the business has blocked is named too: it is about the number', () => online({ to: { error: { code: 130403, message: '(#130403) User blocked' } } }, async base => {
+  assert.deepEqual(await post(base, { to: TO, code: CODE }), [200, { state: 'failed', number: true, words: 'xxxxxx2345: Meta error 130403, "User blocked".' }]);
+}));
+
+test('Meta has an error 0 too, an answer that gives no number is not taken for it, and a quote inside Meta’s words is given as \'', async () => {
+  for (const [error, words] of [
+    [{ code: 0, message: 'We were unable to authenticate the app user.' }, 'Meta error 0, "We were unable to authenticate the app user".'],
+    [{ message: 'Something odd.' }, 'WhatsApp did not take the message: Something odd.'],
+    [{ code: 132012, message: '(#132012) The value "5" is wrong. It must be a "text".' }, 'Meta error 132012, "The value \'5\' is wrong. It must be a \'text\'".'],
+  ]) await online({ to: { error } }, async base => assert.deepEqual(await post(base, { to: TO, code: CODE }), [200, { state: 'failed', number: false, words }]));
+});
 
 test('a fault that is not the number’s is told apart', () => online({ to: { error: { code: 132001, message: '(#132001) Template name does not exist in the translation.' } } }, async base => {
   assert.deepEqual(await post(base, { to: TO, code: CODE }), [200, { state: 'failed', number: false, words: 'Meta error 132001, "Template name does not exist in the translation".' }]);

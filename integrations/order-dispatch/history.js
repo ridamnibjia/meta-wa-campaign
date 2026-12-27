@@ -3,7 +3,7 @@
 const { CFG, TIMEOUTS } = require('../../src/config');
 const { db } = require('../../src/lib/db');
 const { graphSend } = require('../../src/services/graph');
-const { load, standing, said, KEPT_MS } = require('./send');
+const { load, settle, standing, said, KEPT_MS } = require('./send');
 
 const PAGE = 50;
 // The rowid is the order of the last change: a row is written anew each time (send.js save).
@@ -25,7 +25,7 @@ function list({ before = null, q = '', unsent = false, limit = PAGE } = {}) {
 }
 
 function shape({ key, status, status_at }) {
-  const row = load(key), { state, words } = standing(row);
+  const row = settle(load(key)), { state, words } = standing(row);
   const refused = row.tried.filter(t => !(state === 'sent' && t.to === row.to_phone));
   return {
     key, customer: row.facts.customer ?? '', invoiceNo: row.facts.invoiceNo ?? '', at: row.at,
