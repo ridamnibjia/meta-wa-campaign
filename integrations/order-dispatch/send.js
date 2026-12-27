@@ -58,7 +58,7 @@ const KEPT_MS = 29 * 24 * 60 * 60 * 1000;  // Meta keeps an uploaded file for 30
 const WAIT = { firstWordMs: 8000, allMs: 13_000, stepMs: 200, up: Date.now() };
 
 // Refusals that are about the number, so another number of the customer may do; every other fault would meet the next number too.
-const ABOUT_THE_NUMBER = new Set([131026, 131021, 131049, 131050, 131062, 131065, 131066, 130472, 130497]);
+const ABOUT_THE_NUMBER = new Set([130403, 131026, 131021, 131049, 131050, 131062, 131065, 131066, 130472, 130497]);
 const FILE_FAULTS = new Set([131052, 131053]);   // in a campaign the one file fails every send; here it is this message's own
 const UNREACHED = -1;
 
@@ -83,12 +83,18 @@ const unanswered = row => Date.now() - Math.max(row.at, WAIT.up) >= LOST_MS;
 const masked = to => `xxxxxx${to.slice(-4)}`;
 const listOf = all => (all.length > 1 ? `${all.slice(0, -1).join(', ')} and ${all.at(-1)}` : all[0]);
 
-// Meta's own words: the title, and the details when they say more.
+// Meta's own words: the title, and the details when they say more. A quote inside them becomes ', as they are given in quotes.
 function exact(title, details) {
   const [a, b] = [title, details].map(s => String(s ?? '').replace(/\s+/g, ' ').trim().replace(/^\(#\d+\)\s*/, '').replace(/\.+$/, ''));
-  return (a && b && a.toLowerCase() !== b.toLowerCase() ? `${a}: ${b}` : a || b || 'no reason given').slice(0, 300);
+  return (a && b && a.toLowerCase() !== b.toLowerCase() ? `${a}: ${b}` : a || b || 'no reason given').slice(0, 300).replace(/"/g, "'");
 }
-const said = ({ code, error }) => (code > 0 ? `Meta error ${code}, "${error}"` : error);
+// An error of Meta's, as an answer or a report brings it. Its codes begin at 0 (a key that has run out), so an error without one has null.
+function refusalOf({ code, error_subcode: subcode, title, message, error_data: more }) {
+  const n = Number(code ?? NaN);
+  return { code: Number.isNaN(n) ? null : n, subcode, error: exact(title ?? message, more?.details) };
+}
+const metaSays = ({ code, error }) => `Meta error ${code}, "${error}"`;
+const said = t => (t.code > 0 ? metaSays(t) : t.error);   // why a number was passed over: 0 is a reason of this app's own
 
 // The numbers it did not go to and why, those with the same reason together. One that has written to us says when it last did, as it was on
 // WhatsApp that day, and stands alone.
@@ -168,12 +174,14 @@ function unfit({ template, params }, t) {
 }
 
 // The first of the messages whose template Meta has approved, with its text; or why none can go, as said of the last one, which every message can fall back on.
+// Every message meets a fault of the account here first: it is told as at any other call to Meta, and may go once it is put right.
 async function approved(messages) {
-  const looked = await Promise.all(messages.map(m => validateTemplate(m.template).catch(e => ({ error: e.message }))));
+  const looked = await Promise.all(messages.map(m => validateTemplate(m.template).catch(e => ({ error: e.message, unsent: requestNeverSent(e) }))));
   let no;
   for (const [i, m] of messages.entries()) {
-    const t = (looked[i].templates || []).find(x => x.name === m.template && langOf(x.language) === LANGUAGE);
-    no = looked[i].error ? { again: true, error: `The templates could not be read from Meta: ${exact(looked[i].error)}.` } : unfit(m, t);
+    const { error, refusal, unsent, templates = [] } = looked[i], t = templates.find(x => x.name === m.template && langOf(x.language) === LANGUAGE);
+    if (refusal || unsent) no = { ...faultOf(refusal ? refusalOf(refusal) : { code: UNREACHED }), again: true };
+    else no = error ? { again: true, error: `The templates could not be read from Meta: ${exact(error)}.` } : unfit(m, t);
     if (no) continue;
     const parameters = m.params.map(text => ({ type: 'text', text }));
     return { template: m.template, parameters, body: renderBody(t.bodyText, parameters) };
@@ -189,7 +197,7 @@ async function make(row, invoice, proof) {
   if (no) return no;
   const filename = fileName(row.facts, made.added);
   const up = await uploadMedia(made.pdf, 'application/pdf', filename);
-  if (!up.ok) return faultOf(up.code > 0 ? { code: up.code, error: exact(up.error) } : { code: UNREACHED });
+  if (!up.ok) return faultOf(up.code === UNREACHED ? { code: UNREACHED } : refusalOf(up.refusal ?? { message: up.error }));
   save(row, { message: { ...message, body: `[document] ${filename}\n\n${message.body}`, mediaId: up.mediaId, filename, proof: proof.length, left: proof.length - made.added, shut: made.shut } });
   return null;
 }
@@ -198,7 +206,8 @@ async function make(row, invoice, proof) {
 // A refusal that is not about the number, in words, and whether the same message may go later.
 function faultOf({ code, error, subcode }) {
   if (code === UNREACHED) return { again: true, error: 'Meta could not be reached from the WhatsApp server.' };
-  const meta = `${said({ code, error })}.`;
+  if (code === null) return { again: true, error: `WhatsApp did not take the message: ${error}.` };
+  const meta = `${metaSays({ code, error })}.`;
   if (haltsCampaign(code, subcode) && !FILE_FAULTS.has(code)) return { again: true, error: `The WhatsApp account cannot send now. ${meta}` };
   return skipDisposition(code) === 'fix' ? { again: false, error: `WhatsApp refused the message. ${meta}` } : { again: true, error: `WhatsApp did not take the message. ${meta}` };
 }
@@ -219,8 +228,7 @@ function reportsOf(row) {
 function refusedSince(row) {
   const m = statusQ.get(row.wamid);
   if (m?.status !== 'failed') return null;
-  const e = reportsOf(row).filter(s => s.status === 'failed').at(-1)?.errors?.[0];
-  return { code: Number(e?.code ?? m.code) || 0, error: exact(e?.title ?? e?.message ?? m.title, e?.error_data?.details) };
+  return refusalOf({ code: m.code, title: m.title, ...reportsOf(row).filter(s => s.status === 'failed').at(-1)?.errors?.[0] });
 }
 
 // Meta has the message. Whatever fails here it counts as sent: a second message to the customer would be worse than a chat that misses one.
@@ -250,7 +258,7 @@ async function ask(row, to, until) {
     if (requestNeverSent(e)) return { code: UNREACHED };
     data = null;                           // a timeout, a reset or an unreadable answer
   }
-  if (data?.error) return { code: Number(data.error.code) || 0, subcode: data.error.error_subcode, error: exact(data.error.message, data.error.error_data?.details) };
+  if (data?.error) return refusalOf(data.error);
   const wamid = data?.messages?.[0]?.id;
   if (!wamid) return null;
   took(row, wamid);

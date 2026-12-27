@@ -519,7 +519,8 @@ async function ensureMediaId(id, { force = false } = {}) {
 // library; services/forward.js uses it for a customer's file it is passing on,
 // because Meta documents no way to send an INBOUND media id to someone else,
 // so a forwarded file is downloaded (through saveInbound's checks) and
-// uploaded again. Never throws: { ok, mediaId } or { ok: false, error, code }.
+// uploaded again. Never throws: { ok, mediaId } or { ok: false, error, code }, with Meta's whole error in `refusal` when it gave one:
+// the code is 0 for Meta's own error 0 and for an answer with neither an error nor an id.
 async function uploadMedia(buf, mime, filename) {
   if (!CFG.accessToken || !CFG.phoneNumberId) return { ok: false, error: 'Credentials not configured' };
   try {
@@ -537,7 +538,7 @@ async function uploadMedia(buf, mime, filename) {
     );
     const data = await res.json();
     if (data.error || !data.id) {
-      return { ok: false, error: data.error?.message || 'Media upload returned no id', code: data.error?.code ?? 0 };
+      return { ok: false, error: data.error?.message || 'Media upload returned no id', code: data.error?.code ?? 0, refusal: data.error };
     }
     return { ok: true, mediaId: String(data.id) };
   } catch (e) {

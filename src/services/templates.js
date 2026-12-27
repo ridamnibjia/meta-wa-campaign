@@ -299,6 +299,7 @@ const MAX_TEMPLATE_PAGES = 10;
 // One Graph call for message_templates, followed across every page.  `name`
 // filters to a single template (still possibly several language variants);
 // omitting it lists the whole WABA, which is what the UI's picker needs.
+// When Meta refuses: its words in `error`, and its whole error in `refusal`, for a caller that tells it by its number.
 async function fetchTemplates(name) {
   if (!CFG.accessToken) return { error: 'Access Token not set' };
   const wabaId = await resolveWabaId();
@@ -311,7 +312,7 @@ async function fetchTemplates(name) {
   const all = [];
   for (let page = 0; page < MAX_TEMPLATE_PAGES && url; page++) {
     const data = await (await fetch(url, { headers: graphHeaders(), signal: AbortSignal.timeout(TIMEOUTS.graphMs) })).json();
-    if (data.error) return { error: data.error.message };
+    if (data.error) return { error: data.error.message, refusal: data.error };
     all.push(...(data.data || []));
     url = data.paging?.next || null;
   }

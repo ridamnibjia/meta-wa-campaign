@@ -256,12 +256,12 @@ const UNDELIVERABLE = failedWith(131026, 'Message undeliverable', 'Message Undel
 const lost = () => Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
 const noDns = () => Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('getaddrinfo ENOTFOUND graph.facebook.com'), { code: 'ENOTFOUND' }) });
 
-// A stand-in for Meta. templates: {name: status}. to: what happens to a message, for every number or {number: ...}: 'taken', 'silent', {error}, {report} a moment later, {first} before the answer, {throws}, {odd: answer}, {slow: ms}.
-const meta = ({ templates = { dispatched_with_invoice: 'APPROVED' }, to = 'taken', upload = null, delay = 0 } = {}) => {
+// A stand-in for Meta. templates: {name: status}; unread: the error it refuses to show them with. to: what happens to a message, for every number or {number: ...}: 'taken', 'silent', {error}, {report} a moment later, {first} before the answer, {throws}, {odd: answer}, {slow: ms}. upload: its error, or {odd: answer}.
+const meta = ({ templates = { dispatched_with_invoice: 'APPROVED' }, unread = null, to = 'taken', upload = null, delay = 0 } = {}) => {
   const calls = [];
   const json = (body, code = 200) => ({ ok: code < 400, status: code, json: async () => body });
   const g = {
-    calls, templates, to, upload, created: [],
+    calls, templates, unread, to, upload, created: [],
     fetch: async (url, opts = {}) => {
       const u = new URL(String(url));
       calls.push({ path: u.pathname, opts });
@@ -273,11 +273,13 @@ const meta = ({ templates = { dispatched_with_invoice: 'APPROVED' }, to = 'taken
         return json({ id: '1', status: 'PENDING', category: 'UTILITY' });
       }
       if (u.pathname.endsWith('/message_templates')) {
+        if (g.unread instanceof Error) throw g.unread;
+        if (g.unread) return json({ error: g.unread }, 400);
         const name = u.searchParams.get('name');
         return json({ data: Object.entries(g.templates).filter(([n]) => !name || n.startsWith(name)).map(([n, st]) => ({ name: n, status: st, category: 'UTILITY', language: 'en',
           components: [{ type: 'HEADER', format: 'DOCUMENT' }, { type: 'BODY', text: TEMPLATES[n] ? textOf(n, { business: 'ACME', contact: 'Call us.' }) : 'Hello' }] })) });
       }
-      if (u.pathname.endsWith('/media')) return g.upload ? json({ error: g.upload }, 400) : json({ id: `media-${calls.length}` });
+      if (u.pathname.endsWith('/media')) return g.upload ? json(g.upload.odd ?? { error: g.upload }, 400) : json({ id: `media-${calls.length}` });
       if (u.pathname.endsWith('/test-phone')) return json({ display_phone_number: '+91 00000 00000', verified_name: 'ACME', status: 'CONNECTED' });
       if (/\/media-\d+$/.test(u.pathname)) {
         if (g.kept instanceof Error) throw g.kept;
@@ -362,6 +364,29 @@ test('send: with no approved template nothing goes, and the words say which one 
       assert.deepEqual(g.calls.map(c => c.path.split('/').pop()), ['message_templates'], 'nothing is uploaded for a message that cannot go');
     });
   }
+});
+test('send: every message meets a fault of the account first where it reads its templates, and it is told there as Meta\'s error, with its number', async () => {
+  const expired = 'Error validating access token: Session has expired on Friday, 25-Dec-26 22:00:00 PST. The current time is Sunday, 27-Dec-26 05:11:32 PST', gone = 'Unsupported get request. Object with ID \'1\' does not exist, cannot be loaded due to missing permissions, or does not support this operation';
+  for (const [unread, words] of [
+    [{ code: 190, error_subcode: 463, message: `${expired}.` }, `The WhatsApp account cannot send now. Meta error 190, "${expired}".`],
+    [{ code: 0, message: 'We were unable to authenticate the app user.' }, 'The WhatsApp account cannot send now. Meta error 0, "We were unable to authenticate the app user".'],
+    [{ code: 10, message: '(#10) Application does not have permission for this action' }, 'The WhatsApp account cannot send now. Meta error 10, "Application does not have permission for this action".'],
+    [{ code: 200, message: '(#200) Provide valid app ID' }, 'The WhatsApp account cannot send now. Meta error 200, "Provide valid app ID".'],
+    [{ code: 131031, message: '(#131031) Business Account locked' }, 'The WhatsApp account cannot send now. Meta error 131031, "Business Account locked".'],
+    [{ code: 100, error_subcode: 33, message: gone }, `The WhatsApp account cannot send now. Meta error 100, "${gone}".`],
+    [{ code: 100, message: '(#100) Tried accessing nonexisting field (components)' }, 'WhatsApp refused the message. Meta error 100, "Tried accessing nonexisting field (components)".'],
+    [{ code: 4, message: '(#4) Application request limit reached' }, 'WhatsApp did not take the message. Meta error 4, "Application request limit reached".'],
+    [{ code: 2, message: 'Service temporarily unavailable' }, 'WhatsApp did not take the message. Meta error 2, "Service temporarily unavailable".'],
+    [{ message: 'Bad gateway.' }, 'WhatsApp did not take the message: Bad gateway.'],
+    [noDns(), 'Meta could not be reached from the WhatsApp server.'],
+    [lost(), 'The templates could not be read from Meta: The operation was aborted due to timeout.'],
+  ]) await withMeta({ unread }, async g => {
+    const a = await ask({ phones: [number(), number()] });
+    assert.deepEqual(await send(a), { state: 'failed', again: true, numbers: false, words }, 'it is no fault of a number, and may be put right');
+    assert.deepEqual(g.calls.map(c => c.path.split('/').pop()), ['message_templates'], 'nothing is uploaded or sent');
+    g.unread = null;
+    assert.equal((await send(a)).to, a.phones[0], 'and then the same message goes');
+  });
 });
 test('send: one message for one key, asked twice or at the same moment', () => withMeta({ delay: 25 }, async g => {
   const a = await ask();
@@ -448,6 +473,32 @@ test('send: a fault of the account, of Meta or of the moment is not tried on the
       assert.equal(g.sent().length, 1);
     });
   }
+});
+test('send: Meta has an error 0 too, wherever it comes, and an answer that gives no number is not taken for it', async () => {
+  const zero = { code: 0, message: 'We were unable to authenticate the app user.' }, told = 'The WhatsApp account cannot send now. Meta error 0, "We were unable to authenticate the app user".';
+  for (const [how, words] of [
+    [{ upload: zero }, told], [{ to: { error: zero } }, told], [{ to: { first: ['failed', { errors: [{ code: 0, title: zero.message }] }] } }, told],
+    [{ upload: { odd: {} } }, 'WhatsApp did not take the message: Media upload returned no id.'],
+    [{ to: { error: { message: '(#1) Something odd.' } } }, 'WhatsApp did not take the message: Something odd.'],
+    [{ to: { first: ['failed', {}] } }, 'WhatsApp did not take the message: no reason given.'],
+  ]) await withMeta(how, async g => {
+    assert.deepEqual(await send(await ask({ phones: [number(), number()] })), { state: 'failed', again: true, numbers: false, words });
+    assert.equal(g.sent().length, how.upload ? 0 : 1, 'not to the next number, which would meet it too');
+  });
+});
+test('send: a quote inside Meta\'s words is given as \', so that its words end at the next quote', async () => {
+  for (const [to, words] of [
+    [{ error: { code: 131009, message: '(#131009) Parameter value is not valid', error_data: { details: 'Parameter of type text has the value "5". It must be a string.' } } },
+      () => 'WhatsApp refused the message. Meta error 131009, "Parameter value is not valid: Parameter of type text has the value \'5\'. It must be a string".'],
+    [{ report: ['failed', failedWith(131026, 'Message "abc" undeliverable')] }, n => `${masked(n)}: Meta error 131026, "Message 'abc' undeliverable".`],
+  ]) await withMeta({ to }, async () => { const a = await ask(); assert.equal((await send(a)).words, words(a.phones[0])); });
+});
+test('send: a number the business has blocked is told by its number and not tried again, and the customer\'s next number gets the message', async () => {
+  const first = number(), second = number(), blocked = { error: { code: 130403, message: '(#130403) User blocked' } };
+  await withMeta({ to: { [first]: blocked } }, async () =>
+    assert.deepEqual(who(await send(await ask({ phones: [first, second] }))), { state: 'sent', to: second, delivered: false, words: `${masked(first)}: Meta error 130403, "User blocked".` }));
+  await withMeta({ to: blocked }, async () =>
+    assert.deepEqual(await send(await ask({ phones: [first] })), { state: 'failed', again: false, numbers: true, words: `${masked(first)}: Meta error 130403, "User blocked".` }));
 });
 test('send: a fault of this message itself is for a person to put right, with Meta\'s own details', () => withMeta({ to: { error: { code: 132000, message: '(#132000) Number of parameters does not match the expected number of params',
   error_data: { details: 'body: number of localizable_params (5) does not match the expected number of params (6)' } } } }, async () => {

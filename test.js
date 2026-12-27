@@ -866,6 +866,22 @@ console.log('\ntemplate routes — identity locked mid-campaign');
     } finally { s.close(); S.phase = savedPhase; S.config.templateName = savedName; CFG.accessToken = savedToken; }
   });
 
+  testAsync('templates Meta refuses to show: its words, and its whole error for an add-on that tells its number; the screens get the words alone', async () => {
+    const { fetchTemplates, validateTemplate } = require('./server');
+    const savedName = S.config.templateName, savedToken = CFG.accessToken, savedWaba = CFG.wabaId, real = global.fetch;
+    const refusal = { code: 190, error_subcode: 463, type: 'OAuthException', message: 'Error validating access token: Session has expired.' };
+    CFG.accessToken = 'test-token'; CFG.wabaId = 'test-waba-refused';
+    global.fetch = (url, opts) => (String(url).startsWith('http://127.0.0.1') ? real(url, opts) : Promise.resolve({ ok: false, status: 400, json: async () => ({ error: refusal }) }));
+    const s = await startTemplateServer();
+    try {
+      const base = `http://127.0.0.1:${s.address().port}`;
+      for (const r of [await fetchTemplates(), await validateTemplate('promo_a')]) assert.deepEqual(r, { error: refusal.message, refusal });
+      const checked = await fetch(`${base}/api/validate-template`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'promo_a' }) });
+      assert.deepEqual(await checked.json(), { error: refusal.message });
+      assert.deepEqual(await (await fetch(`${base}/api/templates`)).json(), { error: refusal.message, templates: [] });
+    } finally { global.fetch = real; s.close(); S.config.templateName = savedName; CFG.accessToken = savedToken; CFG.wabaId = savedWaba; }
+  });
+
   // C11: choosing a template changes what a campaign sends, so it is a POST and passes the Origin check.
   testAsync('C11: GET /validate-template adopts nothing — only a POST can change the template', async () => {
     const savedName = S.config.templateName, savedToken = CFG.accessToken;
@@ -1911,6 +1927,7 @@ console.log('\nundeliverable numbers switch themselves off');
     const says = M.explainError(131026);
     for (const part of [/Meta names three reasons and does not say which/, /the number is not on WhatsApp/, /terms are not accepted on that phone/, /the WhatsApp there is too old/,
       /ask them to update WhatsApp and to accept the terms/, /press Enable beside it under Contacts/]) assert.match(says, part);
+    assert.match(says, /too old\. First ask the person in another way than WhatsApp, such as a call, to send you a message on WhatsApp: that shows whether the number is on it\. /, 'what Meta says to do first, and the only step that tells the reasons apart');
     assert.doesNotMatch(says, /quality/, 'Meta does not give that reason');
   });
   test('131062, 131066 and 131052 are told as Meta tells them, each with its own reason', () => {
