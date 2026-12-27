@@ -165,6 +165,8 @@ The WhatsApp account cannot send now. Meta error 131042, "Business eligibility p
   `WhatsApp refused the message.` or `WhatsApp did not take the message.` It reads the same wherever Meta said it: most faults of the
   account are met where a message reads its templates, before anything is sent.
 - Meta has an error `0` too. An error without a code has its words alone: `WhatsApp did not take the message: Bad gateway.`
+- When Meta gives no answer that can be read (no way there, a timeout, or a web page in its place), and the message cannot have gone:
+  `Meta could not be reached from the WhatsApp server.`
 
 The answer comes within about 15 seconds: WhatsApp's first word of the message is waited for, 8 seconds a number and 13 in all. An
 order system that stops waiting loses nothing, as it may ask again.

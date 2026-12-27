@@ -256,7 +256,9 @@ const UNDELIVERABLE = failedWith(131026, 'Message undeliverable', 'Message Undel
 const lost = () => Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
 const noDns = () => Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('getaddrinfo ENOTFOUND graph.facebook.com'), { code: 'ENOTFOUND' }) });
 
-// A stand-in for Meta. templates: {name: status}; unread: the error it refuses to show them with. to: what happens to a message, for every number or {number: ...}: 'taken', 'silent', {error}, {report} a moment later, {first} before the answer, {throws}, {odd: answer}, {slow: ms}. upload: its error, or {odd: answer}.
+const cutOff = () => Object.assign(new TypeError('terminated'), { cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }) });
+
+// A stand-in for Meta. templates: {name: status}; unread: the error it refuses to show them with, or the text it answers with instead. to: what happens to a message, for every number or {number: ...}: 'taken', 'silent', {error}, {report} a moment later, {first} before the answer, {throws}, {odd: answer}, {slow: ms}. upload: its error, or {odd: answer}.
 const meta = ({ templates = { dispatched_with_invoice: 'APPROVED' }, unread = null, to = 'taken', upload = null, delay = 0 } = {}) => {
   const calls = [];
   const json = (body, code = 200) => ({ ok: code < 400, status: code, json: async () => body });
@@ -274,6 +276,7 @@ const meta = ({ templates = { dispatched_with_invoice: 'APPROVED' }, unread = nu
       }
       if (u.pathname.endsWith('/message_templates')) {
         if (g.unread instanceof Error) throw g.unread;
+        if (typeof g.unread === 'string') return { ok: false, status: 502, json: async () => JSON.parse(g.unread) };
         if (g.unread) return json({ error: g.unread }, 400);
         const name = u.searchParams.get('name');
         return json({ data: Object.entries(g.templates).filter(([n]) => !name || n.startsWith(name)).map(([n, st]) => ({ name: n, status: st, category: 'UTILITY', language: 'en',
@@ -378,14 +381,31 @@ test('send: every message meets a fault of the account first where it reads its 
     [{ code: 4, message: '(#4) Application request limit reached' }, 'WhatsApp did not take the message. Meta error 4, "Application request limit reached".'],
     [{ code: 2, message: 'Service temporarily unavailable' }, 'WhatsApp did not take the message. Meta error 2, "Service temporarily unavailable".'],
     [{ message: 'Bad gateway.' }, 'WhatsApp did not take the message: Bad gateway.'],
-    [noDns(), 'Meta could not be reached from the WhatsApp server.'],
-    [lost(), 'The templates could not be read from Meta: The operation was aborted due to timeout.'],
+    [{ code: 190, message: '' }, 'The WhatsApp account cannot send now. Meta error 190, "no reason given".'],
+    [{ code: 131031 }, 'The WhatsApp account cannot send now. Meta error 131031, "no reason given".'],
+    [{}, 'WhatsApp did not take the message: no reason given.'],
+    ...[noDns(), lost(), cutOff(), '<!DOCTYPE html><title>502 Bad Gateway</title>', ' '].map(no => [no, 'Meta could not be reached from the WhatsApp server.']),
   ]) await withMeta({ unread }, async g => {
     const a = await ask({ phones: [number(), number()] });
     assert.deepEqual(await send(a), { state: 'failed', again: true, numbers: false, words }, 'it is no fault of a number, and may be put right');
     assert.deepEqual(g.calls.map(c => c.path.split('/').pop()), ['message_templates'], 'nothing is uploaded or sent');
     g.unread = null;
     assert.equal((await send(a)).to, a.phones[0], 'and then the same message goes');
+  });
+});
+test('send: a fault of this app where the templates are read is not told as Meta being out of reach', async () => {
+  const key = CFG.accessToken;
+  CFG.accessToken = '';
+  try {
+    await withMeta({}, async g => {
+      const r = await send(await ask());
+      assert.deepEqual([r.state, r.again, r.words, g.calls.length], ['failed', true, 'The templates could not be read from Meta: Access Token not set.', 0]);
+    });
+  } finally { CFG.accessToken = key; }
+  await withMeta({ unread: '{"data":[null]}' }, async () => {
+    const r = await send(await ask());
+    assert.equal(r.again, true);
+    assert.match(r.words, /^The templates could not be read from Meta: Cannot read properties of null/);
   });
 });
 test('send: one message for one key, asked twice or at the same moment', () => withMeta({ delay: 25 }, async g => {

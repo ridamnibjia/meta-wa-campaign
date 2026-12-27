@@ -176,11 +176,12 @@ function unfit({ template, params }, t) {
 // The first of the messages whose template Meta has approved, with its text; or why none can go, as said of the last one, which every message can fall back on.
 // Every message meets a fault of the account here first: it is told as at any other call to Meta, and may go once it is put right.
 async function approved(messages) {
-  const looked = await Promise.all(messages.map(m => validateTemplate(m.template).catch(e => ({ error: e.message, unsent: requestNeverSent(e) }))));
+  const looked = await Promise.all(messages.map(m => validateTemplate(m.template).catch(e => ({ error: e.message, noAnswer: e.noAnswer }))));
   let no;
   for (const [i, m] of messages.entries()) {
-    const { error, refusal, unsent, templates = [] } = looked[i], t = templates.find(x => x.name === m.template && langOf(x.language) === LANGUAGE);
-    if (refusal || unsent) no = { ...faultOf(refusal ? refusalOf(refusal) : { code: UNREACHED }), again: true };
+    const { error, refusal, noAnswer, templates = [] } = looked[i], t = templates.find(x => x.name === m.template && langOf(x.language) === LANGUAGE);
+    if (noAnswer) log('warn', `order dispatch: no answer from Meta about the template "${m.template}": ${error}`);
+    if (refusal || noAnswer) no = { ...faultOf(refusal ? refusalOf(refusal) : { code: UNREACHED }), again: true };
     else no = error ? { again: true, error: `The templates could not be read from Meta: ${exact(error)}.` } : unfit(m, t);
     if (no) continue;
     const parameters = m.params.map(text => ({ type: 'text', text }));

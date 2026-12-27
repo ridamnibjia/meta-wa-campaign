@@ -879,6 +879,13 @@ console.log('\ntemplate routes — identity locked mid-campaign');
       const checked = await fetch(`${base}/api/validate-template`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'promo_a' }) });
       assert.deepEqual(await checked.json(), { error: refusal.message });
       assert.deepEqual(await (await fetch(`${base}/api/templates`)).json(), { error: refusal.message, templates: [] });
+      // Without words it is a refusal all the same, and not a template that Meta does not have.
+      refusal.message = '';
+      const error = 'Meta gave no reason';
+      for (const r of [await fetchTemplates(), await validateTemplate('promo_a')]) assert.deepEqual(r, { error, refusal });
+      const again = await fetch(`${base}/api/validate-template`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'promo_a' }) });
+      assert.deepEqual(await again.json(), { error });
+      assert.deepEqual(await (await fetch(`${base}/api/templates`)).json(), { error, templates: [] });
     } finally { global.fetch = real; s.close(); S.config.templateName = savedName; CFG.accessToken = savedToken; CFG.wabaId = savedWaba; }
   });
 

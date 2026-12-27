@@ -296,13 +296,17 @@ function shapeTemplate(t) {
 // WABA genuinely that large — cannot hang the request forever.
 const MAX_TEMPLATE_PAGES = 10;
 
+// No answer from Meta: no way there, a timeout, or a web page in its place.
+// It is thrown with a mark, for a caller that tells it from a fault of this app.
+const noAnswer = e => { throw Object.assign(e, { noAnswer: true }); };
+
 // One Graph call for message_templates, followed across every page.  `name`
 // filters to a single template (still possibly several language variants);
 // omitting it lists the whole WABA, which is what the UI's picker needs.
 // When Meta refuses: its words in `error`, and its whole error in `refusal`, for a caller that tells it by its number.
 async function fetchTemplates(name) {
   if (!CFG.accessToken) return { error: 'Access Token not set' };
-  const wabaId = await resolveWabaId();
+  const wabaId = await resolveWabaId().catch(noAnswer);
   if (!wabaId) {
     return { error: 'WABA_ID is not set. Copy it from Meta for Developers → your app → WhatsApp → API Setup ("WhatsApp Business Account ID"), put it in .env, and restart.' };
   }
@@ -311,8 +315,8 @@ async function fetchTemplates(name) {
     + (name ? `&name=${encodeURIComponent(name)}` : '');
   const all = [];
   for (let page = 0; page < MAX_TEMPLATE_PAGES && url; page++) {
-    const data = await (await fetch(url, { headers: graphHeaders(), signal: AbortSignal.timeout(TIMEOUTS.graphMs) })).json();
-    if (data.error) return { error: data.error.message, refusal: data.error };
+    const data = await fetch(url, { headers: graphHeaders(), signal: AbortSignal.timeout(TIMEOUTS.graphMs) }).then(r => r.json()).catch(noAnswer);
+    if (data.error) return { error: data.error.message || 'Meta gave no reason', refusal: data.error };
     all.push(...(data.data || []));
     url = data.paging?.next || null;
   }
