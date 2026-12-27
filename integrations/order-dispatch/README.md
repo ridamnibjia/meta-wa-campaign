@@ -157,7 +157,8 @@ The WhatsApp account cannot send now. Meta error 131042, "Business eligibility p
 - A refusal about the number names it by its last four digits, then Meta's code and, in quotes, Meta's title, with its details
   when they say more. Numbers with the same refusal are named together.
 - `It wrote to us on <date>.` comes after Meta's words when the inbox has a message from that number: the last day it wrote, by
-  the business's clock. The number was on WhatsApp that day, so a refusal there has another cause. Such a number stands alone.
+  the business's clock. It says that the number was on WhatsApp that day and no more, as that may be long ago. Such a number
+  stands alone.
 - A reason of this app's own has no code: `xxxxxx1234: switched off by hand in the WhatsApp app, under Contacts.`
 - Any other fault names no number. One of three sentences comes before Meta's words: `The WhatsApp account cannot send now.`,
   `WhatsApp refused the message.` or `WhatsApp did not take the message.`
